@@ -40,6 +40,37 @@ pub struct ThreadRow {
 pub struct ContactRow {
     pub key: String,
     pub title: String,
+    /// Their profile's about line (emoji first), when a profile is cached.
+    pub about: String,
+}
+
+/// Someone to find on Signal who isn't in the list yet.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FindBy {
+    /// A username: a nickname, a dot and its digits ("name.42").
+    Username(String),
+    /// A phone number; without a "+" it's read in our own country.
+    Phone(String),
+}
+
+impl FindBy {
+    /// What the search box holds read as a phone number: digits (and spaces, dashes,
+    /// brackets), at least five of them, optionally after a "+".
+    pub fn phone(q: &str) -> Option<FindBy> {
+        let q = q.trim();
+        let rest = q.strip_prefix('+').unwrap_or(q);
+        let digits = rest.chars().filter(char::is_ascii_digit).count();
+        (digits >= 5 && rest.chars().all(|c| c.is_ascii_digit() || " -()".contains(c))).then(|| FindBy::Phone(q.to_string()))
+    }
+
+    /// … or as a username: ASCII letters, digits and underscores (not first a digit), a dot,
+    /// then two or more digits (Signal's rules; case doesn't matter).
+    pub fn username(q: &str) -> Option<FindBy> {
+        let q = q.trim().trim_start_matches('@');
+        let (nick, digits) = q.rsplit_once('.')?;
+        let nick_ok = (3..=32).contains(&nick.chars().count()) && nick.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !nick.starts_with(|c: char| c.is_ascii_digit());
+        (nick_ok && digits.len() >= 2 && digits.chars().all(|c| c.is_ascii_digit())).then(|| FindBy::Username(q.to_string()))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1453,5 +1484,25 @@ mod styled_tests {
         assert_eq!(&text[mention.start..mention.end], "@Alice");
         let bold = ranges.iter().find(|r| r.kind == RangeKind::Bold).unwrap();
         assert_eq!(&text[bold.start..bold.end], "bold");
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::FindBy;
+
+    #[test]
+    fn reads_what_the_box_holds() {
+        assert_eq!(FindBy::phone("+86 138-0013 8000"), Some(FindBy::Phone("+86 138-0013 8000".into())));
+        assert_eq!(FindBy::phone("13800138000"), Some(FindBy::Phone("13800138000".into())));
+        assert_eq!(FindBy::phone("1234"), None);
+        assert_eq!(FindBy::phone("Alice"), None);
+        assert_eq!(FindBy::username("@alice.42"), Some(FindBy::Username("alice.42".into())));
+        assert_eq!(FindBy::username("Ming_01.07"), Some(FindBy::Username("Ming_01.07".into())));
+        assert_eq!(FindBy::username("小明明.07"), None);
+        assert_eq!(FindBy::username("alice"), None);
+        assert_eq!(FindBy::username("al.42"), None);
+        assert_eq!(FindBy::username("alice.4"), None);
+        assert_eq!(FindBy::username("1alice.42"), None);
     }
 }

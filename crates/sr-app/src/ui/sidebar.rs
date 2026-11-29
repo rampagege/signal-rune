@@ -5,8 +5,8 @@ use rune_kit::{Kit, TextInput};
 
 use super::avatar::{avatar, badged};
 use super::{TITLEBAR, icons, signal_blue};
-use crate::State;
-use crate::model::{self, Status};
+use crate::model::{self, FindBy, Status};
+use crate::{NewChat, NewChatPage, State};
 
 /// What the list shows: threads matching the search, then contacts to start a chat with.
 pub enum Item {
@@ -85,6 +85,9 @@ fn item_key(s: &State, item: &Item) -> String {
 }
 
 pub fn sidebar(s: &State, k: &Kit) -> El {
+    if let Some(n) = &s.new_chat {
+        return new_chat(s, n, k);
+    }
     // Like Signal: nothing next to the title while connected; a warning while not.
     let offline = !s.status.is_empty() && !(s.status.starts_with("在线") || s.status.starts_with("Online"));
     let header = row().h(TITLEBAR).px(20.0).gap(8.0).center_y().window_drag();
@@ -104,17 +107,8 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
             el().grow(1.0)
         })
         .child(
-            el().key("compose").size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label(tr!("新建", "New")).help(tr!("新建聊天或群组", "New chat or group")).focusable(true)
-                .on_press_tx(|_: &mut State, tx: &mut Tx| {
-                    let menu = rune::PopupMenu::new()
-                        .item(rune::PopupItem::new("chat", tr!("新建聊天", "New chat")).symbol("square.and.pencil"))
-                        .item(rune::PopupItem::new("group", tr!("新建群组", "New group")).symbol("person.3"));
-                    tx.popup_menu(menu, "compose", |s: &mut State, picked, _| match picked.as_deref() {
-                        Some("chat") => s.search.focused = true,
-                        Some("group") => s.open_people_pick(None),
-                        _ => {}
-                    });
-                })
+            el().key("compose").size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label(tr!("新聊天", "New chat")).help(tr!("新聊天 (⌘N)", "New chat (⌘N)")).focusable(true)
+                .on_press(|s: &mut State| s.open_new_chat())
                 .child(icon(&icons::COMPOSE, 19.0).color(k.c.text_base)),
         );
     let search = TextInput::new(&s.search)
@@ -413,4 +407,252 @@ pub fn status_preview(_s: &State) -> El {
         .child(line(k.c.bg_base, k.c.text_muted, false))
         .child(line(signal_blue(), Color::WHITE.alpha(0.85), true))
         .child(line(k.c.bg_base, k.c.text_muted, true))
+}
+
+/// What the New chat panel lists.
+enum NewItem {
+    NewGroup,
+    ByUsername,
+    ByPhone,
+    /// The search box read as a username or phone number: find it.
+    Find(FindBy),
+    Header(&'static str),
+    NoteToSelf,
+    Contact(usize),
+    Group(usize),
+    Nothing,
+}
+
+fn new_items(s: &State) -> Vec<NewItem> {
+    let Some(n) = &s.new_chat else { return Vec::new() };
+    let q = n.query.text.trim().to_lowercase();
+    let mut out = Vec::new();
+    if q.is_empty() {
+        out.extend([NewItem::NewGroup, NewItem::ByUsername, NewItem::ByPhone]);
+    } else {
+        out.extend(FindBy::username(&q).or_else(|| FindBy::phone(&q)).map(NewItem::Find));
+    }
+    let fits = |title: &str| q.is_empty() || title.to_lowercase().contains(&q);
+    let me = s.threads.iter().find(|t| t.is_self);
+    let note = fits(tr!("备忘录", "Note to Self"));
+    let contacts: Vec<usize> = (0..s.contacts.len())
+        .filter(|i| {
+            let c = &s.contacts[*i];
+            fits(&s.title_of(&c.key, &c.title)) && !s.is_blocked(&c.key) && me.is_none_or(|m| m.key != c.key)
+        })
+        .collect();
+    if note || !contacts.is_empty() {
+        out.push(NewItem::Header(tr!("联系人", "Contacts")));
+        if note {
+            out.push(NewItem::NoteToSelf);
+        }
+        out.extend(contacts.into_iter().map(NewItem::Contact));
+    }
+    let mut groups: Vec<usize> = (0..s.threads.len())
+        .filter(|i| {
+            let t = &s.threads[*i];
+            t.is_group && !t.left && !s.is_blocked(&t.key) && fits(&s.title_of(&t.key, &t.title))
+        })
+        .collect();
+    groups.sort_by_cached_key(|i| s.title_of(&s.threads[*i].key, &s.threads[*i].title).to_lowercase());
+    if !groups.is_empty() {
+        out.push(NewItem::Header(tr!("群组", "Groups")));
+        out.extend(groups.into_iter().map(NewItem::Group));
+    }
+    if out.is_empty() {
+        out.push(NewItem::Nothing);
+    }
+    out
+}
+
+fn new_item_key(s: &State, item: &NewItem) -> String {
+    match item {
+        NewItem::NewGroup => "new-group".into(),
+        NewItem::ByUsername => "by-username".into(),
+        NewItem::ByPhone => "by-phone".into(),
+        NewItem::Find(by) => format!("find:{by:?}"),
+        NewItem::Header(h) => format!("h:{h}"),
+        NewItem::NoteToSelf => "note".into(),
+        NewItem::Contact(i) => format!("n:{}", s.contacts[*i].key),
+        NewItem::Group(i) => format!("g:{}", s.threads[*i].key),
+        NewItem::Nothing => "nothing".into(),
+    }
+}
+
+/// The chat Note to Self lives in: its thread, or our own ACI's.
+fn note_key(s: &State) -> String {
+    s.threads.iter().find(|t| t.is_self).map(|t| t.key.clone()).unwrap_or_else(|| format!("c:{}", s.account.aci))
+}
+
+/// Open what a row stands for (a press, or Return in the search box on the first row).
+fn new_item_press(s: &mut State, item: NewItem) {
+    match item {
+        NewItem::NewGroup => {
+            s.new_chat = None;
+            s.open_people_pick(None);
+        }
+        NewItem::ByUsername => s.new_chat_page(NewChatPage::Username, ""),
+        NewItem::ByPhone => s.new_chat_page(NewChatPage::Phone, ""),
+        NewItem::Find(by) => s.new_chat_find(Some(by)),
+        NewItem::NoteToSelf => {
+            let key = note_key(s);
+            s.new_chat_open(&key, tr!("备忘录", "Note to Self"));
+        }
+        NewItem::Contact(i) => {
+            let (key, title) = (s.contacts[i].key.clone(), s.contacts[i].title.clone());
+            s.new_chat_open(&key, &title);
+        }
+        NewItem::Group(i) => {
+            let (key, title) = (s.threads[i].key.clone(), s.threads[i].title.clone());
+            s.new_chat_open(&key, &title);
+        }
+        NewItem::Header(_) | NewItem::Nothing => {}
+    }
+}
+
+/// The panel's title band: back, and the title centred.
+fn new_chat_header(k: &Kit, title: &str) -> El {
+    row().h(TITLEBAR).px(10.0).gap(8.0).center_y().window_drag()
+        .child(el().size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label(tr!("返回", "Back")).help(tr!("返回", "Back")).focusable(true)
+            .on_press(|s: &mut State| s.new_chat_back())
+            .child(icon(&icons::BACK, 20.0).color(k.c.text_base)))
+        .child(row().grow(1.0).min_w(0.0).center().child(text(title.to_string()).font(crate::ui::ts(15.0, 700.0)).color(k.c.text_base).truncate()))
+        .child(el().size(30.0, 30.0))
+}
+
+/// One row: a round leading part, a title and an optional line under it.
+fn new_row(k: &Kit, label: String, lead: El, title: El, sub: Option<String>) -> El {
+    let mut words = col().grow(1.0).min_w(0.0).gap(1.0).child(title);
+    if let Some(sub) = sub.filter(|t| !t.is_empty()) {
+        words = words.child(text(sub).font(k.ty.text_xsmall).color(k.c.text_muted).truncate());
+    }
+    row().mx(8.0).px(10.0).py(7.0).gap(12.0).center_y().radius(12.0).hover(k.c.hover)
+        .role("button").label(label).focusable(true)
+        .child(lead)
+        .child(words)
+}
+
+fn action_row(k: &Kit, glyph: &'static rune::Icon, label: &str) -> El {
+    let lead = el().size(36.0, 36.0).radius(18.0).center().fill(k.c.text_base.alpha(0.1)).child(icon(glyph, 20.0).color(k.c.text_base));
+    new_row(k, label.to_string(), lead, text(label.to_string()).font(k.ty.ui_medium).color(k.c.text_base).truncate(), None)
+}
+
+fn new_item_row(s: &State, i: usize) -> El {
+    let k = crate::ui::kit(s.dark.get());
+    let items = new_items(s);
+    let Some(item) = items.into_iter().nth(i) else { return el() };
+    let name = |t: String| text(t).font(k.ty.ui_medium).color(k.c.text_base).truncate();
+    let row = match &item {
+        NewItem::NewGroup => action_row(&k, &icons::PEOPLE, tr!("新建群组", "New group")),
+        NewItem::ByUsername => action_row(&k, &icons::AT, tr!("按用户名查找", "Find by username")),
+        NewItem::ByPhone => action_row(&k, &icons::HASH, tr!("按手机号码查找", "Find by phone number")),
+        NewItem::Find(FindBy::Username(u)) => action_row(&k, &icons::AT, &trf!("查找用户名 {u}", "Find username {u}")),
+        NewItem::Find(FindBy::Phone(p)) => action_row(&k, &icons::HASH, &trf!("查找号码 {p}", "Find number {p}")),
+        NewItem::Header(h) => return row().px(20.0).pt(14.0).pb(6.0).child(text(*h).font(k.ty.text_xsmall_medium).color(k.c.text_muted)),
+        NewItem::Nothing => {
+            let q = s.new_chat.as_ref().map(|n| n.query.text.trim().to_string()).unwrap_or_default();
+            return col().px(20.0).py(18.0).child(text(trf!("没有找到「{q}」", "No results for “{q}”")).font(k.ty.small).color(k.c.text_muted).wrap());
+        }
+        NewItem::NoteToSelf => {
+            let key = note_key(s);
+            let title = super::official_title(name(tr!("备忘录", "Note to Self").into()).min_w(0.0), 15.0);
+            new_row(&k, tr!("备忘录", "Note to Self").into(), avatar(&k, &key, "", true, 36.0, None), title, None)
+        }
+        NewItem::Contact(c) => {
+            let c = &s.contacts[*c];
+            let title = s.title_of(&c.key, &c.title);
+            new_row(&k, title.clone(), avatar(&k, &c.key, &title, false, 36.0, s.avatars.get(&c.key)), name(title), Some(c.about.clone()))
+        }
+        NewItem::Group(g) => {
+            let t = &s.threads[*g];
+            let title = s.title_of(&t.key, &t.title);
+            new_row(&k, title.clone(), avatar(&k, &t.key, &title, false, 36.0, s.avatars.get(&t.key)), name(title), Some(t.subtitle.clone()))
+        }
+    };
+    col().w_full().py(1.0).child(row.on_press(move |s: &mut State| {
+        if let Some(item) = new_items(s).into_iter().nth(i) {
+            new_item_press(s, item);
+        }
+    }))
+}
+
+fn new_chat(s: &State, n: &NewChat, k: &Kit) -> El {
+    let side = col().key("sidebar").w(320.0).h_full().fill(k.c.bg_base);
+    match n.page {
+        NewChatPage::Home => {
+            let search = TextInput::new(&n.query)
+                .placeholder(tr!("姓名、用户名或手机号码", "Name, username or number"))
+                .leading_icon(&rune_kit::glyphs::SEARCH)
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.new_chat.as_mut().expect("new chat open").query)
+                .on_key(|s: &mut State, key: &rune::KeyEvent, _: &mut Tx| {
+                    if key.key != rune::Key::Escape {
+                        return false;
+                    }
+                    s.new_chat_back();
+                    true
+                })
+                // Return opens the first thing listed.
+                .on_submit(|s: &mut State, _: &mut Tx| {
+                    if s.new_chat.as_ref().is_some_and(|n| !n.query.text.trim().is_empty())
+                        && let Some(item) = new_items(s).into_iter().find(|it| !matches!(it, NewItem::Header(_) | NewItem::Nothing))
+                    {
+                        new_item_press(s, item);
+                    }
+                })
+                .build(k)
+                .key("new-chat-search");
+            let count = new_items(s).len();
+            let rows = col().key("new-chat-rows").growth(GrowthSpec::default())
+                .virtual_rows(count, 56.0, |s: &State, i| new_items(s).get(i).map(|it| new_item_key(s, it)).unwrap_or_default().into(), new_item_row)
+                .virtual_rows_version((n.query.text.clone(), s.contacts.len(), s.threads.len()));
+            side.child(new_chat_header(k, tr!("新聊天", "New chat")))
+                .child(row().px(12.0).pb(8.0).child(search))
+                .child(col().key("new-chat-scroll").scroll(ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).child(rows))
+        }
+        page => {
+            let by_name = page == NewChatPage::Username;
+            let field = TextInput::new(&n.field)
+                .placeholder(if by_name { tr!("用户名", "Username") } else { tr!("手机号码", "Phone number") })
+                .width(None)
+                .on_edit(|s: &mut State| &mut s.new_chat.as_mut().expect("new chat open").field)
+                .on_change(|s: &mut State, _: &mut Tx| {
+                    if let Some(n) = &mut s.new_chat {
+                        n.error = None;
+                    }
+                })
+                .on_key(|s: &mut State, key: &rune::KeyEvent, _: &mut Tx| {
+                    if key.key != rune::Key::Escape {
+                        return false;
+                    }
+                    s.new_chat_back();
+                    true
+                })
+                .on_submit(|s: &mut State, _: &mut Tx| s.new_chat_find(None))
+                .build(k)
+                .key("new-chat-field");
+            let hint = if by_name {
+                tr!("输入完整的用户名：昵称、一个点和后面的数字，例如 alice.42。", "Enter the whole username: the nickname, a dot and its digits, like alice.42.")
+            } else {
+                tr!("带上国家区号，例如 +86 138 0013 8000；不带时按你自己号码所在的国家。", "Include the country code, like +1 555 010 0199; without one, your own number's country is used.")
+            };
+            let mut body = col().px(16.0).pt(4.0).gap(10.0)
+                .child(field)
+                .child(text(hint).font(k.ty.small).color(k.c.text_muted).wrap());
+            if let Some(e) = &n.error {
+                body = body.child(text(e.clone()).font(k.ty.small).color(k.c.danger.fg).wrap());
+            }
+            let empty = n.field.text.trim().is_empty();
+            body = body.child(
+                row().pt(4.0).child(el().grow(1.0)).child(
+                    rune_kit::Button::new(if n.finding { tr!("正在查找…", "Looking…") } else { tr!("下一步", "Next") })
+                        .variant(rune_kit::ButtonVariant::Contrast)
+                        .disabled(n.finding || empty)
+                        .on_press(|s: &mut State| s.new_chat_find(None))
+                        .build(k),
+                ),
+            );
+            side.child(new_chat_header(k, if by_name { tr!("按用户名查找", "Find by username") } else { tr!("按手机号码查找", "Find by phone number") })).child(body)
+        }
+    }
 }

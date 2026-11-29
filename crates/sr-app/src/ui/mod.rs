@@ -97,7 +97,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         Vec::new()
     };
-    rune_kit::root(col().key("root").w_full().h_full().fill(k.c.page).child(body), layer)
+    // ⌘V with no field focused: a copied picture or file still goes to the open chat.
+    let root = col().key("root").w_full().h_full().fill(k.c.page).child(body).on_paste_content(|s: &mut State, content: &rune::ClipboardContent, _: &mut Tx| s.paste_outside(content));
+    rune_kit::root(root, layer)
 }
 
 /// The nav rail sits under the traffic lights: as wide as they need, plus room.

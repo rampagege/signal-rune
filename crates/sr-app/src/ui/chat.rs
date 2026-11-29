@@ -1004,9 +1004,8 @@ fn composer(s: &State, k: &Kit) -> El {
         .width(None)
         .on_edit(|s: &mut State| &mut s.composer)
         .on_submit(|s: &mut State, _: &mut Tx| s.send())
-        .build(k)
-        .key("composer")
-        // A pasted picture or file waits in the composer, as in Signal.
+        // A pasted picture or file waits in the composer, as in Signal. (On the builder: it
+        // reaches the inner editor only from here, not from the built El.)
         .on_input_paste(|s: &mut State, content: &rune::ClipboardContent, _: &mut Tx| {
             if !content.files().is_empty() {
                 s.stage(content.files());
@@ -1017,7 +1016,9 @@ fn composer(s: &State, k: &Kit) -> El {
             } else {
                 false
             }
-        });
+        })
+        .build(k)
+        .key("composer");
     let pill = row().grow(1.0).min_w(0.0).px(14.0).py(6.0).radius(18.0).fill(k.c.bg_button_neutral).center_y().child(field);
     let emoji = round_button(k, &icons::SMILE, tr!("表情", "Emoji"), s.emoji_open).key(super::picker::ANCHOR).on_press(|s: &mut State| s.toggle_picker());
     let attach = round_button(k, &icons::PLUS, tr!("发送附件", "Attach"), false).on_press_tx(|_: &mut State, tx: &mut Tx| {

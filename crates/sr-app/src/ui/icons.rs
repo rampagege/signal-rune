@@ -47,6 +47,8 @@ icon!(LEAVE, "sr-leave", r#"<g fill="none" stroke="currentColor" stroke-width="1
 
 icon!(PHONE, "sr-phone", r#"<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M8.2 4.5 6 4.6C5 4.7 4.3 5.6 4.5 6.6c1.2 6.6 6.3 11.7 12.9 12.9 1 .2 1.9-.5 2-1.5l.1-2.2a1 1 0 0 0-.7-1l-3-.9a1 1 0 0 0-1 .3l-1.3 1.4a12 12 0 0 1-4.9-4.9l1.4-1.3a1 1 0 0 0 .3-1l-.9-3a1 1 0 0 0-1-.7Z"/>"#);
 icon!(POLL, "sr-poll", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M5 7h9M5 12h14M5 17h6"/></g>"#);
+icon!(AT, "sr-at", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="3.4"/><path d="M15.4 12v1.3a2.35 2.35 0 0 0 4.7 0V12a8.1 8.1 0 1 0-3.2 6.45"/></g>"#);
+icon!(HASH, "sr-hash", r#"<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" d="M10 4.5 8.5 19.5M15.5 4.5 14 19.5M5.5 9.25h14M4.5 14.75h14"/>"#);
 icon!(PERSON, "sr-person", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="3.5"/><path d="M5.5 19c.8-3.2 3.3-5 6.5-5s5.7 1.8 6.5 5"/></g>"#);
 icon!(ONCE, "sr-once", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5a8.5 8.5 0 1 0 8.5 8.5" stroke-dasharray="2.4 2.6"/><path d="M20.5 12A8.5 8.5 0 0 0 12 3.5"/><path d="M10.5 9.5 12.5 8v8"/></g>"#);
 

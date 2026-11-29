@@ -70,6 +70,26 @@ pub struct PeoplePick {
     pub chosen: Vec<String>,
 }
 
+/// Signal's New chat panel, in place of the chat list: search contacts and groups, or find
+/// someone by username or phone number.
+pub struct NewChat {
+    pub page: NewChatPage,
+    /// The panel's search box.
+    pub query: TextEdit,
+    /// The username / phone number on those pages.
+    pub field: TextEdit,
+    /// A lookup is out.
+    pub finding: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NewChatPage {
+    Home,
+    Username,
+    Phone,
+}
+
 /// Where the updater is.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UpdateState {
@@ -217,6 +237,7 @@ pub struct State {
     /// Editing a group's name and description (thread key, fields).
     pub group_edit: Option<(String, TextEdit, TextEdit)>,
     pub people_pick: Option<PeoplePick>,
+    pub new_chat: Option<NewChat>,
     /// Our profile (given, family, about, emoji), once read; and its editor while open.
     pub my_profile: Option<(String, String, String, String)>,
     pub profile_edit: Option<(TextEdit, TextEdit, TextEdit)>,
@@ -430,6 +451,7 @@ impl Default for State {
             my_profile: None,
             group_edit: None,
             people_pick: None,
+            new_chat: None,
             profile_edit: None,
             selecting: None,
             forward_more: Vec::new(),
@@ -1313,6 +1335,88 @@ impl State {
                 self.cmd(Cmd::CreateGroup { title, members: acis });
             }
             _ => {}
+        }
+    }
+
+    /// Open the New chat panel (the compose button, ⌘N).
+    pub fn open_new_chat(&mut self) {
+        self.settings_open = false;
+        let mut query = TextEdit::new("");
+        query.focused = true;
+        self.new_chat = Some(NewChat { page: NewChatPage::Home, query, field: TextEdit::new(""), finding: false, error: None });
+    }
+
+    /// Its username or phone page, the field holding `prefill`.
+    pub fn new_chat_page(&mut self, page: NewChatPage, prefill: &str) {
+        if let Some(n) = &mut self.new_chat {
+            n.page = page;
+            n.error = None;
+            n.finding = false;
+            n.field = TextEdit::new(prefill);
+            n.field.set_caret(prefill.len());
+            n.field.focused = true;
+            n.query.focused = false;
+        }
+    }
+
+    /// Back: from a page to the panel, from the panel to the chat list.
+    pub fn new_chat_back(&mut self) {
+        match &mut self.new_chat {
+            Some(n) if n.page != NewChatPage::Home => {
+                n.page = NewChatPage::Home;
+                n.error = None;
+                n.finding = false;
+                n.field.focused = false;
+                n.query.focused = true;
+            }
+            _ => self.new_chat = None,
+        }
+    }
+
+    /// Look up what the page's field holds (or `by`, from a search-box suggestion).
+    pub fn new_chat_find(&mut self, by: Option<model::FindBy>) {
+        if self.new_chat.is_none() {
+            return;
+        }
+        if let Some(by) = &by {
+            let (page, text) = match by {
+                model::FindBy::Username(t) => (NewChatPage::Username, t.clone()),
+                model::FindBy::Phone(t) => (NewChatPage::Phone, t.clone()),
+            };
+            self.new_chat_page(page, &text);
+        }
+        let Some(n) = &mut self.new_chat else { return };
+        let text = n.field.text.trim().to_string();
+        if n.finding || text.is_empty() {
+            return;
+        }
+        let by = match n.page {
+            NewChatPage::Username => model::FindBy::Username(text),
+            NewChatPage::Phone => model::FindBy::Phone(text),
+            NewChatPage::Home => return,
+        };
+        n.finding = true;
+        n.error = None;
+        self.cmd(Cmd::Find(by));
+    }
+
+    /// A contact, group or Note to Self from the panel: open it and leave the panel.
+    pub fn new_chat_open(&mut self, key: &str, title: &str) {
+        self.new_chat = None;
+        self.open_contact(key, title);
+    }
+
+    /// A paste with no text field focused: files or a picture go to the open chat's composer.
+    pub fn paste_outside(&mut self, content: &rune::ClipboardContent) {
+        let Some(key) = self.selected.clone() else { return };
+        let open = self.threads.iter().any(|t| t.key == key && !t.left);
+        if self.screen != Screen::Main || self.locked || self.settings_open || !open || self.is_blocked(&key) || self.is_request(&key) || self.selecting.is_some() {
+            return;
+        }
+        if !content.files().is_empty() {
+            self.stage(content.files());
+        } else if let Some(img) = content.image() {
+            self.stage_png(img.png());
         }
     }
 
@@ -2834,6 +2938,20 @@ impl State {
                 }
             }
             Event::Contacts(contacts) => self.contacts = contacts,
+            Event::Found(result) => match result {
+                // Only for a lookup still waited on (not one left with Back).
+                Ok((key, title)) => {
+                    if self.new_chat.as_ref().is_some_and(|n| n.finding) {
+                        self.new_chat_open(&key, &title);
+                    }
+                }
+                Err(e) => {
+                    if let Some(n) = self.new_chat.as_mut().filter(|n| n.finding) {
+                        n.finding = false;
+                        n.error = Some(e);
+                    }
+                }
+            },
             Event::Account { device_id, number, aci } => self.account = Account { device_id, number, aci },
             Event::Keychain { saved, error, quiet } => {
                 self.keychain_saved = saved;
@@ -3141,6 +3259,10 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         if s.selecting.take().is_some() || s.info.take().is_some() || s.confirm_delete_chat.take().is_some() {
             return true;
         }
+        if s.new_chat.is_some() {
+            s.new_chat_back();
+            return true;
+        }
         if s.details_open {
             s.details_open = false;
             return true;
@@ -3154,10 +3276,12 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     let Some(c) = key.edit_command() else { return false };
     match (c, m.shift) {
         // ⌘F search; ⌘⇧F search this chat; ⌘N new chat.
-        ('f', false) | ('n', false) => {
+        ('f', false) => {
             s.settings_open = false;
+            s.new_chat = None;
             s.search.focused = true;
         }
+        ('n', false) => s.open_new_chat(),
         ('f', true) => s.search_chat(),
         // ⌘⇧J emoji, ⌘⇧G stickers (the picker).
         ('j', true) | ('g', true) => {
@@ -3770,9 +3894,9 @@ fn main() {
                     }
                     "people" => {
                         s.contacts = vec![
-                            model::ContactRow { key: "c:a".into(), title: "Alice 王".into() },
-                            model::ContactRow { key: "c:b".into(), title: "Bob".into() },
-                            model::ContactRow { key: "c:c".into(), title: "Carol".into() },
+                            model::ContactRow { key: "c:a".into(), title: "Alice 王".into(), about: String::new() },
+                            model::ContactRow { key: "c:b".into(), title: "Bob".into(), about: String::new() },
+                            model::ContactRow { key: "c:c".into(), title: "Carol".into(), about: String::new() },
                         ];
                         s.open_people_pick(None);
                         if let Some(p) = &mut s.people_pick {
@@ -3784,6 +3908,28 @@ fn main() {
                         if let Some(m) = s.msgs.iter_mut().rev().find(|m| m.mine && !m.notice) {
                             m.body = "https://item.taobao.com/item.htm?id=655523687130&mi_id=0000OEha4eJS82Tj_5N8FiBhVQmlWJwZBh7pknDFeA714d-468f-a965-cdbf2978cc11&scm=1007.71991.516719.0&skuId=5118665402539&xxc=home_recommend ++这不是现成的吗".into();
                             m.ranges.clear();
+                        }
+                    }
+                    "newchat" | "newchat-q" | "newchat-phone" => {
+                        s.contacts = vec![
+                            model::ContactRow { key: "c:a".into(), title: "Alice 王".into(), about: "🏸 周末打球".into() },
+                            model::ContactRow { key: "c:b".into(), title: "Bob".into(), about: String::new() },
+                            model::ContactRow { key: "c:c".into(), title: "Carol".into(), about: "在山里，回复慢".into() },
+                        ];
+                        s.open_new_chat();
+                        match which.as_str() {
+                            "newchat-q" => {
+                                if let Some(n) = &mut s.new_chat {
+                                    n.query = TextEdit::new("+86 138");
+                                }
+                            }
+                            "newchat-phone" => {
+                                s.new_chat_page(NewChatPage::Phone, "+1 555 010 0199");
+                                if let Some(n) = &mut s.new_chat {
+                                    n.error = Some(tr!("+1 555-010-0199 没有使用 Signal", "+1 555-010-0199 isn't on Signal").into());
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     "general" => {

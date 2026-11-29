@@ -21,6 +21,9 @@ if gh_ release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then echo "$TAG is al
 
 # Release build in its own target dir; no home or checkout paths in the binary.
 export CARGO_TARGET_DIR="$PWD/target/dist"
+# C and C++ dependencies (BoringSSL, SQLCipher) keep __FILE__ paths unless mapped too.
+MAP="-ffile-prefix-map=$PWD=. -ffile-prefix-map=$HOME=~"
+export CFLAGS="$MAP" CXXFLAGS="$MAP"
 RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=." cargo build --release -p sr-app
 BIN="$CARGO_TARGET_DIR/release/sr-app"
 # (Counted, not `grep -q`: an early exit would fail `strings` and, under pipefail, the check.)

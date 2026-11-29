@@ -84,6 +84,8 @@ pub enum Cmd {
     /// Find messages containing `query`, in one chat or all; answered with `Event::SearchHits`
     /// (a newer search cancels an older one).
     Search { seq: u64, query: String, thread: Option<String> },
+    /// Find someone by username or phone number; answered with `Event::Found`.
+    Find(model::FindBy),
     /// A new profile photo (a square JPEG), or none.
     SetAvatar(Option<Vec<u8>>),
     /// Our profile (name, about); answered with `Event::MyProfile`.
@@ -126,6 +128,8 @@ pub enum Event {
     /// Receipts for our messages sent at these timestamps.
     Receipt { status: Status, timestamps: Vec<u64> },
     Contacts(Vec<ContactRow>),
+    /// Who a `Cmd::Find` found: their chat key and the name to show, or why not.
+    Found(Result<(String, String), String>),
     Fetched { key: String, result: Result<Vec<u8>, String> },
     Account { device_id: u32, number: String, aci: String },
     /// Whether the Keychain holds the passphrase now, with an error to show.
@@ -350,14 +354,14 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
     out.send(Event::Keychain { saved: rune::credentials::Credentials::system().read(KEYCHAIN_SERVICE).ok().flatten().is_some(), error: None, quiet: true });
     let st = manager.settings();
     out.send(Event::Privacy { read_receipts: st.read_receipts, typing: st.typing_indicators });
-    out.send(Event::Contacts(contacts(&names)));
+    out.send(Event::Contacts(contacts(&manager, &names).await));
 
     // Contacts and groups from Storage Service, then refresh names and threads.
     match manager.sync_from_storage_service().await {
         Ok(()) => {
             names = load_names(&manager).await;
             out.send(Event::Threads(threads(&manager, &names).await));
-            out.send(Event::Contacts(contacts(&names)));
+            out.send(Event::Contacts(contacts(&manager, &names).await));
         }
         Err(e) => out.send(Event::Notice(trf!("同步联系人失败：{e}", "Couldn't sync contacts: {e}"))),
     }
@@ -548,6 +552,19 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 Ok(()) => out.send(Event::Blocked { thread, blocked }),
                 Err(e) => out.send(Event::Notice(trf!("{}失败：{e:#}", "{} failed: {e:#}", if blocked { tr!("屏蔽", "Block") } else { tr!("解除屏蔽", "Unblock") }))),
             },
+            Cmd::Find(by) => {
+                // Found people keep the name they were found by (until a profile gives one).
+                match find(&mut manager, by).await {
+                    Ok((uuid, key, title)) => {
+                        names.by_uuid.entry(uuid).or_insert_with(|| title.clone());
+                        let mut known = crate::prefs::Known::load();
+                        known.names.entry(uuid.to_string()).or_insert_with(|| title.clone());
+                        known.save();
+                        out.send(Event::Found(Ok((key, title))));
+                    }
+                    Err(e) => out.send(Event::Found(Err(e))),
+                }
+            }
             Cmd::Search { seq, query, thread } => {
                 if let Some(old) = searching.take() {
                     old.abort();
@@ -1919,15 +1936,63 @@ async fn thread_row(manager: &Manager<SqliteStore, Registered>, thread: &Thread,
     }
 }
 
-fn contacts(names: &Names) -> Vec<ContactRow> {
-    let mut rows: Vec<ContactRow> = names
-        .by_uuid
-        .iter()
-        .filter(|(uuid, _)| names.me.as_ref() != Some(*uuid))
-        .map(|(uuid, name)| ContactRow { key: thread_key(&Thread::Contact(ServiceId::Aci((*uuid).into()))), title: name.clone() })
-        .collect();
-    rows.sort_by(|a, b| a.title.cmp(&b.title));
+async fn contacts(manager: &Manager<SqliteStore, Registered>, names: &Names) -> Vec<ContactRow> {
+    let store = manager.store();
+    let mut rows = Vec::new();
+    for (uuid, name) in &names.by_uuid {
+        if names.me.as_ref() == Some(uuid) {
+            continue;
+        }
+        let id = ServiceId::Aci((*uuid).into());
+        // The about line from the cached profile only: no network for a list.
+        let mut about = String::new();
+        if let Ok(Some(pk)) = store.profile_key(&id).await
+            && let Ok(Some(p)) = store.profile(*uuid, pk).await
+        {
+            about = [p.about_emoji.unwrap_or_default(), p.about.unwrap_or_default()].join(" ").trim().to_string();
+        }
+        rows.push(ContactRow { key: thread_key(&Thread::Contact(id)), title: name.clone(), about });
+    }
+    rows.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
     rows
+}
+
+/// Look someone up: a username through the unidentified websocket, a phone number through
+/// contact discovery (both on presage's shared sockets, so receiving isn't displaced).
+/// Gives their ACI, chat key and the name to show for now.
+async fn find(manager: &mut Manager<SqliteStore, Registered>, by: model::FindBy) -> Result<(presage::libsignal_service::prelude::Uuid, String, String), String> {
+    use presage::libsignal_service::prelude::phonenumber;
+    let (aci, title) = match by {
+        model::FindBy::Username(name) => {
+            let name = name.trim().trim_start_matches('@').to_string();
+            if presage::libsignal_service::protocol::Username::new(&name).is_err() {
+                return Err(tr!("用户名格式不对：昵称后面要有一个点和至少两位数字，例如 alice.42", "That isn't a username: a nickname, a dot and at least two digits, like alice.42").into());
+            }
+            match manager.lookup_username(&name).await {
+                Ok(Some(aci)) => (aci, name),
+                Ok(None) => return Err(trf!("没有人使用用户名 {name}", "No one has the username {name}")),
+                Err(e) => return Err(trf!("查找失败：{e}", "Couldn't look it up: {e}")),
+            }
+        }
+        model::FindBy::Phone(raw) => {
+            // Without a "+", in our own country (as the phone reads a number).
+            let own = manager.registration_data().phone_number.country().id();
+            let number = phonenumber::parse(if raw.trim().starts_with('+') { None } else { own }, raw.trim())
+                .ok()
+                .filter(phonenumber::is_valid)
+                .ok_or_else(|| tr!("这不是一个有效的手机号码", "That isn't a valid phone number").to_string())?;
+            let shown = number.format().mode(phonenumber::Mode::International).to_string();
+            match manager.discover_contacts_by_phone_number([&number]).await {
+                Ok(found) => match found.into_iter().next().and_then(|(_, id)| id) {
+                    Some(ServiceId::Aci(aci)) => (aci, shown),
+                    _ => return Err(trf!("{shown} 没有使用 Signal", "{shown} isn't on Signal")),
+                },
+                Err(e) => return Err(trf!("查找失败：{e}", "Couldn't look it up: {e}")),
+            }
+        }
+    };
+    let uuid: presage::libsignal_service::prelude::Uuid = aci.into();
+    Ok((uuid, thread_key(&Thread::Contact(ServiceId::Aci(aci))), title))
 }
 
 async fn history(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names) -> Vec<Msg> {
