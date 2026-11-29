@@ -11,6 +11,7 @@ rune = { workspace = true, features = ["native-file-dialog"] }
 rune-kit.workspace = true
 rune-notify.workspace = true
 rune-mac.workspace = true
+rune-i18n.workspace = true
 presage.workspace = true
 presage-store-sqlite.workspace = true
 anyhow.workspace = true

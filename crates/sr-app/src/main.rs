@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+#[macro_use]
+mod i18n;
 mod backend;
 mod cache;
 mod model;
@@ -515,7 +517,7 @@ impl Default for State {
             voice_tx,
             voice_rx,
             waker: None,
-            status: "启动中…".into(),
+            status: tr!("启动中…", "Starting…").into(),
             notice: None,
             dark: std::cell::Cell::new(true),
             backend: None,
@@ -541,11 +543,11 @@ impl State {
         }
         if self.new_store {
             if passphrase.chars().count() < 8 {
-                self.unlock_error = Some("口令至少 8 个字符".into());
+                self.unlock_error = Some(tr!("口令至少 8 个字符", "The passphrase needs at least 8 characters").into());
                 return;
             }
             if passphrase != self.confirm.text {
-                self.unlock_error = Some("两次输入不一致，请重新输入".into());
+                self.unlock_error = Some(tr!("两次输入不一致，请重新输入", "The two entries differ; try again").into());
                 self.confirm.clear();
                 return;
             }
@@ -804,9 +806,9 @@ impl State {
         let (target_ts, target_aci) = (m.ts, m.sender_aci.clone());
         let Ok(target_uuid) = target_aci.parse::<presage::libsignal_service::prelude::Uuid>() else { return };
         let count = count + 1;
-        model::apply_aimed(&mut self.msgs, &model::Aimed::Vote { target_ts, target_aci, voter_aci: me, voter: "你".into(), options: options.clone(), count });
+        model::apply_aimed(&mut self.msgs, &model::Aimed::Vote { target_ts, target_aci, voter_aci: me, voter: tr!("你", "You").into(), options: options.clone(), count });
         let vote = presage::proto::data_message::PollVote { target_author_aci_binary: Some(target_uuid.as_bytes().to_vec()), target_sent_timestamp: Some(target_ts), option_indexes: options, vote_count: Some(count) };
-        self.send_data(presage::proto::DataMessage { poll_vote: Some(vote), ..Default::default() }, "投票");
+        self.send_data(presage::proto::DataMessage { poll_vote: Some(vote), ..Default::default() }, tr!("投票", "Vote"));
     }
 
     /// End our poll.
@@ -816,7 +818,7 @@ impl State {
         p.ended = true;
         let ts = m.ts;
         let end = presage::proto::data_message::PollTerminate { target_sent_timestamp: Some(ts) };
-        self.send_data(presage::proto::DataMessage { poll_terminate: Some(end), ..Default::default() }, "结束投票");
+        self.send_data(presage::proto::DataMessage { poll_terminate: Some(end), ..Default::default() }, tr!("结束投票", "End poll"));
     }
 
     /// Pin a message in the chat (or take it down), for everyone in it.
@@ -836,10 +838,10 @@ impl State {
         self.msgs.push(Msg {
             id: format!("{now}-{}", self.account.aci),
             ts: now,
-            sender: "我".into(),
+            sender: tr!("我", "Me").into(),
             sender_aci: self.account.aci.clone(),
             mine: true,
-            body: if pin { "你置顶了一条消息".into() } else { "你取消置顶了一条消息".into() },
+            body: if pin { tr!("你置顶了一条消息", "You pinned a message").into() } else { tr!("你取消置顶了一条消息", "You unpinned a message").into() },
             atts: Vec::new(),
             quote: None,
             preview: None,
@@ -853,7 +855,7 @@ impl State {
             extra: model::Extra::Pin { target_ts, target_aci, pinned: pin, until: None },
         });
         self.pin_index = 0;
-        self.send_data(message, if pin { "置顶" } else { "取消置顶" });
+        self.send_data(message, if pin { tr!("置顶", "Pin") } else { tr!("取消置顶", "Unpin") });
     }
 
     /// Pinned messages now, newest pin first: (row id of the pinned message).
@@ -1044,7 +1046,7 @@ impl State {
         if !typed.is_empty() {
             return Some(typed.to_string());
         }
-        let cat = gif::CATEGORIES[self.gif_cat.min(gif::CATEGORIES.len() - 1)].1;
+        let cat = gif::CATEGORIES[self.gif_cat.min(gif::CATEGORIES.len() - 1)].2;
         (!cat.is_empty()).then(|| cat.to_string())
     }
 
@@ -1249,7 +1251,7 @@ impl State {
         let old_desc = self.details.as_ref().filter(|x| x.key == key).map(|x| x.description.clone()).unwrap_or_default();
         let (title, desc) = (t.text.trim().to_string(), d.text.trim().to_string());
         if title.is_empty() {
-            self.notice = Some("群名不能为空".into());
+            self.notice = Some(tr!("群名不能为空", "The group needs a name").into());
             return;
         }
         if title != old_title {
@@ -1262,12 +1264,12 @@ impl State {
 
     /// A new group photo from a file.
     pub fn pick_group_avatar(&mut self, tx: &mut Tx) {
-        let options = rune::FileDialogOptions { title: "选择群头像".into(), ..Default::default() }.filter("图片", &["jpg", "jpeg", "png", "heic", "webp", "gif"]);
+        let options = rune::FileDialogOptions { title: tr!("选择群头像", "Choose a group photo").into(), ..Default::default() }.filter(tr!("图片", "Images"), &["jpg", "jpeg", "png", "heic", "webp", "gif"]);
         tx.open_file(options, |s: &mut State, result, _| {
             if let Ok(Some(path)) = result {
                 match groups::avatar_jpeg(&path) {
                     Some(jpeg) => s.group_change(groups::Change::Avatar(jpeg)),
-                    None => s.notice = Some("这张图片读不了".into()),
+                    None => s.notice = Some(tr!("这张图片读不了", "Can't read that image").into()),
                 }
             }
         });
@@ -1303,11 +1305,11 @@ impl State {
             None => {
                 let title = p.title.text.trim().to_string();
                 if title.is_empty() {
-                    self.notice = Some("请给群组起个名字".into());
+                    self.notice = Some(tr!("请给群组起个名字", "Give the group a name").into());
                     self.people_pick = Some(PeoplePick { title: p.title, query: p.query, chosen: p.chosen, add_to: None });
                     return;
                 }
-                self.notice = Some("正在创建群组…".into());
+                self.notice = Some(tr!("正在创建群组…", "Creating the group…").into());
                 self.cmd(Cmd::CreateGroup { title, members: acis });
             }
             _ => {}
@@ -1316,15 +1318,15 @@ impl State {
 
     /// A new profile photo from a file (the centre square, 640 px), shown here at once.
     pub fn pick_my_avatar(&mut self, tx: &mut Tx) {
-        let options = rune::FileDialogOptions { title: "选择头像".into(), ..Default::default() }.filter("图片", &["jpg", "jpeg", "png", "heic", "heif", "webp", "gif"]);
+        let options = rune::FileDialogOptions { title: tr!("选择头像", "Choose a profile photo").into(), ..Default::default() }.filter(tr!("图片", "Images"), &["jpg", "jpeg", "png", "heic", "heif", "webp", "gif"]);
         tx.open_file(options, |s: &mut State, result, _| {
             if let Ok(Some(path)) = result {
                 match groups::open_image(&path).and_then(|img| groups::square_jpeg(&img, 640)) {
                     Some(jpeg) => {
-                        s.notice = Some("正在更新头像…".into());
+                        s.notice = Some(tr!("正在更新头像…", "Updating your profile photo…").into());
                         s.cmd(Cmd::SetAvatar(Some(jpeg)));
                     }
-                    None => s.notice = Some("这张图片读不了".into()),
+                    None => s.notice = Some(tr!("这张图片读不了", "Can't read that image").into()),
                 }
             }
         });
@@ -1332,6 +1334,14 @@ impl State {
 
     pub fn remove_my_avatar(&mut self) {
         self.cmd(Cmd::SetAvatar(None));
+    }
+
+    /// Switch the interface language; what's on screen follows at once.
+    pub fn set_language(&mut self, language: prefs::Language) {
+        self.set_prefs(|p| p.language = language);
+        i18n::apply(language);
+        self.timeline_epoch += 1;
+        self.cmd(Cmd::RefreshThreads);
     }
 
     // ---------- updates ----------
@@ -1434,7 +1444,7 @@ impl State {
         let Some((g, f, a)) = self.profile_edit.take() else { return };
         let given = g.text.trim().to_string();
         if given.is_empty() {
-            self.notice = Some("名字不能为空".into());
+            self.notice = Some(tr!("名字不能为空", "The name can't be empty").into());
             self.profile_edit = Some((g, f, a));
             return;
         }
@@ -1634,7 +1644,7 @@ impl State {
         let att = Att { key: st.key(), kind: model::AttKind::Sticker, mime: "image/webp".into(), name: None, size: 0, dims: None, pointer: None, local: None };
         self.next_local += 1;
         let local_id = format!("local-{}", self.next_local);
-        let msg = Msg { id: local_id.clone(), ts: model::now_millis(), sender: "我".into(), sender_aci: self.account.aci.clone(), mine: true, body: String::new(), atts: vec![att], quote: None, preview: None, reactions: Vec::new(), status: Status::Sending, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None };
+        let msg = Msg { id: local_id.clone(), ts: model::now_millis(), sender: tr!("我", "Me").into(), sender_aci: self.account.aci.clone(), mine: true, body: String::new(), atts: vec![att], quote: None, preview: None, reactions: Vec::new(), status: Status::Sending, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None };
         let preview = msg.preview();
         self.msgs.push(msg);
         if let Some(i) = self.threads.iter().position(|t| t.key == thread) {
@@ -1800,9 +1810,9 @@ impl State {
             Ok(note) if note.duration >= 1.0 => self.send_paths(vec![note.path], model::SendKind::Voice),
             Ok(note) => {
                 let _ = std::fs::remove_file(&note.path);
-                self.notice = Some("语音消息太短，没有发送".into());
+                self.notice = Some(tr!("语音消息太短，没有发送", "Voice message too short; not sent").into());
             }
-            Err(e) => self.notice = Some(format!("录音失败：{e}")),
+            Err(e) => self.notice = Some(trf!("录音失败：{e}", "Recording failed: {e}")),
         }
     }
 
@@ -1822,9 +1832,9 @@ impl State {
             }
             Ok(note) => {
                 let _ = std::fs::remove_file(&note.path);
-                self.notice = Some("语音消息太短，没有保存".into());
+                self.notice = Some(tr!("语音消息太短，没有保存", "Voice message too short; not kept").into());
             }
-            Err(e) => self.notice = Some(format!("录音失败：{e}")),
+            Err(e) => self.notice = Some(trf!("录音失败：{e}", "Recording failed: {e}")),
         }
     }
 
@@ -1863,9 +1873,9 @@ impl State {
             rune::RecorderState::Failed(e) => {
                 self.recording = None;
                 self.notice = Some(if e.contains("denied") {
-                    "没有麦克风权限：请在「系统设置 > 隐私与安全性 > 麦克风」中允许 sr".into()
+                    tr!("没有麦克风权限：请在「系统设置 > 隐私与安全性 > 麦克风」中允许 sr", "No microphone access: allow sr in System Settings > Privacy & Security > Microphone").into()
                 } else {
-                    format!("无法录音：{e}")
+                    trf!("无法录音：{e}", "Can't record: {e}")
                 });
                 return true;
             }
@@ -1932,7 +1942,7 @@ impl State {
         }
         self.next_local += 1;
         let local_id = format!("local-{}", self.next_local);
-        let msg = Msg { id: local_id.clone(), ts: model::now_millis(), sender: "我".into(), sender_aci: self.account.aci.clone(), mine: true, body: text.clone(), atts, quote: None, preview: None, reactions: Vec::new(), status: Status::Sending, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None };
+        let msg = Msg { id: local_id.clone(), ts: model::now_millis(), sender: tr!("我", "Me").into(), sender_aci: self.account.aci.clone(), mine: true, body: text.clone(), atts, quote: None, preview: None, reactions: Vec::new(), status: Status::Sending, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None };
         let preview = msg.preview();
         self.msgs.push(msg);
         if files {
@@ -1969,7 +1979,7 @@ impl State {
     pub fn stage_png(&mut self, png: &[u8]) {
         let dir = std::env::temp_dir().join("sr-paste");
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("粘贴的图片-{}.png", chrono::Local::now().format("%H%M%S%3f")));
+        let path = dir.join(trf!("粘贴的图片-{}.png", "Pasted image-{}.png", chrono::Local::now().format("%H%M%S%3f")));
         if std::fs::write(&path, png).is_ok() {
             self.stage(&[path]);
         }
@@ -2021,7 +2031,7 @@ impl State {
             row.last_status = Status::Sending;
             self.threads.insert(0, row);
         }
-        self.notice = Some(format!("已转发到「{}」", self.threads.iter().find(|t| t.key == thread).map(|t| self.title_of(&t.key, &t.title)).unwrap_or_default()));
+        self.notice = Some(trf!("已转发到「{}」", "Forwarded to “{}”", self.threads.iter().find(|t| t.key == thread).map(|t| self.title_of(&t.key, &t.title)).unwrap_or_default()));
     }
 
     /// Edit our message: its text into the composer; the next send replaces it.
@@ -2037,7 +2047,7 @@ impl State {
         let Some(thread) = self.selected.clone() else { return };
         let Some(m) = self.msgs.iter_mut().find(|m| m.id == id) else { return };
         let target = m.ts;
-        m.body = model::DELETED.into();
+        m.body = model::deleted_text().into();
         m.atts.clear();
         m.ranges.clear();
         m.quote = None;
@@ -2115,15 +2125,15 @@ impl State {
         };
         let ext = mime_guess::get_mime_extensions_str(&a.mime).and_then(|e| e.first()).copied().unwrap_or("bin");
         let name = a.name.clone().unwrap_or_else(|| format!("signal-{}.{ext}", chrono::Local::now().format("%Y-%m-%d-%H%M%S")));
-        let options = rune::FileDialogOptions { title: "另存为".into(), file_name: Some(name), ..Default::default() };
+        let options = rune::FileDialogOptions { title: tr!("另存为", "Save As").into(), file_name: Some(name), ..Default::default() };
         tx.save_file(options, move |s: &mut State, result, _| match result {
             Ok(Some(path)) => {
                 if let Err(e) = std::fs::write(&path, &bytes) {
-                    s.notice = Some(format!("保存失败：{e}"));
+                    s.notice = Some(trf!("保存失败：{e}", "Couldn't save: {e}"));
                 }
             }
             Ok(None) => {}
-            Err(e) => s.notice = Some(format!("保存失败：{e}")),
+            Err(e) => s.notice = Some(trf!("保存失败：{e}", "Couldn't save: {e}")),
         });
     }
 
@@ -2160,7 +2170,7 @@ impl State {
             target_aci: m.sender_aci.clone(),
             target_ts: m.ts,
             reactor_aci: me,
-            reactor: "我".into(),
+            reactor: tr!("我", "Me").into(),
         };
         model::apply_reaction(&mut self.msgs, &r);
         self.cmd(Cmd::React { thread, emoji: r.emoji, remove, target_aci: r.target_aci, target_ts: r.target_ts });
@@ -2401,8 +2411,8 @@ impl State {
         if let Some(d) = self.details.as_mut().filter(|d| d.key == thread) {
             d.timer = secs;
         }
-        let body = if secs == 0 { "你关闭了限时消息".to_string() } else { format!("你将限时消息设置为 {}", model::timer_label(secs)) };
-        self.msgs.push(Msg { id: format!("timer-{}", model::now_millis()), ts: model::now_millis(), sender: "我".into(), sender_aci: self.account.aci.clone(), mine: true, body, atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Sent, expire_secs: 0, notice: true, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None });
+        let body = if secs == 0 { tr!("你关闭了限时消息", "You turned off disappearing messages").to_string() } else { trf!("你将限时消息设置为 {}", "You set disappearing messages to {}", model::timer_label(secs)) };
+        self.msgs.push(Msg { id: format!("timer-{}", model::now_millis()), ts: model::now_millis(), sender: tr!("我", "Me").into(), sender_aci: self.account.aci.clone(), mine: true, body, atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Sent, expire_secs: 0, notice: true, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None });
         self.cmd(Cmd::SetTimer { thread, secs });
     }
 
@@ -2421,7 +2431,7 @@ impl State {
         match prefs::set_launch_at_login(on) {
             Ok(()) => {
                 self.set_prefs(|p| p.launch_at_login = on);
-                self.settings_note = if on { "已设为开机启动".into() } else { "已取消开机启动".into() };
+                self.settings_note = if on { tr!("已设为开机启动", "sr now opens at login").into() } else { tr!("已取消开机启动", "sr no longer opens at login").into() };
             }
             Err(e) => self.settings_note = e,
         }
@@ -2429,10 +2439,10 @@ impl State {
 
     pub fn test_notification(&mut self) {
         if shell::notifications_available() {
-            shell::notify("sr-test", "", "sr", "通知正常 ✅", self.prefs.notify_sound);
-            self.settings_note = "已发送测试通知（第一次会请求权限）".into();
+            shell::notify("sr-test", "", "sr", tr!("通知正常 ✅", "Notifications work ✅"), self.prefs.notify_sound);
+            self.settings_note = tr!("已发送测试通知（第一次会请求权限）", "Test notification sent (macOS asks for permission the first time)").into();
         } else {
-            self.settings_note = "通知不可用：需要从 ~/Applications/sr.app 启动（scripts/install-app.sh）".into();
+            self.settings_note = tr!("通知不可用：需要从 ~/Applications/sr.app 启动（scripts/install-app.sh）", "Notifications need sr to run from ~/Applications/sr.app (scripts/install-app.sh)").into();
         }
     }
 
@@ -2446,8 +2456,8 @@ impl State {
                 let title = if thread.is_group { format!("{} · {name}", self.title_of(&format!("c:{}", msg.sender_aci), &msg.sender)) } else { name };
                 (title, msg.preview())
             }
-            prefs::Preview::NameOnly => (self.title_of(&thread.key, &thread.title), "新消息".to_string()),
-            prefs::Preview::Nothing => ("sr".to_string(), "新消息".to_string()),
+            prefs::Preview::NameOnly => (self.title_of(&thread.key, &thread.title), tr!("新消息", "New message").to_string()),
+            prefs::Preview::Nothing => ("sr".to_string(), tr!("新消息", "New message").to_string()),
         };
         let id = format!("n-{}", msg.id);
         shell::notify(&id, &thread.key, &title, &body, self.prefs.notify_sound);
@@ -2488,7 +2498,7 @@ impl State {
     pub fn relink_with_history(&mut self) {
         if self.relink_armed {
             self.cmd(Cmd::UnlinkAndRelink);
-            self.settings_note = "正在解除关联，马上重启…".into();
+            self.settings_note = tr!("正在解除关联，马上重启…", "Unlinking, restarting…").into();
         } else {
             self.relink_armed = true;
         }
@@ -2497,7 +2507,7 @@ impl State {
     pub fn unlink(&mut self) {
         if self.unlink_armed {
             self.cmd(Cmd::UnlinkAndQuit);
-            self.settings_note = "正在解除关联…".into();
+            self.settings_note = tr!("正在解除关联…", "Unlinking…").into();
         } else {
             self.unlink_armed = true;
         }
@@ -2569,7 +2579,7 @@ impl State {
             model::Quote {
                 target_ts: m.ts,
                 target_aci: m.sender_aci.clone(),
-                author: if m.mine { "您".into() } else { m.sender.clone() },
+                author: if m.mine { tr!("您", "You").into() } else { m.sender.clone() },
                 text: if label { first.map(|a| model::kind_label(&a.mime, a.name.as_deref())).unwrap_or_default() } else { m.body.clone() },
                 label,
                 thumb: first.filter(|a| a.is_visual()).cloned(),
@@ -2583,7 +2593,7 @@ impl State {
         self.msgs.push(Msg {
             id: local_id.clone(),
             ts: model::now_millis(),
-            sender: "我".into(),
+            sender: tr!("我", "Me").into(),
             sender_aci: self.account.aci.clone(),
             mine: true,
             body: text.clone(),
@@ -2691,14 +2701,14 @@ impl State {
                 }
             }
             Event::GroupCreated(thread) => {
-                self.notice = Some("群组已创建".into());
+                self.notice = Some(tr!("群组已创建", "Group created").into());
                 self.select(&thread);
             }
             Event::Left(thread) => {
                 if let Some(t) = self.threads.iter_mut().find(|t| t.key == thread) {
                     t.left = true;
                 }
-                self.notice = Some("已退出群组".into());
+                self.notice = Some(tr!("已退出群组", "Left the group").into());
             }
             Event::Blocked { thread, blocked } => {
                 self.chat_sync.entry(thread).or_default().blocked = blocked;
@@ -2731,7 +2741,7 @@ impl State {
                     self.gif_asked.remove(&key);
                     if let Some(id) = key.strip_prefix("send:") {
                         self.gif_sending.remove(id);
-                        self.notice = Some(format!("GIF 下载失败：{e}"));
+                        self.notice = Some(trf!("GIF 下载失败：{e}", "Couldn't download the GIF: {e}"));
                     }
                 }
             },
@@ -2825,12 +2835,15 @@ impl State {
             }
             Event::Contacts(contacts) => self.contacts = contacts,
             Event::Account { device_id, number, aci } => self.account = Account { device_id, number, aci },
-            Event::Keychain { saved, error } => {
+            Event::Keychain { saved, error, quiet } => {
                 self.keychain_saved = saved;
+                if quiet && error.is_none() {
+                    return;
+                }
                 self.settings_note = match error {
-                    Some(e) => format!("钥匙串：{e}"),
-                    None if saved => "已保存到钥匙串".into(),
-                    None => "钥匙串里没有口令，启动时会要求输入".into(),
+                    Some(e) => trf!("钥匙串：{e}", "Keychain: {e}"),
+                    None if saved => tr!("已保存到钥匙串", "Saved to the Keychain").into(),
+                    None => tr!("钥匙串里没有口令，启动时会要求输入", "No passphrase in the Keychain; sr will ask for it at launch").into(),
                 };
             }
             Event::Verified(ok) => {
@@ -2839,16 +2852,16 @@ impl State {
                     self.lock_error = None;
                     self.composer.focused = true;
                 } else {
-                    self.lock_error = Some("口令不对".into());
+                    self.lock_error = Some(tr!("口令不对", "Wrong passphrase").into());
                     self.lock_edit.focused = true;
                 }
             }
             Event::Unlinked(r) => match r {
                 Ok(()) => {
-                    self.settings_note = "已解除关联。退出后本地库会归档，下次启动重新关联。".into();
+                    self.settings_note = tr!("已解除关联。退出后本地库会归档，下次启动重新关联。", "Unlinked. The local store is archived when sr quits; link again at the next launch.").into();
                     self.quit_requested = true;
                 }
-                Err(e) => self.settings_note = format!("解除关联失败：{e}"),
+                Err(e) => self.settings_note = trf!("解除关联失败：{e}", "Couldn't unlink: {e}"),
             },
             Event::Fetched { key, result } => {
                 self.fetching.remove(&key);
@@ -2881,7 +2894,7 @@ impl State {
                         }
                     }
                     Err(e) => {
-                        if e.contains("过期") {
+                        if e.contains("过期") || e.contains("expired") {
                             self.expired.insert(key.clone());
                         }
                         self.failed.insert(key.clone());
@@ -2974,7 +2987,7 @@ impl State {
                 if self.selected.as_deref() == Some(thread.as_str())
                     && let Some(m) = self.msgs.iter_mut().find(|m| m.ts == ts)
                 {
-                    m.body = model::DELETED.into();
+                    m.body = model::deleted_text().into();
                     m.atts.clear();
                     m.ranges.clear();
                     m.quote = None;
@@ -2983,7 +2996,7 @@ impl State {
                     m.deleted = true;
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.key == thread && t.last_ts == ts) {
-                    t.preview = model::DELETED.into();
+                    t.preview = model::deleted_text().into();
                 }
             }
             Event::Details(d) => {
@@ -3156,7 +3169,7 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         // ⌘U attach a file.
         ('u', false) => {
-            let options = rune::FileDialogOptions { title: "选择要发送的文件".into(), ..Default::default() };
+            let options = rune::FileDialogOptions { title: tr!("选择要发送的文件", "Choose files to send").into(), ..Default::default() };
             tx.open_files(options, |s: &mut State, result, _tx| {
                 if let Ok(Some(paths)) = result {
                     s.stage(&paths);
@@ -3190,6 +3203,15 @@ fn setup(s: &mut State, waker: Waker) {
     voice::clear_temp();
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sr-paste"));
     if rune::tooling::headless_run().is_some() {
+        // The app icon (scripts/bundle.sh snapshots the `icon` scene at 512 pt × 2).
+        if s.icon_mode
+            && let Some(cache) = &s.image_cache
+        {
+            let img = cache.svg(include_bytes!("../assets/icon.svg").to_vec(), 512.0, 2.0);
+            // The snapshot is one frame: rasterize it first.
+            let _ = img.wait();
+            s.images.insert("app-icon".into(), img);
+        }
         // Snapshot fixtures: staged pictures get their thumbnails; videos their first frames.
         let staged = std::mem::take(&mut s.staged);
         s.stage(&staged);
@@ -3615,6 +3637,7 @@ fn main() {
     // Chinese text in Simplified Chinese fonts (PingFang SC), as Signal Desktop draws it:
     // full-width punctuation such as ？ and ！ sits as Chinese typesetting sets it.
     rune::text::set_language(Some("zh-Hans"));
+    i18n::apply(prefs::Prefs::load().language);
     let spec = AppSpec {
         scenes: &[
             ("demo", demo),
@@ -3757,6 +3780,16 @@ fn main() {
                             p.chosen = vec!["c:a".into(), "c:c".into()];
                         }
                     }
+                    "url" => {
+                        if let Some(m) = s.msgs.iter_mut().rev().find(|m| m.mine && !m.notice) {
+                            m.body = "https://item.taobao.com/item.htm?id=655523687130&mi_id=0000OEha4eJS82Tj_5N8FiBhVQmlWJwZBh7pknDFeA714d-468f-a965-cdbf2978cc11&scm=1007.71991.516719.0&skuId=5118665402539&xxc=home_recommend ++这不是现成的吗".into();
+                            m.ranges.clear();
+                        }
+                    }
+                    "general" => {
+                        s.settings_open = true;
+                        s.settings_page = SettingsPage::General;
+                    }
                     "profile" => {
                         s.settings_open = true;
                         s.my_profile = Some(("小明".into(), "王".into(), "周末在山里".into(), "⛰️".into()));
@@ -3793,7 +3826,7 @@ fn main() {
                     let r = |w: &str, kind| { let (start, end) = at(w); R { start, end, kind } };
                     let ranges = vec![r("@Alice", K::Mention), r("粗体", K::Bold), r("斜体", K::Italic), r("代码", K::Mono), r("剧透内容", K::Spoiler)];
                     s.msgs.push(Msg { id: "f1".into(), ts: now - 1400, sender: "Bob".into(), sender_aci: "b".into(), mine: false, body: body.clone(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Received, expire_secs: 0, notice: false, ranges, edited: true, deleted: false, extra: model::Extra::None });
-                    s.msgs.push(Msg { id: "d1".into(), ts: now - 1300, sender: "我".into(), sender_aci: "me".into(), mine: true, body: model::DELETED.into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Read, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: true, extra: model::Extra::None });
+                    s.msgs.push(Msg { id: "d1".into(), ts: now - 1300, sender: "我".into(), sender_aci: "me".into(), mine: true, body: model::deleted_text().into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Read, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: true, extra: model::Extra::None });
                 }
                 for (i, body) in ["快不快？", "快不快?", "好的！真的吗？", "好的!真的吗?", "OK？对吧?"].iter().enumerate() {
                     s.msgs.push(Msg { id: format!("g{i}"), ts: now - 1000 + i as u64, sender: "我".into(), sender_aci: "me".into(), mine: true, body: (*body).into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Read, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None });
@@ -3953,7 +3986,7 @@ fn main() {
         // Never start tiny: a restored frame below the minimum falls back to the default.
         min_size: Some((820.0, 600.0)),
         ..AppSpec::new(
-            "sr（非官方 Signal 客户端）",
+            tr!("sr（非官方 Signal 客户端）", "sr (unofficial Signal client)"),
             rune_mac::saved_size("main").filter(|(w, h)| *w >= 820.0 && *h >= 600.0).unwrap_or((1100.0, 760.0)),
             State::default,
             ui::view,

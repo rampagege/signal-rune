@@ -42,7 +42,7 @@ pub struct Imported {
 pub fn push_service(manager: &Manager<SqliteStore, Registered>) -> anyhow::Result<PushService> {
     let reg = manager.registration_data();
     let pn = &reg.phone_number;
-    let e164: libsignal_core::E164 = format!("+{}{}", pn.code().value(), pn.national().value()).parse().map_err(|e| anyhow::anyhow!("手机号：{e:?}"))?;
+    let e164: libsignal_core::E164 = format!("+{}{}", pn.code().value(), pn.national().value()).parse().map_err(|e| anyhow::anyhow!("{}", trf!("手机号：{e:?}", "Phone number: {e:?}")))?;
     // presage keeps the account password crate-private; it serializes with the rest.
     let json = serde_json::to_value(reg)?;
     let password = json.get("password").and_then(|p| p.as_str()).context("no account password")?.to_string();
@@ -74,15 +74,15 @@ async fn wait_for_archive(push: &PushService, on_wait: &dyn Fn(Duration)) -> any
                 }
                 match v.get("error").and_then(|e| e.as_str()) {
                     Some("CONTINUE_WITHOUT_UPLOAD") => return Ok(None),
-                    Some(e) => bail!("手机端：{e}"),
-                    None => bail!("无法识别的回应：{v}"),
+                    Some(e) => anyhow::bail!("{}", trf!("手机端：{e}", "Phone: {e}")),
+                    None => anyhow::bail!("{}", trf!("无法识别的回应：{v}", "Unrecognized response: {v}")),
                 }
             }
             429 => tokio::time::sleep(Duration::from_secs(10)).await,
             s => bail!("transfer_archive HTTP {s}"),
         }
     }
-    bail!("等了一小时也没收到历史包")
+    anyhow::bail!("{}", trf!("等了一小时也没收到历史包", "No history archive after an hour"))
 }
 
 pub(crate) fn reqwest_get() -> http::Method {
@@ -107,19 +107,19 @@ enum Rec {
 /// Whole flow: wait, download, decrypt, import. `status` reports progress to the UI.
 pub async fn run(manager: &Manager<SqliteStore, Registered>, eph: [u8; 32], status: &dyn Fn(String)) -> anyhow::Result<Option<Imported>> {
     let mut push = push_service(manager)?;
-    status("等待手机打包历史消息…（手机上请保持 Signal 打开）".into());
+    status(tr!("等待手机打包历史消息…（手机上请保持 Signal 打开）", "Waiting for the phone to pack the history… (keep Signal open on the phone)").into());
     let Some((cdn, key)) = wait_for_archive(&push, &|t| {
         if t.as_secs() >= 60 {
-            status(format!("等待手机打包历史消息…已等 {} 分钟", t.as_secs() / 60));
+            status(trf!("等待手机打包历史消息…已等 {} 分钟", "Waiting for the phone to pack the history… {} min so far", t.as_secs() / 60));
         }
     })
     .await?
     else {
         return Ok(None);
     };
-    status("正在下载历史消息…".into());
+    status(tr!("正在下载历史消息…", "Downloading the history…").into());
     let bytes = download(&mut push, cdn, key).await?;
-    status(format!("正在导入历史消息（{:.1} MB）…", bytes.len() as f64 / 1_048_576.0));
+    status(trf!("正在导入历史消息（{:.1} MB）…", "Importing the history ({:.1} MB)…", bytes.len() as f64 / 1_048_576.0));
     let imported = import(manager, eph, &bytes, status).await?;
     Ok(Some(imported))
 }
@@ -131,7 +131,7 @@ async fn import(manager: &Manager<SqliteStore, Registered>, eph: [u8; 32], bytes
     for (i, (thread, content)) in parsed.items.into_iter().enumerate() {
         manager.store().save_message(&thread, content).await?;
         if i % 500 == 499 {
-            status(format!("正在导入历史消息…{}/{total}", i + 1));
+            status(trf!("正在导入历史消息…{}/{total}", "Importing the history… {}/{total}", i + 1));
         }
     }
     parsed.known.save();
@@ -158,9 +158,9 @@ async fn parse(eph: [u8; 32], me: Uuid, my_device: DeviceId, bytes: &[u8]) -> an
     let mbk = MessageBackupKey::derive(&backup_key, &backup_id, None);
     let frames = FramesReader::new(&mbk, libsignal_message_backup::frame::CursorFactory::new(&bytes))
         .await
-        .map_err(|e| anyhow::anyhow!("解密历史包失败：{e:?}"))?;
+        .map_err(|e| anyhow::anyhow!("{}", trf!("解密历史包失败：{e:?}", "Couldn't decrypt the history archive: {e:?}")))?;
     let mut reader = VarintDelimitedReader::new(frames);
-    let _info = reader.read_next().await?.context("空的历史包")?;
+    let _info = reader.read_next().await?.context(tr!("空的历史包", "The history archive is empty"))?;
 
     let mut recipients: HashMap<u64, Rec> = HashMap::new();
     let mut known = crate::prefs::Known::load();
@@ -339,7 +339,7 @@ async fn parse(eph: [u8; 32], me: Uuid, my_device: DeviceId, bytes: &[u8]) -> an
             _ => {}
         }
     }
-    reader.into_inner().verify_hmac().await.map_err(|e| anyhow::anyhow!("历史包校验失败：{e:?}"))?;
+    reader.into_inner().verify_hmac().await.map_err(|e| anyhow::anyhow!("{}", trf!("历史包校验失败：{e:?}", "The history archive failed verification: {e:?}")))?;
     Ok(Parsed { items, messages: count, chats: chats.len(), known, receipts })
 }
 
@@ -415,15 +415,15 @@ pub async fn download_attachment(manager: &Manager<SqliteStore, Registered>, ptr
     let mut dl = push.get_attachment(ptr).await.map_err(|e| {
         let e = e.to_string();
         if e.contains("404") || e.to_lowercase().contains("not found") {
-            anyhow::anyhow!("附件已过期（服务器只保留一段时间）")
+            anyhow::anyhow!("{}", trf!("附件已过期（服务器只保留一段时间）", "Attachment expired (the server keeps them only for a while)"))
         } else {
             anyhow::anyhow!(e)
         }
     })?;
     let mut bytes = Vec::with_capacity(ptr.size.unwrap_or(0) as usize);
     dl.stream.read_to_end(&mut bytes).await?;
-    let key: [u8; 64] = ptr.key.as_deref().unwrap_or_default().try_into().map_err(|_| anyhow::anyhow!("附件密钥无效"))?;
-    presage::libsignal_service::attachment_cipher::decrypt_in_place(key, &mut bytes).map_err(|e| anyhow::anyhow!("附件解密失败：{e:?}"))?;
+    let key: [u8; 64] = ptr.key.as_deref().unwrap_or_default().try_into().map_err(|_| anyhow::anyhow!("{}", trf!("附件密钥无效", "Invalid attachment key")))?;
+    presage::libsignal_service::attachment_cipher::decrypt_in_place(key, &mut bytes).map_err(|e| anyhow::anyhow!("{}", trf!("附件解密失败：{e:?}", "Couldn't decrypt the attachment: {e:?}")))?;
     if let Some(len) = ptr.size.map(|l| l as usize)
         && len < bytes.len()
     {

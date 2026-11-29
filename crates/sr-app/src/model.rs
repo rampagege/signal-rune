@@ -114,11 +114,11 @@ pub struct Att {
 impl Att {
     pub fn label(&self) -> String {
         match self.kind {
-            AttKind::Image => "[图片]".into(),
-            AttKind::Sticker => "[贴纸]".into(),
-            AttKind::Voice => "[语音]".into(),
-            AttKind::Video => "[视频]".into(),
-            AttKind::File => format!("[文件] {}", self.name.as_deref().unwrap_or("")),
+            AttKind::Image => tr!("[图片]", "[Photo]").into(),
+            AttKind::Sticker => tr!("[贴纸]", "[Sticker]").into(),
+            AttKind::Voice => tr!("[语音]", "[Voice message]").into(),
+            AttKind::Video => tr!("[视频]", "[Video]").into(),
+            AttKind::File => trf!("[文件] {}", "[File] {}", self.name.as_deref().unwrap_or("")),
         }
     }
 
@@ -227,10 +227,10 @@ pub struct Quote {
 /// What to call a quoted attachment that has no text.
 pub fn kind_label(mime: &str, name: Option<&str>) -> String {
     match mime {
-        m if m.starts_with("image/") => "图片".into(),
-        m if m.starts_with("video/") => "视频".into(),
-        m if m.starts_with("audio/") => "语音消息".into(),
-        _ => name.map(str::to_string).unwrap_or_else(|| "文件".into()),
+        m if m.starts_with("image/") => tr!("图片", "Images").into(),
+        m if m.starts_with("video/") => tr!("视频", "Video").into(),
+        m if m.starts_with("audio/") => tr!("语音消息", "Voice message").into(),
+        _ => name.map(str::to_string).unwrap_or_else(|| tr!("文件", "File").into()),
     }
 }
 
@@ -540,16 +540,19 @@ pub fn remote_delete(content: &Content, names: &Names) -> Option<(Thread, u64)> 
 }
 
 /// What a deleted message leaves in the timeline.
-pub const DELETED: &str = "此消息已删除";
+/// A message deleted for everyone: its placeholder.
+pub fn deleted_text() -> &'static str {
+    tr!("此消息已删除", "This message was deleted")
+}
 
 impl Msg {
     /// One line for the thread list.
     pub fn preview(&self) -> String {
         let text = self.body.lines().next().unwrap_or_default();
         match &self.extra {
-            Extra::Poll(p) => return format!("📊 投票：{}", p.question),
-            Extra::Contacts(c) => return format!("[联系人] {}", c.first().map(|c| c.name.as_str()).unwrap_or_default()),
-            Extra::ViewOnce { .. } => return if self.atts.iter().any(|a| a.kind == AttKind::Video) { "[一次性视频]".into() } else { "[一次性照片]".into() },
+            Extra::Poll(p) => return trf!("📊 投票：{}", "📊 Poll: {}", p.question),
+            Extra::Contacts(c) => return trf!("[联系人] {}", "[Contact] {}", c.first().map(|c| c.name.as_str()).unwrap_or_default()),
+            Extra::ViewOnce { .. } => return if self.atts.iter().any(|a| a.kind == AttKind::Video) { tr!("[一次性视频]", "[View-once video]").into() } else { tr!("[一次性照片]", "[View-once photo]").into() },
             _ => {}
         }
         match self.atts.first() {
@@ -572,7 +575,17 @@ fn local(ts: u64) -> Option<chrono::DateTime<chrono::Local>> {
     chrono::Local.timestamp_millis_opt(ts as i64).single()
 }
 
-const WEEKDAYS: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+fn weekday(i: usize) -> &'static str {
+    match i {
+        0 => tr!("周一", "Mon"),
+        1 => tr!("周二", "Tue"),
+        2 => tr!("周三", "Wed"),
+        3 => tr!("周四", "Thu"),
+        4 => tr!("周五", "Fri"),
+        5 => tr!("周六", "Sat"),
+        _ => tr!("周日", "Sun"),
+    }
+}
 
 /// Thread list time: "刚刚", "43分钟", "12:47", "昨天", "周一", "11月3日", "2025/11/3".
 pub fn list_time(ts: u64) -> String {
@@ -585,12 +598,12 @@ pub fn list_time(ts: u64) -> String {
     let mins = (now - t).num_minutes();
     let days = (now.date_naive() - t.date_naive()).num_days();
     match () {
-        _ if (0..1).contains(&mins) => "刚刚".into(),
-        _ if (1..60).contains(&mins) => format!("{mins}分钟"),
+        _ if (0..1).contains(&mins) => tr!("刚刚", "Now").into(),
+        _ if (1..60).contains(&mins) => trf!("{mins}分钟", "{mins} min"),
         _ if days == 0 => t.format("%H:%M").to_string(),
-        _ if days == 1 => "昨天".into(),
-        _ if (2..7).contains(&days) => WEEKDAYS[t.weekday().num_days_from_monday() as usize].into(),
-        _ if t.year() == now.year() => format!("{}月{}日", t.month(), t.day()),
+        _ if days == 1 => tr!("昨天", "Yesterday").into(),
+        _ if (2..7).contains(&days) => weekday(t.weekday().num_days_from_monday() as usize).into(),
+        _ if t.year() == now.year() => trf!("{}月{}日", "{}/{}", t.month(), t.day()),
         _ => format!("{}/{}/{}", t.year(), t.month(), t.day()),
     }
 }
@@ -601,11 +614,11 @@ pub fn day_label(ts: u64) -> String {
     let Some(t) = local(ts) else { return String::new() };
     let now = chrono::Local::now();
     match (now.date_naive() - t.date_naive()).num_days() {
-        0 => "今天".into(),
-        1 => "昨天".into(),
-        d if (2..7).contains(&d) => WEEKDAYS[t.weekday().num_days_from_monday() as usize].into(),
-        _ if t.year() == now.year() => format!("{}月{}日", t.month(), t.day()),
-        _ => format!("{}年{}月{}日", t.year(), t.month(), t.day()),
+        0 => tr!("今天", "Today").into(),
+        1 => tr!("昨天", "Yesterday").into(),
+        d if (2..7).contains(&d) => weekday(t.weekday().num_days_from_monday() as usize).into(),
+        _ if t.year() == now.year() => trf!("{}月{}日", "{}/{}", t.month(), t.day()),
+        _ => trf!("{}年{}月{}日", "{}/{}/{}", t.year(), t.month(), t.day()),
     }
 }
 
@@ -625,7 +638,7 @@ pub struct Names {
 impl Names {
     pub fn name(&self, uuid: &Uuid) -> String {
         if self.me.as_ref() == Some(uuid) {
-            return "我".into();
+            return tr!("我", "Me").into();
         }
         self.by_uuid.get(uuid).cloned().unwrap_or_else(|| {
             let s = uuid.to_string();
@@ -648,17 +661,17 @@ pub fn text_message(content: &Content, names: &Names) -> Option<(Thread, Msg)> {
         }) => (dm, true),
         _ => return None,
     };
-    let sender = if mine { "我".into() } else { names.name(&sender_uuid) };
+    let sender = if mine { tr!("我", "Me").into() } else { names.name(&sender_uuid) };
     let expire_secs = dm.expire_timer.unwrap_or(0);
     // A timer change: Signal's event line ("你将限时消息设置为 1 天").
     if dm.flags.unwrap_or(0) & data_message::Flags::ExpirationTimerUpdate as u32 != 0 {
-        let who = if mine { "你".to_string() } else { sender.clone() };
-        let body = if expire_secs == 0 { format!("{who}关闭了限时消息") } else { format!("{who}将限时消息设置为 {}", timer_label(expire_secs)) };
+        let who = if mine { tr!("你", "You").to_string() } else { sender.clone() };
+        let body = if expire_secs == 0 { trf!("{who}关闭了限时消息", "{who} turned off disappearing messages") } else { trf!("{who}将限时消息设置为 {}", "{who} set disappearing messages to {}", timer_label(expire_secs)) };
         let id = format!("{ts}-{sender_uuid}");
         let msg = Msg { id, ts, sender, sender_aci: sender_uuid.to_string(), mine, body, atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Received, expire_secs: 0, notice: true, ranges: Vec::new(), edited: false, deleted: false, extra: Extra::None };
         return Some((thread, msg));
     }
-    let who = if mine { "你".to_string() } else { sender.clone() };
+    let who = if mine { tr!("你", "You").to_string() } else { sender.clone() };
     let line = |body: String, extra: Extra| Msg {
         id: format!("{ts}-{sender_uuid}"),
         ts,
@@ -683,7 +696,7 @@ pub fn text_message(content: &Content, names: &Names) -> Option<(Thread, Msg)> {
         return None;
     }
     if dm.poll_terminate.is_some() {
-        return Some((thread, line(format!("{who}结束了投票"), Extra::Notice(NoticeKind::Poll))));
+        return Some((thread, line(trf!("{who}结束了投票", "{who} ended the poll"), Extra::Notice(NoticeKind::Poll))));
     }
     if let Some(p) = &dm.pin_message {
         use data_message::pin_message::PinDuration;
@@ -692,20 +705,20 @@ pub fn text_message(content: &Content, names: &Names) -> Option<(Thread, Msg)> {
             Some(PinDuration::PinDurationSeconds(secs)) if secs > 0 => Some(ts + u64::from(secs) * 1000),
             _ => None,
         };
-        return Some((thread, line(format!("{who}置顶了一条消息"), Extra::Pin { target_ts: p.target_sent_timestamp?, target_aci, pinned: true, until })));
+        return Some((thread, line(trf!("{who}置顶了一条消息", "{who} pinned a message"), Extra::Pin { target_ts: p.target_sent_timestamp?, target_aci, pinned: true, until })));
     }
     if let Some(p) = &dm.unpin_message {
         let target_aci = p.target_author_aci_binary.as_deref().and_then(|b| Uuid::from_slice(b).ok())?.to_string();
-        return Some((thread, line(format!("{who}取消置顶了一条消息"), Extra::Pin { target_ts: p.target_sent_timestamp?, target_aci, pinned: false, until: None })));
+        return Some((thread, line(trf!("{who}取消置顶了一条消息", "{who} unpinned a message"), Extra::Pin { target_ts: p.target_sent_timestamp?, target_aci, pinned: false, until: None })));
     }
     if dm.group_call_update.is_some() {
-        return Some((thread, line(format!("{who}发起了群组通话"), Extra::Notice(NoticeKind::Call))));
+        return Some((thread, line(trf!("{who}发起了群组通话", "{who} started a group call"), Extra::Notice(NoticeKind::Call))));
     }
     if dm.payment.is_some() {
-        return Some((thread, line(format!("{who}发送了一笔付款，请在手机上查看"), Extra::Notice(NoticeKind::Group))));
+        return Some((thread, line(trf!("{who}发送了一笔付款，请在手机上查看", "{who} sent a payment; see it on your phone"), Extra::Notice(NoticeKind::Group))));
     }
     if dm.gift_badge.is_some() {
-        return Some((thread, line(format!("{who}赠送了一枚徽章，请在手机上查看"), Extra::Notice(NoticeKind::Group))));
+        return Some((thread, line(trf!("{who}赠送了一枚徽章，请在手机上查看", "{who} gifted a badge; see it on your phone"), Extra::Notice(NoticeKind::Group))));
     }
     if let Some(p) = &dm.poll_create {
         let poll = Poll { question: p.question.clone().unwrap_or_default(), options: p.options.clone(), multiple: p.allow_multiple.unwrap_or(false), ended: false, votes: Vec::new() };
@@ -742,7 +755,7 @@ pub fn text_message(content: &Content, names: &Names) -> Option<(Thread, Msg)> {
             _ => (String::new(), false),
         };
         let thumb = first.and_then(|a| a.thumbnail.as_ref()).map(|p| Att { kind: AttKind::Image, ..Att::from_pointer(p, false) });
-        let author = if names.me.as_ref() == Some(&target) { "您".to_string() } else { names.name(&target) };
+        let author = if names.me.as_ref() == Some(&target) { tr!("您", "You").to_string() } else { names.name(&target) };
         Some(Quote { target_ts: q.id?, target_aci: target.to_string(), author, text, label, thumb })
     });
     let preview = dm.preview.iter().find_map(|p| {
@@ -763,7 +776,7 @@ fn contact_card(c: &data_message::Contact) -> ContactCard {
         if full.is_empty() { n.nickname.clone().unwrap_or_default() } else { full }
     });
     ContactCard {
-        name: name.filter(|n| !n.is_empty()).or_else(|| c.organization.clone()).unwrap_or_else(|| "联系人".into()),
+        name: name.filter(|n| !n.is_empty()).or_else(|| c.organization.clone()).unwrap_or_else(|| tr!("联系人", "Contact").into()),
         numbers: c.number.iter().filter_map(|p| p.value.clone()).collect(),
         emails: c.email.iter().filter_map(|e| e.value.clone()).collect(),
         organization: c.organization.clone().unwrap_or_default(),
@@ -780,7 +793,7 @@ fn group_change_line(dm: &DataMessage, names: &Names) -> Option<String> {
     let change = presage::proto::GroupChange::decode(ctx.group_change.as_deref()?).ok()?;
     let ops = GroupOperations::new(GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master)));
     let changes = ops.decrypt_group_change(change).ok()?;
-    let name = |u: Uuid| if names.me == Some(u) { "你".to_string() } else { names.name(&u) };
+    let name = |u: Uuid| if names.me == Some(u) { tr!("你", "You").to_string() } else { names.name(&u) };
     let editor_uuid: Uuid = changes.editor.into();
     let editor = name(editor_uuid);
     let mut lines: Vec<String> = Vec::new();
@@ -788,43 +801,43 @@ fn group_change_line(dm: &DataMessage, names: &Names) -> Option<String> {
         let line = match c {
             C::NewMember(m) => {
                 let u: Uuid = m.aci.into();
-                if u == editor_uuid { format!("{editor}通过邀请链接加入了群组") } else { format!("{editor}添加了{}", name(u)) }
+                if u == editor_uuid { trf!("{editor}通过邀请链接加入了群组", "{editor} joined via the group link") } else { trf!("{editor}添加了{}", "{editor} added {}", name(u)) }
             }
             C::DeleteMember(aci) => {
                 let u: Uuid = (*aci).into();
-                if u == editor_uuid { format!("{}退出了群组", name(u)) } else { format!("{editor}将{}移出了群组", name(u)) }
+                if u == editor_uuid { trf!("{}退出了群组", "{} left the group", name(u)) } else { trf!("{editor}将{}移出了群组", "{editor} removed {}", name(u)) }
             }
             C::ModifyMemberRole { aci, role } => {
                 let who = name((*aci).into());
-                if *role == Role::Administrator { format!("{editor}将{who}设为管理员") } else { format!("{editor}取消了{who}的管理员身份") }
+                if *role == Role::Administrator { trf!("{editor}将{who}设为管理员", "{editor} made {who} an admin") } else { trf!("{editor}取消了{who}的管理员身份", "{editor} revoked admin from {who}") }
             }
-            C::NewPendingMember(_) => format!("{editor}邀请了 1 人加入群组"),
-            C::DeletePendingMember(_) => format!("{editor}撤销了一个邀请"),
-            C::PromotePendingMember { address, .. } => format!("{}接受邀请加入了群组", name(address.raw_uuid())),
-            C::Title(t) => format!("{editor}将群名改为“{t}”"),
-            C::Avatar(_) => format!("{editor}更换了群头像"),
-            C::Timer(Some(t)) if t.duration > 0 => format!("{editor}将限时消息设置为 {}", timer_label(t.duration)),
-            C::Timer(_) => format!("{editor}关闭了限时消息"),
-            C::Description(Some(_)) => format!("{editor}修改了群简介"),
-            C::Description(None) => format!("{editor}删除了群简介"),
-            C::AttributeAccess(_) | C::MemberAccess(_) => format!("{editor}修改了群组权限"),
-            C::InviteLinkAccess(_) => format!("{editor}修改了邀请链接设置"),
-            C::InviteLinkPassword(_) => format!("{editor}重置了邀请链接"),
-            C::NewRequestingMember(r) => format!("{}申请加入群组", name(r.aci.into())),
+            C::NewPendingMember(_) => trf!("{editor}邀请了 1 人加入群组", "{editor} invited 1 person"),
+            C::DeletePendingMember(_) => trf!("{editor}撤销了一个邀请", "{editor} revoked an invitation"),
+            C::PromotePendingMember { address, .. } => trf!("{}接受邀请加入了群组", "{} accepted the invitation", name(address.raw_uuid())),
+            C::Title(t) => trf!("{editor}将群名改为“{t}”", "{editor} renamed the group to “{t}”"),
+            C::Avatar(_) => trf!("{editor}更换了群头像", "{editor} changed the group photo"),
+            C::Timer(Some(t)) if t.duration > 0 => trf!("{editor}将限时消息设置为 {}", "{editor} set disappearing messages to {}", timer_label(t.duration)),
+            C::Timer(_) => trf!("{editor}关闭了限时消息", "{editor} turned off disappearing messages"),
+            C::Description(Some(_)) => trf!("{editor}修改了群简介", "{editor} changed the group description"),
+            C::Description(None) => trf!("{editor}删除了群简介", "{editor} removed the group description"),
+            C::AttributeAccess(_) | C::MemberAccess(_) => trf!("{editor}修改了群组权限", "{editor} changed the group permissions"),
+            C::InviteLinkAccess(_) => trf!("{editor}修改了邀请链接设置", "{editor} changed the group link settings"),
+            C::InviteLinkPassword(_) => trf!("{editor}重置了邀请链接", "{editor} reset the group link"),
+            C::NewRequestingMember(r) => trf!("{}申请加入群组", "{} asked to join", name(r.aci.into())),
             C::DeleteRequestingMember(aci) => {
                 let u: Uuid = (*aci).into();
-                if u == editor_uuid { format!("{}撤回了入群申请", name(u)) } else { format!("{editor}拒绝了{}的入群申请", name(u)) }
+                if u == editor_uuid { trf!("{}撤回了入群申请", "{} withdrew their request to join", name(u)) } else { trf!("{editor}拒绝了{}的入群申请", "{editor} declined {}'s request to join", name(u)) }
             }
-            C::PromoteRequestingMember { aci, .. } => format!("{editor}批准了{}的入群申请", name((*aci).into())),
-            C::AnnouncementOnly(true) => format!("{editor}设置为仅管理员可发消息"),
-            C::AnnouncementOnly(false) => format!("{editor}设置为所有成员可发消息"),
+            C::PromoteRequestingMember { aci, .. } => trf!("{editor}批准了{}的入群申请", "{editor} approved {}'s request to join", name((*aci).into())),
+            C::AnnouncementOnly(true) => trf!("{editor}设置为仅管理员可发消息", "{editor} let only admins send messages"),
+            C::AnnouncementOnly(false) => trf!("{editor}设置为所有成员可发消息", "{editor} let all members send messages"),
             _ => continue,
         };
         if !lines.contains(&line) {
             lines.push(line);
         }
     }
-    (!lines.is_empty()).then(|| lines.join("；"))
+    (!lines.is_empty()).then(|| lines.join(tr!("；", "; ")))
 }
 
 /// A vote, poll end or admin delete: it changes another message.
@@ -841,7 +854,7 @@ pub fn aimed(content: &Content, names: &Names) -> Option<(Thread, Aimed)> {
     let sender = content.metadata.sender.raw_uuid();
     let uuid = |b: &Option<Vec<u8>>| b.as_deref().and_then(|b| Uuid::from_slice(b).ok()).map(|u| u.to_string());
     if let Some(v) = &dm.poll_vote {
-        let voter = if mine { "你".to_string() } else { names.name(&sender) };
+        let voter = if mine { tr!("你", "You").to_string() } else { names.name(&sender) };
         return Some((thread, Aimed::Vote { target_ts: v.target_sent_timestamp?, target_aci: uuid(&v.target_author_aci_binary)?, voter_aci: sender.to_string(), voter, options: v.option_indexes.clone(), count: v.vote_count.unwrap_or(0) }));
     }
     if let Some(t) = &dm.poll_terminate {
@@ -853,7 +866,9 @@ pub fn aimed(content: &Content, names: &Names) -> Option<(Thread, Aimed)> {
     None
 }
 
-pub const ADMIN_DELETED: &str = "此消息已被管理员删除";
+pub fn admin_deleted_text() -> &'static str {
+    tr!("此消息已被管理员删除", "An admin deleted this message")
+}
 
 /// Apply a vote, poll end or admin delete to the messages it aims at; whether one changed.
 pub fn apply_aimed(msgs: &mut [Msg], a: &Aimed) -> bool {
@@ -876,7 +891,7 @@ pub fn apply_aimed(msgs: &mut [Msg], a: &Aimed) -> bool {
         }
         Aimed::AdminDelete { target_ts, target_aci } => {
             let Some(m) = msgs.iter_mut().find(|m| m.ts == *target_ts && m.sender_aci == *target_aci) else { return false };
-            m.body = ADMIN_DELETED.into();
+            m.body = admin_deleted_text().into();
             m.atts.clear();
             m.ranges.clear();
             m.quote = None;
@@ -898,7 +913,7 @@ pub fn call_line(content: &Content, names: &Names) -> Option<(Option<Thread>, Ms
             let offer = cm.offer.as_ref()?;
             let video = offer.r#type == Some(presage::proto::call_message::offer::Type::OfferVideoCall as i32);
             let who = names.name(&content.metadata.sender.raw_uuid());
-            (offer.id?, format!("{who}的{}来电", if video { "视频" } else { "语音" }), NoticeKind::Call, Thread::try_from(content).ok())
+            (offer.id?, trf!("{who}的{}来电", "{} call from {who}", if video { tr!("视频", "Video") } else { tr!("语音", "Voice") }), NoticeKind::Call, Thread::try_from(content).ok())
         }
         ContentBody::SynchronizeMessage(SyncMessage { content: Some(SyncContent::CallEvent(ev)), .. }) => {
             let event = ev.event.unwrap_or(0);
@@ -906,14 +921,14 @@ pub fn call_line(content: &Content, names: &Names) -> Option<(Option<Thread>, Ms
                 return None;
             }
             let kind_ = ev.r#type.unwrap_or(0);
-            let what = if kind_ == Type::VideoCall as i32 { "视频" } else if kind_ == Type::GroupCall as i32 || kind_ == Type::AdHocCall as i32 { "群组" } else { "语音" };
+            let what = if kind_ == Type::VideoCall as i32 { tr!("视频", "video") } else if kind_ == Type::GroupCall as i32 || kind_ == Type::AdHocCall as i32 { tr!("群组", "group") } else { tr!("语音", "voice") };
             let outgoing = ev.direction == Some(Direction::Outgoing as i32);
             let (body, kind) = if outgoing {
-                (format!("你发起了{what}通话"), NoticeKind::Call)
+                (trf!("你发起了{what}通话", "You started a {what} call"), NoticeKind::Call)
             } else if event == E::NotAccepted as i32 {
-                (format!("未接{what}来电"), NoticeKind::MissedCall)
+                (trf!("未接{what}来电", "Missed {what} call"), NoticeKind::MissedCall)
             } else {
-                (format!("{what}来电"), NoticeKind::Call)
+                (trf!("{what}来电", "Incoming {what} call"), NoticeKind::Call)
             };
             let thread = ev.conversation_id.as_deref().and_then(|c| Uuid::from_slice(c).ok()).map(|u| Thread::Contact(presage::libsignal_service::protocol::ServiceId::Aci(u.into())));
             (ev.call_id?, body, kind, thread)
@@ -1349,7 +1364,14 @@ impl Details {
 /// A disappearing-message duration as Signal words it.
 pub fn timer_label(secs: u32) -> String {
     match secs {
-        0 => "关".into(),
+        0 => tr!("关", "Off").into(),
+        s if crate::i18n::en() => match s {
+            s if s % 604800 == 0 => crate::i18n::count(s / 604800, "week", "weeks"),
+            s if s % 86400 == 0 => crate::i18n::count(s / 86400, "day", "days"),
+            s if s % 3600 == 0 => crate::i18n::count(s / 3600, "hour", "hours"),
+            s if s % 60 == 0 => crate::i18n::count(s / 60, "minute", "minutes"),
+            s => crate::i18n::count(s, "second", "seconds"),
+        },
         s if s % 604800 == 0 => format!("{} 周", s / 604800),
         s if s % 86400 == 0 => format!("{} 天", s / 86400),
         s if s % 3600 == 0 => format!("{} 小时", s / 3600),

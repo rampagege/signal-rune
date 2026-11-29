@@ -32,6 +32,8 @@ pub struct Prefs {
     pub close_to_menubar: bool,
     /// Download new versions by themselves (installing still waits for a restart).
     pub auto_update: bool,
+    /// Interface language.
+    pub language: Language,
     pub menubar_icon: bool,
     pub theme: Theme,
     /// Chat text scale: 0.9, 1.0, 1.15, 1.3.
@@ -54,6 +56,15 @@ pub struct Prefs {
     pub marked_unread: Vec<String>,
     /// Per-chat choices made here, by thread key (over what the phone synced).
     pub chats: std::collections::HashMap<String, ChatPref>,
+}
+
+/// Interface language: the system's (Chinese for a Chinese system, else English), or fixed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Language {
+    #[default]
+    System,
+    Chinese,
+    English,
 }
 
 /// One chat's local choices: nickname, bubble colour, mute.
@@ -79,6 +90,7 @@ impl Default for Prefs {
             launch_at_login: false,
             close_to_menubar: true,
             auto_update: true,
+            language: Language::System,
             menubar_icon: true,
             theme: Theme::System,
             text_scale: 1.0,
@@ -130,12 +142,12 @@ pub fn bundle_path() -> Option<std::path::PathBuf> {
 
 /// Open at login through a per-user LaunchAgent that opens the bundle in the background.
 pub fn set_launch_at_login(on: bool) -> Result<(), String> {
-    let path = agent_path().ok_or("找不到主目录")?;
+    let path = agent_path().ok_or(tr!("找不到主目录", "Can't find the home folder"))?;
     if !on {
         let _ = std::fs::remove_file(&path);
         return Ok(());
     }
-    let app = bundle_path().ok_or("需要从 sr.app 启动（scripts/install-app.sh）才能开机启动")?;
+    let app = bundle_path().ok_or(tr!("需要从 sr.app 启动（scripts/install-app.sh）才能开机启动", "Launch at login needs sr.app (scripts/install-app.sh)"))?;
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

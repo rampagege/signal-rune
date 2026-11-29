@@ -61,15 +61,15 @@ pub async fn latest() -> anyhow::Result<Option<Release>> {
         return Ok(None);
     }
     let json: serde_json::Value = response.error_for_status()?.json().await?;
-    let version = json["tag_name"].as_str().context("发布没有版本号")?.trim_start_matches('v').to_string();
+    let version = json["tag_name"].as_str().context(tr!("发布没有版本号", "The release has no version"))?.trim_start_matches('v').to_string();
     let asset = |suffix: &str| {
         json["assets"].as_array().and_then(|list| list.iter().find(|a| a["name"].as_str().is_some_and(|n| n.ends_with(suffix)))).and_then(|a| a["browser_download_url"].as_str()).map(str::to_string)
     };
     Ok(Some(Release {
         version,
         notes: json["body"].as_str().unwrap_or_default().trim().to_string(),
-        zip: asset(".zip").context("发布里没有安装包")?,
-        sig: asset(".zip.sig").context("发布里没有签名")?,
+        zip: asset(".zip").context(tr!("发布里没有安装包", "The release has no app"))?,
+        sig: asset(".zip.sig").context(tr!("发布里没有签名", "The release has no signature"))?,
     }))
 }
 
@@ -97,20 +97,20 @@ pub async fn download(release: &Release) -> anyhow::Result<PathBuf> {
     let client = client()?;
     let zip = client.get(&release.zip).send().await?.error_for_status()?.bytes().await?;
     let sig = client.get(&release.sig).send().await?.error_for_status()?.text().await?;
-    anyhow::ensure!(verify(&zip, &sig), "安装包签名不对，已丢弃");
+    anyhow::ensure!(verify(&zip, &sig), "{}", trf!("安装包签名不对，已丢弃", "The update's signature is wrong; discarded"));
     let root = dir().join(format!("sr-{}", release.version));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root)?;
     let zip_path = root.join("sr.zip");
     std::fs::write(&zip_path, &zip)?;
     let unpacked = std::process::Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(&zip_path).arg(&root).status()?;
-    anyhow::ensure!(unpacked.success(), "解压安装包失败");
+    anyhow::ensure!(unpacked.success(), "{}", trf!("解压安装包失败", "Couldn't unpack the update"));
     let _ = std::fs::remove_file(&zip_path);
     let app = root.join("sr.app");
-    anyhow::ensure!(plist_value(&app, "CFBundleIdentifier").as_deref() == Some(BUNDLE_ID), "安装包不是 sr");
-    anyhow::ensure!(plist_value(&app, "CFBundleShortVersionString").as_deref() == Some(release.version.as_str()), "安装包版本不对");
+    anyhow::ensure!(plist_value(&app, "CFBundleIdentifier").as_deref() == Some(BUNDLE_ID), "{}", trf!("安装包不是 sr", "The update isn't sr"));
+    anyhow::ensure!(plist_value(&app, "CFBundleShortVersionString").as_deref() == Some(release.version.as_str()), "{}", trf!("安装包版本不对", "The update's version doesn't match"));
     let signed = std::process::Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(&app).status()?;
-    anyhow::ensure!(signed.success(), "安装包的代码签名无效");
+    anyhow::ensure!(signed.success(), "{}", trf!("安装包的代码签名无效", "The update's code signature is invalid"));
     Ok(app)
 }
 
@@ -124,7 +124,7 @@ pub fn running_bundle() -> Option<PathBuf> {
 /// Swap `new_app` in for the running one once this process has quit, then start it. The
 /// replaced version goes to `previous/` (kept until the next update). The caller quits next.
 pub fn install_after_quit(new_app: &Path) -> anyhow::Result<()> {
-    let current = running_bundle().context("不是从 sr.app 运行的，无法自动替换")?;
+    let current = running_bundle().context(tr!("不是从 sr.app 运行的，无法自动替换", "Not running from sr.app, so it can't replace itself"))?;
     let previous = dir().join("previous");
     std::fs::create_dir_all(&previous)?;
     let script = dir().join("install.sh");

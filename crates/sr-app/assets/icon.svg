@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- sr's app icon: a speech bubble carrying the Sowilo rune (ᛋ, the "s" rune: a spark, a
+       signal) on the macOS icon grid (an 824 pt tile on 1024). Original artwork, not Signal's. -->
+  <defs>
+    <linearGradient id="tile" x1="0.12" y1="0.04" x2="0.9" y2="0.98">
+      <stop offset="0" stop-color="#7A9BFF"/>
+      <stop offset="0.48" stop-color="#4E5DF2"/>
+      <stop offset="1" stop-color="#6A2FD3"/>
+    </linearGradient>
+    <radialGradient id="sheen" cx="0.28" cy="0.16" r="0.78">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="0.55" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bubble" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#E9ECFF"/>
+    </linearGradient>
+    <linearGradient id="rune" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0" stop-color="#5C79FF"/>
+      <stop offset="1" stop-color="#7434DB"/>
+    </linearGradient>
+    <filter id="tileShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000000" flood-opacity="0.28"/>
+    </filter>
+    <filter id="bubbleShadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="22" stdDeviation="26" flood-color="#1A0F5C" flood-opacity="0.38"/>
+    </filter>
+    <clipPath id="tileClip">
+      <rect x="100" y="100" width="824" height="824" rx="186"/>
+    </clipPath>
+  </defs>
+
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)" filter="url(#tileShadow)"/>
+  <g clip-path="url(#tileClip)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#sheen)"/>
+    <!-- a faint inner rim, as Big Sur icons have -->
+    <rect x="101.5" y="101.5" width="821" height="821" rx="185" fill="none" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="3"/>
+  </g>
+
+  <!-- the bubble, its tail low on the left -->
+  <path filter="url(#bubbleShadow)" fill="url(#bubble)"
+        d="M512 258
+           C686 258 800 366 800 494
+           C800 622 686 730 512 730
+           C468 730 428 723 392 709
+           L292 766
+           Q280 773 283 760
+           L310 668
+           C258 625 224 563 224 494
+           C224 366 338 258 512 258 Z"/>
+
+  <!-- ᛋ: three strokes, sharp turns softened -->
+  <path d="M458 360 L568 470 L456 520 L566 630"
+        fill="none" stroke="url(#rune)" stroke-width="62" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

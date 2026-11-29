@@ -1,22 +1,72 @@
-# signal-rune
+<p align="center"><img src="crates/sr-app/assets/icon.svg" width="128" height="128" alt="sr"></p>
 
-`sr` — a self-use, unofficial Signal desktop client for macOS: [Rune](https://github.com/anomalyco/rune)
-for the UI, [presage](https://github.com/whisperfish/presage) for the Signal protocol. It links to an
-existing account as a secondary device, like Signal Desktop. Not affiliated with Signal Messenger LLC.
+<h1 align="center">sr</h1>
+
+<p align="center">
+An unofficial, self-use Signal desktop client for macOS: <a href="https://github.com/anomalyco/rune">Rune</a> for the UI,
+<a href="https://github.com/whisperfish/presage">presage</a> for the Signal protocol.<br>
+Not affiliated with Signal Messenger LLC.
+</p>
+
+<p align="center"><b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
+
+![sr](docs/assets/sr-en.png)
+
+sr links to your existing Signal account as a secondary device, as Signal Desktop does; your phone stays the
+primary device.
+
+## Features
+
+- **Messages**: formatting (bold, italic, strikethrough, monospace, spoilers), @mentions, replies, reactions, edits,
+  delete for everyone, forwarding, multi-select, pinned messages, polls, message info (delivered / read by whom)
+- **Media**: photos and videos viewed in the app, files, stickers, GIFs, voice messages (review before sending,
+  1×/1.5×/2× playback)
+- **Groups**: create, rename, change the photo, members and admins, group links, leave
+- **Privacy**: disappearing and view-once messages, message requests, blocking, an encrypted local store, an optional
+  app lock
+- Search across chats or within one, archive, the phone's chat folders, per-chat drafts, keyboard shortcuts
+- Chinese and English interface, following the system language (Settings → General → Language)
+- Updates itself from signed GitHub releases
+
+Not included: voice and video calls, stories, payments.
 
 ## Install
 
-Download `sr-<version>.zip` from [Releases](../../releases), unzip, move `sr.app` to
-`~/Applications`, open it and scan the QR code with Signal on your phone
-(Settings → Linked devices). Later versions install themselves (Settings → 关于 → 软件更新).
+Requires macOS 13 or later on Apple Silicon.
 
-Or build it: `scripts/install-app.sh` (Rust toolchain from `rust-toolchain.toml`).
+1. Download `sr-<version>.zip` from [Releases](../../releases) and unzip it.
+2. Move `sr.app` to Applications.
+3. First launch only: releases are signed but not notarized by Apple, so macOS blocks a downloaded copy. Open it
+   once, then System Settings → Privacy & Security → **Open Anyway**. Or in Terminal:
+   `xattr -dr com.apple.quarantine /Applications/sr.app`
+4. Choose a passphrase for the local store, then scan the code with Signal on your phone (Settings → Linked devices →
+   Link new device). To bring your history along, choose "Transfer message history" on the phone after scanning.
+
+Later versions install themselves (Settings → About → Software update), without step 3.
+
+## What sr connects to
+
+- Signal's servers, for everything Signal does.
+- Giphy, only when you open the GIF picker, through Signal's content proxy (Giphy sees the search, not your IP).
+- The website a link you send points to: with link previews on (the phone's setting), sr fetches that page directly
+  to build the preview, so the site sees your IP.
+- GitHub, to check for and download updates.
+
+No telemetry. Messages, keys and downloaded attachments stay on your Mac, encrypted; videos and voice messages are
+decrypted to a temporary folder while they play, emptied at the next launch. The diagnostics log
+(`~/Library/Logs/sr/diag.log`) records counts and states, never message content.
+
+## Build from source
+
+With the Rust toolchain from `rust-toolchain.toml`: `scripts/install-app.sh` builds sr and installs it as
+`~/Applications/sr.app`. The first run adds a self-signed code-signing identity, "sr release", to your login
+keychain.
 
 ## Releases
 
-Bump `[workspace.package] version` in `Cargo.toml`, write `docs/releases/<version>.md`, commit,
-then `scripts/release.sh`. The app only installs releases whose zip is signed with the update key
-(`sr-app --release-keygen`, kept outside the repo); its public half is in `crates/sr-app/src/update.rs`.
+For maintainers. Bump `[workspace.package] version` in `Cargo.toml`, write `docs/releases/<version>.md`, commit,
+then run `scripts/release.sh`. The app installs only releases whose zip is signed with the update key
+(`sr-app --release-keygen`, kept outside the repo). Its public half is in `crates/sr-app/src/update.rs`.
 
 ## Layout
 
@@ -25,4 +75,6 @@ then `scripts/release.sh`. The app only installs releases whose zip is signed wi
 | `crates/sr-app` | the app |
 | `crates/sr-backend`, `crates/sr-ui`, `crates/sr-bench-rune`, `bench/` | the early spike and benchmarks ([docs/spike.md](docs/spike.md)) |
 
-AGPL-3.0-only.
+## License
+
+AGPL-3.0-only. The app icon is original artwork for sr.

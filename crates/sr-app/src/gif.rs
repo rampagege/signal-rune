@@ -18,8 +18,16 @@ const MAX_QUERY: usize = 50;
 pub const PAGE: u32 = 30;
 
 /// The quick picks under the grid, as Signal's: (label, search; empty for trending).
-pub const CATEGORIES: [(&str, &str); 8] =
-    [("热门", ""), ("庆祝", "celebrate"), ("爱", "love"), ("赞", "thumbs-up"), ("惊讶", "surprised"), ("兴奋", "excited"), ("难过", "sad"), ("生气", "angry")];
+pub const CATEGORIES: [(&str, &str, &str); 8] = [
+    ("热门", "Trending", ""),
+    ("庆祝", "Celebrate", "celebrate"),
+    ("爱", "Love", "love"),
+    ("赞", "Thumbs up", "thumbs-up"),
+    ("惊讶", "Surprised", "surprised"),
+    ("兴奋", "Excited", "excited"),
+    ("难过", "Sad", "sad"),
+    ("生气", "Angry", "angry"),
+];
 
 fn client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder().proxy(reqwest::Proxy::all(PROXY)?).timeout(std::time::Duration::from_secs(30)).build()?)
@@ -52,11 +60,11 @@ pub async fn search(query: Option<&str>, offset: u32) -> anyhow::Result<Vec<Gif>
     let body = client()?.get(url).header("X-SignalPadding", padding()).send().await?.error_for_status()?.bytes().await?;
     let json: serde_json::Value = serde_json::from_slice(&body)?;
     // Giphy's "synthetic" answer (status 200, empty response id) means it failed.
-    anyhow::ensure!(json["meta"]["response_id"].as_str().is_some_and(|r| !r.is_empty()), "Giphy 暂时不可用");
+    anyhow::ensure!(json["meta"]["response_id"].as_str().is_some_and(|r| !r.is_empty()), "{}", trf!("Giphy 暂时不可用", "Giphy is unavailable right now"));
     let num = |v: &serde_json::Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0) as u32;
     let gifs = json["data"]
         .as_array()
-        .context("Giphy 返回格式不对")?
+        .context(tr!("Giphy 返回格式不对", "Unexpected answer from Giphy"))?
         .iter()
         .filter_map(|g| {
             let images = &g["images"];
@@ -77,7 +85,7 @@ pub async fn search(query: Option<&str>, offset: u32) -> anyhow::Result<Vec<Gif>
 
 /// One file from Giphy's CDN (a still, a preview, or the GIF to send).
 pub async fn fetch(url: &str) -> anyhow::Result<Vec<u8>> {
-    anyhow::ensure!(is_cdn(url), "不是 Giphy 的地址");
+    anyhow::ensure!(is_cdn(url), "{}", trf!("不是 Giphy 的地址", "Not a Giphy address"));
     Ok(client()?.get(url).header("X-SignalPadding", padding()).send().await?.error_for_status()?.bytes().await?.to_vec())
 }
 

@@ -72,13 +72,13 @@ async fn credential(push: &mut PushService, aci: Aci, key: ProfileKey) -> anyhow
         .json()
         .await?;
     use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(answer.credential.context("没有拿到对方的资料凭证")?)?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(answer.credential.context(tr!("没有拿到对方的资料凭证", "Got no profile credential for them"))?)?;
     let response: presage::libsignal_service::zkgroup::profiles::ExpiringProfileKeyCredentialResponse =
-        presage::libsignal_service::zkgroup::deserialize(&bytes).map_err(|_| anyhow::anyhow!("资料凭证格式不对"))?;
+        presage::libsignal_service::zkgroup::deserialize(&bytes).map_err(|_| anyhow::anyhow!("{}", trf!("资料凭证格式不对", "Malformed profile credential")))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
     params
         .receive_expiring_profile_key_credential(&context, &response, presage::libsignal_service::zkgroup::Timestamp::from_epoch_seconds(now))
-        .map_err(|_| anyhow::anyhow!("资料凭证无效"))
+        .map_err(|_| anyhow::anyhow!("{}", trf!("资料凭证无效", "Invalid profile credential")))
 }
 
 async fn profile_key(manager: &Manager<SqliteStore, Registered>, uuid: Uuid) -> Option<ProfileKey> {

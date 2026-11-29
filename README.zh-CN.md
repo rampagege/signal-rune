@@ -1,0 +1,74 @@
+<p align="center"><img src="crates/sr-app/assets/icon.svg" width="128" height="128" alt="sr"></p>
+
+<h1 align="center">sr</h1>
+
+<p align="center">
+自用的非官方 Signal 桌面客户端（macOS）：界面用 <a href="https://github.com/anomalyco/rune">Rune</a>，
+Signal 协议用 <a href="https://github.com/whisperfish/presage">presage</a>。<br>
+与 Signal Messenger LLC 无关。
+</p>
+
+<p align="center"><a href="README.md">English</a> · <b>简体中文</b></p>
+
+![sr](docs/assets/sr-zh.png)
+
+sr 像 Signal 官方桌面版一样，以「关联设备」的方式登录你现有的 Signal 账号，手机仍然是主设备。
+
+## 功能
+
+- **消息**：文字格式（粗体、斜体、删除线、等宽、剧透）、@提及、回复、表情回应、编辑、为所有人删除、转发、多选、
+  置顶消息、投票、消息详情（谁已送达、谁已读）
+- **媒体**：应用内查看图片和视频、文件、贴纸、GIF、语音消息（录完可先试听，播放支持 1×/1.5×/2×）
+- **群组**：新建、改名、换群头像、成员与管理员、群组链接、退出群组
+- **隐私**：限时消息、一次性查看的媒体、陌生人消息请求、屏蔽、加密的本地库、可选的应用锁
+- 搜索（全部聊天或当前聊天）、归档、手机上的聊天文件夹、每个会话各自的草稿、快捷键
+- 中英文界面，默认跟随系统语言（设置 → 通用 → 语言）
+- 从签名的 GitHub Release 自动更新
+
+不包含：语音和视频通话、快拍（Stories）、支付。
+
+## 安装
+
+需要 Apple 芯片的 Mac，macOS 13 或更新版本。
+
+1. 从 [Releases](../../releases) 下载 `sr-<版本>.zip` 并解压。
+2. 把 `sr.app` 拖进「应用程序」。
+3. 仅第一次打开时：发布版有签名但没有经过 Apple 公证，所以 macOS 会拦下从网上下载的副本。先打开一次，再到
+   「系统设置 → 隐私与安全性」点 **仍要打开**。也可以在终端运行：
+   `xattr -dr com.apple.quarantine /Applications/sr.app`
+4. 给本地库设一个口令，然后用手机上的 Signal 扫码（设置 → 已关联设备 → 关联新设备）。想带上历史消息，扫码后在
+   手机上选「转移消息记录」。
+
+之后的新版本会自动安装（设置 → 关于 → 软件更新），不需要再做第 3 步。
+
+## sr 会连接哪些地方
+
+- Signal 的服务器：收发消息等所有 Signal 功能。
+- Giphy：只在你打开 GIF 面板时，经 Signal 的内容代理访问（Giphy 能看到你搜的词，看不到你的 IP）。
+- 你发出的链接所指向的网站：打开了链接预览（手机上的设置）时，sr 会直接访问那个网页来生成预览，对方网站能看到你的 IP。
+- GitHub：检查和下载更新。
+
+没有任何统计上报。消息、密钥和下载的附件都加密保存在你的 Mac 上；视频和语音播放时会解密到一个临时文件夹，下次启动时清空。
+诊断日志（`~/Library/Logs/sr/diag.log`）只记录数量和状态，从不记录消息内容。
+
+## 从源码构建
+
+装好 `rust-toolchain.toml` 指定的 Rust 工具链后，运行 `scripts/install-app.sh`，会构建 sr 并安装成
+`~/Applications/sr.app`。第一次运行时，会在登录钥匙串里添加一个自签名的代码签名身份「sr release」。
+
+## 发布新版本
+
+给维护者看的。改 `Cargo.toml` 里 `[workspace.package]` 的 version，写好 `docs/releases/<版本>.md`，提交后运行
+`scripts/release.sh`。应用只会安装用更新密钥签过名的安装包。密钥由 `sr-app --release-keygen` 生成，放在仓库之外；
+公钥在 `crates/sr-app/src/update.rs`。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `crates/sr-app` | 应用本体 |
+| `crates/sr-backend`、`crates/sr-ui`、`crates/sr-bench-rune`、`bench/` | 早期的可行性验证和性能测试（[docs/spike.md](docs/spike.md)） |
+
+## 许可
+
+AGPL-3.0-only。应用图标是为 sr 原创的。

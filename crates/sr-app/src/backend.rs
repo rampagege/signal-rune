@@ -88,6 +88,8 @@ pub enum Cmd {
     SetAvatar(Option<Vec<u8>>),
     /// Our profile (name, about); answered with `Event::MyProfile`.
     LoadProfile,
+    /// The chat list again (its previews follow the interface language).
+    RefreshThreads,
     /// Change our name and about (the avatar stays); the phone is told to refetch.
     SaveProfile { given: String, family: String, about: String, emoji: String },
     /// Delete a chat's messages and their cached attachments from this device.
@@ -127,7 +129,8 @@ pub enum Event {
     Fetched { key: String, result: Result<Vec<u8>, String> },
     Account { device_id: u32, number: String, aci: String },
     /// Whether the Keychain holds the passphrase now, with an error to show.
-    Keychain { saved: bool, error: Option<String> },
+    /// `quiet`: the start-up check (no note in Settings; only an action's outcome gets one).
+    Keychain { saved: bool, error: Option<String>, quiet: bool },
     Verified(bool),
     Unlinked(Result<(), String>),
     /// Unlinked for a fresh link: restart the app.
@@ -234,7 +237,7 @@ pub fn start(waker: Waker, app_lock: bool) -> Handle {
             let out = Out { tx: ev_tx, waker };
             local.block_on(&rt, async move {
                 if let Err(e) = run(cmd_rx, out.clone(), app_lock).await {
-                    out.send(Event::Notice(format!("后台出错：{e:#}")));
+                    out.send(Event::Notice(trf!("后台出错：{e:#}", "Background error: {e:#}")));
                 }
             });
         })
@@ -288,7 +291,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                     }
                     store = Some(s);
                 }
-                Err(e) => out.send(Event::NeedPassphrase { error: Some(format!("打不开本地库（口令不对？）：{e}")), new }),
+                Err(e) => out.send(Event::NeedPassphrase { error: Some(trf!("打不开本地库（口令不对？）：{e}", "Can't open the local store (wrong passphrase?): {e}")), new }),
             }
         }
     }
@@ -318,18 +321,18 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
             },
         )
         .await;
-        let m = linked.context("关联失败")?;
+        let m = linked.context(tr!("关联失败", "Linking failed"))?;
         // The phone offered a history transfer: import it before anything else arrives.
         if let Some(eph) = m.registration_data().ephemeral_backup_key() {
             out.send(Event::Linked);
             let o = out.clone();
             match crate::transfer::run(&m, eph, &move |s| o.send(Event::Status(s))).await {
-                Ok(Some(i)) => out.send(Event::Status(format!("已导入 {} 条历史消息（{} 个会话）", i.messages, i.chats))),
-                Ok(None) => out.send(Event::Status("手机没有上传历史消息".into())),
-                Err(e) => out.send(Event::Status(format!("历史消息导入失败：{e:#}"))),
+                Ok(Some(i)) => out.send(Event::Status(trf!("已导入 {} 条历史消息（{} 个会话）", "Imported {} messages ({} chats)", i.messages, i.chats))),
+                Ok(None) => out.send(Event::Status(tr!("手机没有上传历史消息", "The phone didn't upload any history").into())),
+                Err(e) => out.send(Event::Status(trf!("历史消息导入失败：{e:#}", "History import failed: {e:#}"))),
             }
         } else {
-            out.send(Event::Status("已关联，正在同步联系人…".into()));
+            out.send(Event::Status(tr!("已关联，正在同步联系人…", "Linked. Syncing contacts…").into()));
         }
         m
     };
@@ -344,7 +347,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
         number: reg.phone_number.to_string(),
         aci: reg.service_ids.aci.to_string(),
     });
-    out.send(Event::Keychain { saved: rune::credentials::Credentials::system().read(KEYCHAIN_SERVICE).ok().flatten().is_some(), error: None });
+    out.send(Event::Keychain { saved: rune::credentials::Credentials::system().read(KEYCHAIN_SERVICE).ok().flatten().is_some(), error: None, quiet: true });
     let st = manager.settings();
     out.send(Event::Privacy { read_receipts: st.read_receipts, typing: st.typing_indicators });
     out.send(Event::Contacts(contacts(&names)));
@@ -356,7 +359,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
             out.send(Event::Threads(threads(&manager, &names).await));
             out.send(Event::Contacts(contacts(&names)));
         }
-        Err(e) => out.send(Event::Notice(format!("同步联系人失败：{e}"))),
+        Err(e) => out.send(Event::Notice(trf!("同步联系人失败：{e}", "Couldn't sync contacts: {e}"))),
     }
     let keys: Vec<String> = threads(&manager, &names).await.into_iter().map(|t| t.key).collect();
     tokio::task::spawn_local(backfill_receipts(manager.clone(), keys.clone(), names.clone(), out.clone()));
@@ -398,7 +401,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 if accept && let Some(Thread::Contact(id)) = parse_key(&thread) {
                     let update = DataMessage { flags: Some(presage::proto::data_message::Flags::ProfileKeyUpdate as u32), timestamp: Some(ts), ..Default::default() };
                     if let Err(e) = manager.send_message(id, update, ts).await {
-                        out.send(Event::Notice(format!("接受失败：{e}")));
+                        out.send(Event::Notice(trf!("接受失败：{e}", "Couldn't accept: {e}")));
                     }
                 }
             }
@@ -412,13 +415,14 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                     }
                     faces.save();
                     out.send(Event::MyAvatar(jpeg));
-                    out.send(Event::Notice("头像已更新".into()));
+                    out.send(Event::Notice(tr!("头像已更新", "Profile photo updated").into()));
                 }
-                Err(e) => out.send(Event::Notice(format!("更新头像失败：{e:#}"))),
+                Err(e) => out.send(Event::Notice(trf!("更新头像失败：{e:#}", "Couldn't update the profile photo: {e:#}"))),
             },
+            Cmd::RefreshThreads => out.send(Event::Threads(threads(&manager, &names).await)),
             Cmd::LoadProfile => match manager.retrieve_profile().await {
                 Ok(p) => out.send(my_profile(&p)),
-                Err(e) => out.send(Event::Notice(format!("读取个人资料失败：{e}"))),
+                Err(e) => out.send(Event::Notice(trf!("读取个人资料失败：{e}", "Couldn't read your profile: {e}"))),
             },
             Cmd::SaveProfile { given, family, about, emoji } => {
                 use presage::libsignal_service::profile_name::ProfileName;
@@ -436,9 +440,9 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                         if let Ok(p) = manager.retrieve_profile().await {
                             out.send(my_profile(&p));
                         }
-                        out.send(Event::Notice("个人资料已更新".into()));
+                        out.send(Event::Notice(tr!("个人资料已更新", "Profile updated").into()));
                     }
-                    Err(e) => out.send(Event::Notice(format!("更新个人资料失败：{e}"))),
+                    Err(e) => out.send(Event::Notice(trf!("更新个人资料失败：{e}", "Couldn't update your profile: {e}"))),
                 }
             }
             Cmd::DeleteThread(key) => {
@@ -488,10 +492,10 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 let r = match parse_key(&thread) {
                     Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ()).map_err(|e| e.to_string()),
                     Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ()).map_err(|e| e.to_string()),
-                    None => Err("未知会话".into()),
+                    None => Err(tr!("未知会话", "Unknown chat").into()),
                 };
                 if let Err(e) = r {
-                    out.send(Event::Notice(format!("{what}失败：{e}")));
+                    out.send(Event::Notice(trf!("{what}失败：{e}", "{what} failed: {e}")));
                 }
             }
             Cmd::ForgetAttachments(keys) => {
@@ -517,7 +521,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                             out.send(Event::Threads(threads(&manager, &names).await));
                             out.send(Event::GroupChanged(thread));
                         }
-                        Err(e) => out.send(Event::Notice(format!("修改群组失败：{e:#}"))),
+                        Err(e) => out.send(Event::Notice(trf!("修改群组失败：{e:#}", "Couldn't change the group: {e:#}"))),
                     }
                 }
             }
@@ -534,15 +538,15 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                     out.send(Event::Threads(threads(&manager, &names).await));
                     out.send(Event::GroupCreated(key));
                 }
-                Err(e) => out.send(Event::Notice(format!("创建群组失败：{e:#}"))),
+                Err(e) => out.send(Event::Notice(trf!("创建群组失败：{e:#}", "Couldn't create the group: {e:#}"))),
             },
             Cmd::LeaveGroup(thread) => match leave_group(&mut manager, &thread, &cache).await {
                 Ok(()) => out.send(Event::Left(thread)),
-                Err(e) => out.send(Event::Notice(format!("退出群组失败：{e:#}"))),
+                Err(e) => out.send(Event::Notice(trf!("退出群组失败：{e:#}", "Couldn't leave the group: {e:#}"))),
             },
             Cmd::SetBlocked { thread, blocked } => match set_blocked(&mut manager, &thread, blocked).await {
                 Ok(()) => out.send(Event::Blocked { thread, blocked }),
-                Err(e) => out.send(Event::Notice(format!("{}失败：{e:#}", if blocked { "屏蔽" } else { "解除屏蔽" }))),
+                Err(e) => out.send(Event::Notice(trf!("{}失败：{e:#}", "{} failed: {e:#}", if blocked { tr!("屏蔽", "Block") } else { tr!("解除屏蔽", "Unblock") }))),
             },
             Cmd::Search { seq, query, thread } => {
                 if let Some(old) = searching.take() {
@@ -602,7 +606,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                     None => Ok(()),
                 };
                 if let Err(e) = r {
-                    out.send(Event::Notice(format!("表情回应发送失败：{e}")));
+                    out.send(Event::Notice(trf!("表情回应发送失败：{e}", "Couldn't send the reaction: {e}")));
                 }
             }
             Cmd::Fetch { key, pointer } => {
@@ -646,7 +650,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
             }
             Cmd::MarkRead { entries, receipts } => {
                 if let Err(e) = mark_read(&mut manager, &names, entries, receipts).await {
-                    out.send(Event::Notice(format!("发送已读失败：{e:#}")));
+                    out.send(Event::Notice(trf!("发送已读失败：{e:#}", "Couldn't send read receipts: {e:#}")));
                 }
             }
             Cmd::Typing { thread, started } => {
@@ -663,10 +667,10 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 let r = match parse_key(&thread) {
                     Some(Thread::Contact(id)) => manager.send_message(id, edit, ts).await.map(|_| ()).map_err(|e| e.to_string()),
                     Some(Thread::Group(key)) => manager.send_message_to_group(&key, edit, ts).await.map(|_| ()).map_err(|e| e.to_string()),
-                    None => Err("未知会话".into()),
+                    None => Err(tr!("未知会话", "Unknown chat").into()),
                 };
                 if let Err(e) = r {
-                    out.send(Event::Notice(format!("编辑失败：{e}")));
+                    out.send(Event::Notice(trf!("编辑失败：{e}", "Couldn't edit: {e}")));
                 }
             }
             Cmd::DeleteForEveryone { thread, target } => {
@@ -679,10 +683,10 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 let r = match parse_key(&thread) {
                     Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ()).map_err(|e| e.to_string()),
                     Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ()).map_err(|e| e.to_string()),
-                    None => Err("未知会话".into()),
+                    None => Err(tr!("未知会话", "Unknown chat").into()),
                 };
                 if let Err(e) = r {
-                    out.send(Event::Notice(format!("删除失败：{e}")));
+                    out.send(Event::Notice(trf!("删除失败：{e}", "Couldn't delete: {e}")));
                 }
             }
             Cmd::DeleteLocal { thread, items } => {
@@ -700,10 +704,10 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 };
                 let result = match parse_key(&thread) {
                     Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ()).map_err(|e| format!("{e}")),
-                    _ => Err("群组的限时消息需要在手机上修改".into()),
+                    _ => Err(tr!("群组的限时消息需要在手机上修改", "Change a group's disappearing messages on your phone").into()),
                 };
                 if let Err(e) = result {
-                    out.send(Event::Notice(format!("修改限时消息失败：{e}")));
+                    out.send(Event::Notice(trf!("修改限时消息失败：{e}", "Couldn't change disappearing messages: {e}")));
                 }
                 let d = details(&mut manager, &thread, &names).await;
                 out.send(Event::Details(d));
@@ -734,17 +738,17 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
             }
             Cmd::ForgetPassphrase => {
                 let r = rune::credentials::Credentials::system().delete(KEYCHAIN_SERVICE);
-                out.send(Event::Keychain { saved: r.is_err(), error: r.err().map(|e| e.to_string()) });
+                out.send(Event::Keychain { saved: r.is_err(), error: r.err().map(|e| e.to_string()), quiet: false });
             }
             Cmd::Verify(passphrase) => {
                 out.send(Event::Verified(open(&path, &passphrase).await.is_ok()));
             }
             Cmd::SavePassphrase(passphrase) => {
                 if open(&path, &passphrase).await.is_err() {
-                    out.send(Event::Keychain { saved: false, error: Some("口令不对".into()) });
+                    out.send(Event::Keychain { saved: false, error: Some(tr!("口令不对", "Wrong passphrase").into()), quiet: false });
                 } else {
                     let r = rune::credentials::Credentials::system().write(KEYCHAIN_SERVICE, "sr", passphrase.as_bytes());
-                    out.send(Event::Keychain { saved: r.is_ok(), error: r.err().map(|e| e.to_string()) });
+                    out.send(Event::Keychain { saved: r.is_ok(), error: r.err().map(|e| e.to_string()), quiet: false });
                 }
             }
             Cmd::UnlinkAndRelink => {
@@ -912,7 +916,7 @@ async fn chat_states(manager: &Manager<SqliteStore, Registered>) -> anyhow::Resu
     use presage::libsignal_service::master_key::StorageServiceKey;
     use presage::libsignal_service::prelude::Uuid;
     use presage::libsignal_service::proto::{manifest_record, storage_record};
-    let master = manager.store().fetch_master_key().await.map_err(|e| anyhow::anyhow!("{e}"))?.context("没有主密钥")?;
+    let master = manager.store().fetch_master_key().await.map_err(|e| anyhow::anyhow!("{e}"))?.context(tr!("没有主密钥", "No master key"))?;
     let push = crate::transfer::push_service(manager)?;
     let storage = StorageService::new(push, StorageServiceKey::from_master_key(&master)).await?;
     let manifest = storage.manifest().await?;
@@ -1047,7 +1051,7 @@ async fn set_avatar(manager: &mut Manager<SqliteStore, Registered>, jpeg: Option
         .error_for_status()?;
     let uploaded = jpeg.is_some();
     if let Some(jpeg) = jpeg {
-        let form: AttachmentV2UploadAttributes = response.json().await.context("服务器没有给上传地址")?;
+        let form: AttachmentV2UploadAttributes = response.json().await.context(tr!("服务器没有给上传地址", "The server gave no upload form"))?;
         let sealed = seal_avatar(&key.get_bytes(), &jpeg)?;
         push.upload_to_cdn0("", form, "file".into(), std::io::Cursor::new(sealed)).await?;
     }
@@ -1072,7 +1076,7 @@ fn seal_avatar(key: &[u8; 32], plain: &[u8]) -> anyhow::Result<Vec<u8>> {
     let cipher = aes_gcm::Aes256Gcm::new(key.into());
     let mut nonce = [0u8; 12];
     rand::rng().fill_bytes(&mut nonce);
-    let sealed = cipher.encrypt(&nonce.into(), plain).map_err(|_| anyhow::anyhow!("头像加密失败"))?;
+    let sealed = cipher.encrypt(&nonce.into(), plain).map_err(|_| anyhow::anyhow!("{}", trf!("头像加密失败", "Couldn't encrypt the photo")))?;
     let mut out = nonce.to_vec();
     out.extend_from_slice(&sealed);
     Ok(out)
@@ -1125,7 +1129,7 @@ async fn leave_group(manager: &mut Manager<SqliteStore, Registered>, key: &str, 
     use presage::libsignal_service::websocket::Unidentified;
     use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
     use presage::libsignal_service::prelude::ProtobufMessage as _;
-    let Some(Thread::Group(master)) = parse_key(key) else { anyhow::bail!("不是群组") };
+    let Some(Thread::Group(master)) = parse_key(key) else { anyhow::bail!("{}", trf!("不是群组", "Not a group")) };
     let reg = manager.registration_data();
     let me = reg.service_ids.aci();
     let push = crate::transfer::push_service(manager)?;
@@ -1136,12 +1140,12 @@ async fn leave_group(manager: &mut Manager<SqliteStore, Registered>, key: &str, 
     let mut rng = rand::rng();
     let ops = GroupOperations::new(GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master)));
     let group = ops.decrypt_group(groups.fetch_encrypted_group(&mut rng, &master).await?).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    anyhow::ensure!(group.members.iter().any(|m| m.aci == me), "你已经不在这个群组里了");
+    anyhow::ensure!(group.members.iter().any(|m| m.aci == me), "{}", trf!("你已经不在这个群组里了", "You're no longer in this group"));
     let admins = group.members.iter().filter(|m| m.role == Role::Administrator).count();
     let my_role = group.members.iter().find(|m| m.aci == me).map(|m| m.role);
     anyhow::ensure!(
         !(my_role == Some(Role::Administrator) && admins == 1 && group.members.len() > 1),
-        "你是唯一的管理员，请先在手机上指定新管理员"
+        tr!("你是唯一的管理员，请先在手机上指定新管理员", "You're the only admin: make someone else an admin on your phone first")
     );
     let revision = group.version + 1;
     let actions = group_change::Actions {
@@ -1183,8 +1187,8 @@ async fn set_blocked(manager: &mut Manager<SqliteStore, Registered>, key: &str, 
     use presage::libsignal_service::master_key::StorageServiceKey;
     use presage::libsignal_service::prelude::Uuid;
     use presage::libsignal_service::proto::{SyncMessage, manifest_record, storage_record, sync_message};
-    let thread = parse_key(key).context("未知会话")?;
-    let master = manager.store().fetch_master_key().await.map_err(|e| anyhow::anyhow!("{e}"))?.context("没有主密钥")?;
+    let thread = parse_key(key).context(tr!("未知会话", "Unknown chat"))?;
+    let master = manager.store().fetch_master_key().await.map_err(|e| anyhow::anyhow!("{e}"))?.context(tr!("没有主密钥", "No master key"))?;
     let push = crate::transfer::push_service(manager)?;
     let storage = StorageService::new(push, StorageServiceKey::from_master_key(&master)).await?;
     let manifest = storage.manifest().await?;
@@ -1199,7 +1203,7 @@ async fn set_blocked(manager: &mut Manager<SqliteStore, Registered>, key: &str, 
     };
     let mut target_number = None;
     for chunk in ids.chunks(100) {
-        let records = storage.read_items(chunk.to_vec(), Some(&manifest.record_ikm)).await.context("读取屏蔽列表")?;
+        let records = storage.read_items(chunk.to_vec(), Some(&manifest.record_ikm)).await.context(tr!("读取屏蔽列表", "Reading the block list"))?;
         read += records.len();
         for r in records {
             match r.record {
@@ -1229,7 +1233,7 @@ async fn set_blocked(manager: &mut Manager<SqliteStore, Registered>, key: &str, 
             }
         }
     }
-    anyhow::ensure!(read == ids.len(), "屏蔽列表不完整（{read}/{}），没有改动", ids.len());
+    anyhow::ensure!(read == ids.len(), "{}", trf!("屏蔽列表不完整（{read}/{}），没有改动", "The block list came back incomplete ({read}/{}); nothing changed", ids.len()));
     match &thread {
         Thread::Contact(id) => {
             let uuid = id.raw_uuid();
@@ -1294,7 +1298,7 @@ async fn details(manager: &mut Manager<SqliteStore, Registered>, key: &str, name
                     let me = names.me == Some(uuid);
                     d.members.push(model::MemberRow {
                         key: thread_key(&Thread::Contact(ServiceId::Aci(m.aci))),
-                        name: if me { "您".into() } else { names.name(&uuid) },
+                        name: if me { tr!("您", "You").into() } else { names.name(&uuid) },
                         admin: m.role == presage::libsignal_service::groups_v2::Role::Administrator,
                         label: m.label.clone().unwrap_or_default(),
                         me,
@@ -1477,7 +1481,7 @@ async fn send_files(
     use presage::libsignal_service::sender::AttachmentSpec;
     let mut specs = Vec::new();
     for path in paths {
-        let data = std::fs::read(&path).with_context(|| format!("读取 {}", path.display()))?;
+        let data = std::fs::read(&path).with_context(|| trf!("读取 {}", "Reading {}", path.display()))?;
         // Voice notes go as the phones send theirs: "audio/aac", no file name, the voice flag.
         let (width, height) = match kind {
             SendKind::Gif(w, h) => (Some(w), Some(h)),
@@ -1506,7 +1510,7 @@ async fn send_files(
         .await?
         .into_iter()
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("上传失败：{e:?}"))?;
+        .map_err(|e| anyhow::anyhow!("{}", trf!("上传失败：{e:?}", "Upload failed: {e:?}")))?;
     // AttachmentPointer.Flags.GIF: the apps loop it silently, as a GIF.
     if matches!(kind, SendKind::Gif(..)) {
         for p in &mut pointers {
@@ -1522,7 +1526,7 @@ async fn send_files(
     match parse_key(thread) {
         Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ())?,
         Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ())?,
-        None => anyhow::bail!("未知会话"),
+        None => anyhow::bail!("{}", trf!("未知会话", "Unknown chat")),
     }
     Ok(())
 }
@@ -1706,7 +1710,7 @@ async fn send_sticker(
     cache: &Option<crate::cache::Cache>,
 ) -> anyhow::Result<()> {
     use presage::libsignal_service::sender::AttachmentSpec;
-    let bytes = sticker_bytes(manager, st, cache).await.context("取不到贴纸")?;
+    let bytes = sticker_bytes(manager, st, cache).await.context(tr!("取不到贴纸", "Couldn't fetch the sticker"))?;
     let content_type = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/webp" };
     let spec = AttachmentSpec {
         content_type: content_type.into(),
@@ -1725,8 +1729,8 @@ async fn send_sticker(
         .await?
         .into_iter()
         .next()
-        .context("上传失败")?
-        .map_err(|e| anyhow::anyhow!("上传失败：{e:?}"))?;
+        .context(tr!("上传失败", "Upload failed"))?
+        .map_err(|e| anyhow::anyhow!("{}", trf!("上传失败：{e:?}", "Upload failed: {e:?}")))?;
     let message = DataMessage {
         sticker: Some(presage::proto::data_message::Sticker {
             pack_id: Some(hex::decode(&st.pack_id)?),
@@ -1741,7 +1745,7 @@ async fn send_sticker(
     match parse_key(thread) {
         Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ())?,
         Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ())?,
-        None => anyhow::bail!("未知会话"),
+        None => anyhow::bail!("{}", trf!("未知会话", "Unknown chat")),
     }
     Ok(())
 }
@@ -1761,11 +1765,11 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: N
             Ok(stream) => {
                 backoff = Duration::from_secs(1);
                 crate::prefs::diag("receive: connected");
-                out.send(Event::Status("在线".into()));
+                out.send(Event::Status(tr!("在线", "Online").into()));
                 pin_mut!(stream);
                 while let Some(item) = stream.next().await {
                     match item {
-                        Received::QueueEmpty => out.send(Event::Status("在线 · 已同步".into())),
+                        Received::QueueEmpty => out.send(Event::Status(tr!("在线 · 已同步", "Online · synced").into())),
                         Received::DecryptionError(_) => {}
                         Received::Content(content) => {
                             if let Some((status, timestamps)) = model::receipt(&content, &names) {
@@ -1818,9 +1822,9 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: N
                     }
                 }
                 crate::prefs::diag("receive: stream ended");
-                out.send(Event::Status("连接断开，正在重连…".into()));
+                out.send(Event::Status(tr!("连接断开，正在重连…", "Disconnected, reconnecting…").into()));
             }
-            Err(e) => out.send(Event::Status(format!("连接失败：{e}，{}s 后重试", backoff.as_secs()))),
+            Err(e) => out.send(Event::Status(trf!("连接失败：{e}，{}s 后重试", "Couldn't connect: {e}; retrying in {}s", backoff.as_secs()))),
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -1884,14 +1888,14 @@ async fn thread_row(manager: &Manager<SqliteStore, Registered>, thread: &Thread,
     let is_self = matches!(thread, Thread::Contact(id) if names.me.as_ref() == Some(&id.raw_uuid()));
     let mut left = false;
     let (title, subtitle, is_group) = match thread {
-        _ if is_self => ("备忘录".to_string(), "官方聊天号".to_string(), false),
+        _ if is_self => (tr!("备忘录", "Note to Self").to_string(), tr!("官方聊天号", "Official chat").to_string(), false),
         Thread::Contact(id) => (names.name(&id.raw_uuid()), String::new(), false),
         Thread::Group(key) => match store.group(*key).await.ok().flatten() {
             Some(g) => {
                 left = names.me.is_some_and(|me| !g.members.iter().any(|m| ServiceId::Aci(m.aci).raw_uuid() == me));
-                (g.title, format!("{} 位成员", g.members.len()), true)
+                (g.title, if crate::i18n::en() { crate::i18n::count(g.members.len() as u64, "member", "members") } else { format!("{} 位成员", g.members.len()) }, true)
             }
-            None => ("群聊".into(), String::new(), true),
+            None => (tr!("群聊", "Group").into(), String::new(), true),
         },
     };
     let last = match last {
@@ -1956,7 +1960,7 @@ async fn history_limit(manager: &Manager<SqliteStore, Registered>, thread: &Thre
             // presage blanks a message deleted for everyone: keep Signal's placeholder line.
             use presage::store::ContentExt as _;
             let ts = c.timestamp();
-            msgs.push(Msg { id: format!("{ts}-deleted"), ts, sender: String::new(), sender_aci: String::new(), mine: false, body: model::DELETED.into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Received, expire_secs: 0, notice: true, ranges: Vec::new(), edited: false, deleted: true, extra: model::Extra::None });
+            msgs.push(Msg { id: format!("{ts}-deleted"), ts, sender: String::new(), sender_aci: String::new(), mine: false, body: model::deleted_text().into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Received, expire_secs: 0, notice: true, ranges: Vec::new(), edited: false, deleted: true, extra: model::Extra::None });
         } else if let Some((_, a)) = model::aimed(c, names) {
             // A poll's end is also a line of its own.
             if matches!(a, model::Aimed::End { .. })

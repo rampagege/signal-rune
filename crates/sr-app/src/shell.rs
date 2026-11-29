@@ -57,7 +57,7 @@ pub fn clear_notifications(ids: &[String]) {
 pub fn set_badge(count: u32) {
     WINDOW.with(|w| {
         if let Some(h) = w.borrow().as_ref() {
-            h.set_taskbar(Taskbar::new().badge(count, format!("{count} 条未读")));
+            h.set_taskbar(Taskbar::new().badge(count, trf!("{count} 条未读", "{count} unread")));
         }
     });
 }
@@ -66,7 +66,7 @@ pub fn set_badge(count: u32) {
 pub fn tray() -> Option<Tray> {
     let spec = TraySpec::new("sr", "sr", icon())
         .tooltip("sr")
-        .menu(vec![TrayItem::action("open", "打开 sr"), TrayItem::action("quit", "退出 sr")]);
+        .menu(vec![TrayItem::action("open", tr!("打开 sr", "Open sr")), TrayItem::action("quit", tr!("退出 sr", "Quit sr"))]);
     Tray::new(spec, |e| {
         let Some(app) = APP.get() else { return };
         match e {

@@ -12,20 +12,20 @@ use crate::model::{self, AttKind, ThreadRow};
 use crate::{DetailsPage, State};
 
 /// Signal's chat colours (bubble fill for what we send).
-pub const COLORS: [(&str, f32, f32, f32); 9] = [
-    ("蓝色", 0.55, 0.2, 262.0),
-    ("靛蓝", 0.5, 0.2, 280.0),
-    ("紫色", 0.52, 0.2, 305.0),
-    ("梅红", 0.52, 0.19, 345.0),
-    ("绯红", 0.55, 0.2, 22.0),
-    ("橙色", 0.62, 0.17, 50.0),
-    ("森绿", 0.55, 0.13, 150.0),
-    ("青色", 0.58, 0.11, 200.0),
-    ("灰色", 0.5, 0.02, 260.0),
+pub const COLORS: [(&str, &str, f32, f32, f32); 9] = [
+    ("蓝色", "Blue", 0.55, 0.2, 262.0),
+    ("靛蓝", "Indigo", 0.5, 0.2, 280.0),
+    ("紫色", "Purple", 0.52, 0.2, 305.0),
+    ("梅红", "Plum", 0.52, 0.19, 345.0),
+    ("绯红", "Crimson", 0.55, 0.2, 22.0),
+    ("橙色", "Orange", 0.62, 0.17, 50.0),
+    ("森绿", "Forest", 0.55, 0.13, 150.0),
+    ("青色", "Teal", 0.58, 0.11, 200.0),
+    ("灰色", "Gray", 0.5, 0.02, 260.0),
 ];
 
 pub fn color(i: usize) -> Color {
-    let (_, l, c, h) = COLORS[i.min(COLORS.len() - 1)];
+    let (_, _, l, c, h) = COLORS[i.min(COLORS.len() - 1)];
     oklch(l, c, h)
 }
 
@@ -37,7 +37,7 @@ pub fn bubble(s: &State, key: &str) -> Color {
 const W: f32 = 680.0;
 
 pub fn page(s: &State, k: &Kit, t: &ThreadRow) -> El {
-    let back = el().size(32.0, 32.0).radius(8.0).center().hover(k.c.hover).role("button").label("返回").focusable(true)
+    let back = el().size(32.0, 32.0).radius(8.0).center().hover(k.c.hover).role("button").label(tr!("返回", "Back")).focusable(true)
         .on_press(|s: &mut State| match s.details_page {
             DetailsPage::Main => s.details_open = false,
             _ => s.details_page = DetailsPage::Main,
@@ -85,12 +85,12 @@ fn mute_label(until: u64) -> Option<String> {
     }
     // Signal writes "always" as a far-future time.
     if until > now + 365 * 24 * 3600 * 1000 {
-        return Some("已总是静音".into());
+        return Some(tr!("已总是静音", "Muted").into());
     }
     let t = chrono::DateTime::from_timestamp_millis(until as i64).map(|d| d.with_timezone(&chrono::Local));
     Some(match t {
-        Some(t) => format!("静音至 {}", t.format("%m-%d %H:%M")),
-        None => "已静音".into(),
+        Some(t) => trf!("静音至 {}", "Muted until {}", t.format("%m-%d %H:%M")),
+        None => tr!("已静音", "Muted").into(),
     })
 }
 
@@ -100,9 +100,9 @@ fn mute_menu(tx: &mut Tx, key: String, anchor: &str, muted: bool) {
     const H: u64 = 3600 * 1000;
     let mut menu = rune::PopupMenu::new();
     if muted {
-        menu = menu.item(rune::PopupItem::new("0", "取消静音")).separator();
+        menu = menu.item(rune::PopupItem::new("0", tr!("取消静音", "Unmute"))).separator();
     }
-    for (id, label) in [("1h", "静音 1 小时"), ("8h", "静音 8 小时"), ("1d", "静音 1 天"), ("1w", "静音 1 周"), ("always", "始终静音")] {
+    for (id, label) in [("1h", tr!("静音 1 小时", "Mute for 1 hour")), ("8h", tr!("静音 8 小时", "Mute for 8 hours")), ("1d", tr!("静音 1 天", "Mute for 1 day")), ("1w", tr!("静音 1 周", "Mute for 1 week")), ("always", tr!("始终静音", "Mute always"))] {
         menu = menu.item(rune::PopupItem::new(id, label));
     }
     tx.popup_menu(menu, anchor, move |s: &mut State, picked, _| {
@@ -146,7 +146,7 @@ fn main(s: &State, k: &Kit, t: &ThreadRow) -> El {
     }
     let muted = s.is_muted(&t.key);
     let key = t.key.clone();
-    let mute = action(k, "act-mute", if muted { &icons::BELL_OFF } else { &icons::BELL }, if muted { "取消静音" } else { "静音" })
+    let mute = action(k, "act-mute", if muted { &icons::BELL_OFF } else { &icons::BELL }, if muted { tr!("取消静音", "Unmute") } else { tr!("静音", "Mute") })
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
             if s.is_muted(&key) {
                 s.set_muted_until(&key, 0);
@@ -154,7 +154,7 @@ fn main(s: &State, k: &Kit, t: &ThreadRow) -> El {
                 mute_menu(tx, key.clone(), "act-mute", false);
             }
         });
-    let search = action(k, "act-search", &icons::SEARCH, "搜索").on_press(|s: &mut State| s.search_chat());
+    let search = action(k, "act-search", &icons::SEARCH, tr!("搜索", "Search")).on_press(|s: &mut State| s.search_chat());
     let mut actions = row().pt(10.0).gap(8.0);
     if !t.is_self {
         actions = actions.child(mute);
@@ -162,8 +162,8 @@ fn main(s: &State, k: &Kit, t: &ThreadRow) -> El {
     actions = actions.child(search);
     // A group we may edit: its name and description, and (click the face) its photo.
     if t.is_group && !t.left && d.is_some_and(|d| d.can_edit()) {
-        actions = actions.child(action(k, "act-edit", &icons::COMPOSE, "编辑").on_press(|s: &mut State| s.open_group_edit()));
-        actions = actions.child(action(k, "act-photo", &icons::MEDIA, "群头像").on_press_tx(|s: &mut State, tx: &mut Tx| s.pick_group_avatar(tx)));
+        actions = actions.child(action(k, "act-edit", &icons::COMPOSE, tr!("编辑", "Edit")).on_press(|s: &mut State| s.open_group_edit()));
+        actions = actions.child(action(k, "act-photo", &icons::MEDIA, tr!("群头像", "Photo")).on_press_tx(|s: &mut State, tx: &mut Tx| s.pick_group_avatar(tx)));
     }
     head = head.child(actions);
 
@@ -172,8 +172,8 @@ fn main(s: &State, k: &Kit, t: &ThreadRow) -> El {
     if let Some(d) = d
         && !t.is_self
     {
-        let sub = if t.is_group { "启用后，该群组收发的消息将在查看之后消失。" } else { "启用后，此一对一聊天中收发的消息将会在读取后消失。" };
-        let row_ = line(k, &icons::TIMER, "限时消息", Some(sub.into()), Some(pill(k, model::timer_label(d.timer)))).key("row-timer");
+        let sub = if t.is_group { tr!("启用后，该群组收发的消息将在查看之后消失。", "When on, messages in this group disappear after they've been seen.") } else { tr!("启用后，此一对一聊天中收发的消息将会在读取后消失。", "When on, messages in this chat disappear after they've been read.") };
+        let row_ = line(k, &icons::TIMER, tr!("限时消息", "Disappearing messages"), Some(sub.into()), Some(pill(k, model::timer_label(d.timer)))).key("row-timer");
         // A 1:1 timer is ours to set; a group's is a group change (when we may make it).
         let group = t.is_group;
         settings = settings.child(if group && !d.can_edit() {
@@ -204,11 +204,12 @@ fn main(s: &State, k: &Kit, t: &ThreadRow) -> El {
     let ci = s.prefs.chats.get(&t.key).and_then(|c| c.color);
     let key = t.key.clone();
     settings = settings.child(
-        line(k, &icons::PALETTE, "聊天颜色", None, Some(el().size(20.0, 20.0).radius(10.0).fill(bubble(s, &t.key))))
+        line(k, &icons::PALETTE, tr!("聊天颜色", "Chat color"), None, Some(el().size(20.0, 20.0).radius(10.0).fill(bubble(s, &t.key))))
             .key("row-color").hover(k.c.hover).role("button").focusable(true)
             .on_press_tx(move |_: &mut State, tx: &mut Tx| {
                 let mut menu = rune::PopupMenu::new();
-                for (i, (name, ..)) in COLORS.iter().enumerate() {
+                for (i, (zh, en, ..)) in COLORS.iter().enumerate() {
+                    let name = if crate::i18n::en() { en } else { zh };
                     let mark = if ci.unwrap_or(0) == i { "✓ " } else { "" };
                     menu = menu.item(rune::PopupItem::new(i.to_string(), format!("{mark}{name}")));
                 }
@@ -224,7 +225,7 @@ fn main(s: &State, k: &Kit, t: &ThreadRow) -> El {
         let key = t.key.clone();
         let value = mute_label(s.muted_until(&t.key)).unwrap_or_default();
         settings = settings.child(
-            line(k, &icons::BELL, "提醒", None, Some(text(value).font(k.ty.small).color(k.c.text_muted)))
+            line(k, &icons::BELL, tr!("提醒", "Notifications"), None, Some(text(value).font(k.ty.small).color(k.c.text_muted)))
                 .key("row-notify").hover(k.c.hover).role("button").focusable(true)
                 .on_press_tx(move |s: &mut State, tx: &mut Tx| {
                     let muted = s.is_muted(&key);
@@ -233,19 +234,19 @@ fn main(s: &State, k: &Kit, t: &ThreadRow) -> El {
         );
     }
     settings = settings.child(
-        line(k, &icons::MEDIA, "媒体、链接和文件", None, None).hover(k.c.hover).role("button").focusable(true)
+        line(k, &icons::MEDIA, tr!("媒体、链接和文件", "Media, links and files"), None, None).hover(k.c.hover).role("button").focusable(true)
             .on_press(|s: &mut State| s.details_page = DetailsPage::Media),
     );
     if !t.is_group && !t.is_self && d.is_some_and(|d| d.safety.is_some()) {
         settings = settings.child(
-            line(k, &icons::SHIELD, "查看安全码", None, None).hover(k.c.hover).role("button").focusable(true)
+            line(k, &icons::SHIELD, tr!("查看安全码", "View safety number"), None, None).hover(k.c.hover).role("button").focusable(true)
                 .on_press(|s: &mut State| s.details_page = DetailsPage::Safety),
         );
     }
     let mut out = col().gap(16.0).child(head).child(settings);
 
     let Some(d) = d else {
-        return out.child(row().justify_center().py(12.0).child(text("正在载入…").font(k.ty.small).color(k.c.text_muted)));
+        return out.child(row().justify_center().py(12.0).child(text(tr!("正在载入…", "Loading…")).font(k.ty.small).color(k.c.text_muted)));
     };
     if !t.is_group && !t.is_self && !d.common_groups.is_empty() {
         let mut groups = card(k);
@@ -258,27 +259,27 @@ fn main(s: &State, k: &Kit, t: &ThreadRow) -> El {
                     .child(text(title.clone()).font(k.ty.ui).color(k.c.text_base)),
             );
         }
-        out = out.child(col().gap(8.0).child(section_title(k, format!("{} 个共同群组", d.common_groups.len()))).child(groups));
+        out = out.child(col().gap(8.0).child(section_title(k, if crate::i18n::en() { crate::i18n::count(d.common_groups.len() as u64, "group in common", "groups in common") } else { format!("{} 个共同群组", d.common_groups.len()) })).child(groups));
     }
     if t.is_group && !t.left && d.admin {
         // The invite link: on (with or without an admin's approval), copy, reset, off.
         let (sub, on, approval, link) = match &d.link {
-            Some(l) if d.link_approval => ("已开启 · 需要管理员批准".to_string(), true, true, l.clone()),
-            Some(l) => ("已开启".to_string(), true, false, l.clone()),
-            None => ("已关闭".to_string(), false, false, String::new()),
+            Some(l) if d.link_approval => (tr!("已开启 · 需要管理员批准", "On · admin approval").to_string(), true, true, l.clone()),
+            Some(l) => (tr!("已开启", "On").to_string(), true, false, l.clone()),
+            None => (tr!("已关闭", "Off").to_string(), false, false, String::new()),
         };
         out = out.child(card(k).child(
-            line(k, &icons::EXTERNAL, "群组链接", Some(sub), None).key("row-link").hover(k.c.hover).role("button").focusable(true)
+            line(k, &icons::EXTERNAL, tr!("群组链接", "Group link"), Some(sub), None).key("row-link").hover(k.c.hover).role("button").focusable(true)
                 .on_press_tx(move |_: &mut State, tx: &mut Tx| {
                     let mut menu = rune::PopupMenu::new();
                     if on {
-                        menu = menu.item(rune::PopupItem::new("copy", "复制链接"))
-                            .item(rune::PopupItem::new("approval", if approval { "取消管理员批准" } else { "需要管理员批准" }))
-                            .item(rune::PopupItem::new("reset", "重置链接"))
+                        menu = menu.item(rune::PopupItem::new("copy", tr!("复制链接", "Copy link")))
+                            .item(rune::PopupItem::new("approval", if approval { tr!("取消管理员批准", "Don't require approval") } else { tr!("需要管理员批准", "Require admin approval") }))
+                            .item(rune::PopupItem::new("reset", tr!("重置链接", "Reset link")))
                             .separator()
-                            .item(rune::PopupItem::new("off", "关闭链接"));
+                            .item(rune::PopupItem::new("off", tr!("关闭链接", "Turn off link")));
                     } else {
-                        menu = menu.item(rune::PopupItem::new("on", "开启链接")).item(rune::PopupItem::new("on-approval", "开启链接（需要管理员批准）"));
+                        menu = menu.item(rune::PopupItem::new("on", tr!("开启链接", "Turn on link"))).item(rune::PopupItem::new("on-approval", tr!("开启链接（需要管理员批准）", "Turn on link (admin approval)")));
                     }
                     let link = link.clone();
                     tx.popup_menu(menu, "row-link", move |s: &mut State, picked, tx| {
@@ -299,7 +300,7 @@ fn main(s: &State, k: &Kit, t: &ThreadRow) -> El {
     if t.is_group {
         out = out.child(members(s, k, d));
         if d.requests > 0 {
-            out = out.child(card(k).child(line(k, &icons::PEOPLE, "请求与邀请", None, Some(text(d.requests.to_string()).font(k.ty.small).color(k.c.text_muted)))));
+            out = out.child(card(k).child(line(k, &icons::PEOPLE, tr!("请求与邀请", "Requests & invites"), None, Some(text(d.requests.to_string()).font(k.ty.small).color(k.c.text_muted)))));
         }
     }
     if !t.is_self {
@@ -312,22 +313,22 @@ fn main(s: &State, k: &Kit, t: &ThreadRow) -> El {
 fn danger_card(s: &State, k: &Kit, t: &ThreadRow) -> El {
     let archived = s.prefs.chats.get(&t.key).and_then(|c| c.archived).unwrap_or_else(|| s.chat_sync.get(&t.key).is_some_and(|c| c.archived));
     let key = t.key.clone();
-    let archive = line(k, &icons::ARCHIVE, if archived { "取消归档" } else { "归档" }, None, None)
+    let archive = line(k, &icons::ARCHIVE, if archived { tr!("取消归档", "Unarchive") } else { tr!("归档", "Archive") }, None, None)
         .hover(k.c.hover).role("button").focusable(true)
         .on_press(move |s: &mut State| s.set_archived(&key, !archived));
     let blocked = s.is_blocked(&t.key);
-    let what = if t.is_group { "群组" } else { "联系人" };
+    let what = if t.is_group { tr!("群组", "group") } else { tr!("联系人", "person") };
     let red = k.c.danger.fg;
     let key = t.key.clone();
     let block = row().key("row-block").px(14.0).py(10.0).gap(12.0).center_y().radius(10.0).mx(4.0).hover(k.c.hover).role("button").focusable(true)
         .child(icon(&icons::BLOCK, 20.0).color(if blocked { k.c.text_base } else { red }))
-        .child(text(if blocked { format!("解除屏蔽此{what}") } else { format!("屏蔽此{what}") }).font(k.ty.ui).color(if blocked { k.c.text_base } else { red }))
+        .child(text(if blocked { trf!("解除屏蔽此{what}", "Unblock this {what}") } else { trf!("屏蔽此{what}", "Block this {what}") }).font(k.ty.ui).color(if blocked { k.c.text_base } else { red }))
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
             if blocked {
                 s.set_blocked(&key, false);
                 return;
             }
-            let menu = rune::PopupMenu::new().item(rune::PopupItem::new("block", if key.starts_with("g:") { "屏蔽后不再收到这个群组的消息" } else { "屏蔽后对方无法给你发消息" }).symbol("hand.raised"));
+            let menu = rune::PopupMenu::new().item(rune::PopupItem::new("block", if key.starts_with("g:") { tr!("屏蔽后不再收到这个群组的消息", "Blocking stops this group's messages") } else { tr!("屏蔽后对方无法给你发消息", "Blocking stops them from messaging you") }).symbol("hand.raised"));
             let key = key.clone();
             tx.popup_menu(menu, "row-block", move |s: &mut State, picked, _| {
                 if picked.as_deref() == Some("block") {
@@ -341,9 +342,9 @@ fn danger_card(s: &State, k: &Kit, t: &ThreadRow) -> El {
         card_ = card_.child(
             row().key("row-leave").px(14.0).py(10.0).gap(12.0).center_y().radius(10.0).mx(4.0).hover(k.c.hover).role("button").focusable(true)
                 .child(icon(&icons::LEAVE, 20.0).color(red))
-                .child(text("退出群组").font(k.ty.ui).color(red))
+                .child(text(tr!("退出群组", "Leave group")).font(k.ty.ui).color(red))
                 .on_press_tx(move |_: &mut State, tx: &mut Tx| {
-                    let menu = rune::PopupMenu::new().item(rune::PopupItem::new("leave", "退出后将不再收到这个群组的消息").symbol("rectangle.portrait.and.arrow.right"));
+                    let menu = rune::PopupMenu::new().item(rune::PopupItem::new("leave", tr!("退出后将不再收到这个群组的消息", "After leaving you won't get this group's messages")).symbol("rectangle.portrait.and.arrow.right"));
                     let key = key.clone();
                     tx.popup_menu(menu, "row-leave", move |s: &mut State, picked, _| {
                         if picked.as_deref() == Some("leave") {
@@ -366,7 +367,7 @@ fn nickname_line(s: &State, k: &Kit, t: &ThreadRow) -> El {
         let key = t.key.clone();
         let key2 = t.key.clone();
         let input = TextInput::new(edit)
-            .placeholder("只有你能看到的名字")
+            .placeholder(tr!("只有你能看到的名字", "A name only you see"))
             .width(None)
             .on_edit(|s: &mut State| s.nickname_edit.as_mut().expect("editing"))
             .on_submit(move |s: &mut State, _: &mut Tx| {
@@ -375,15 +376,15 @@ fn nickname_line(s: &State, k: &Kit, t: &ThreadRow) -> El {
             })
             .build(k)
             .key("nickname-input");
-        let clear = el().px(10.0).py(5.0).radius(8.0).hover(k.c.hover).role("button").label("清除昵称").focusable(true)
+        let clear = el().px(10.0).py(5.0).radius(8.0).hover(k.c.hover).role("button").label(tr!("清除昵称", "Clear nickname")).focusable(true)
             .on_press(move |s: &mut State| s.set_nickname(&key2, None))
-            .child(text("清除").font(k.ty.small).color(k.c.text_muted));
+            .child(text(tr!("清除", "Clear")).font(k.ty.small).color(k.c.text_muted));
         return row().px(14.0).py(8.0).mx(4.0).gap(12.0).center_y()
             .child(icon(&icons::COMPOSE, 20.0).color(k.c.text_base))
             .child(col().grow(1.0).min_w(0.0).child(input))
             .child(clear);
     }
-    line(k, &icons::COMPOSE, "昵称", current.clone().map(|n| format!("{n}（只有你能看到）")), Some(text("编辑").font(k.ty.small).color(k.c.text_muted)))
+    line(k, &icons::COMPOSE, tr!("昵称", "Nickname"), current.clone().map(|n| trf!("{n}（只有你能看到）", "{n} (only you see it)")), Some(text(tr!("编辑", "Edit")).font(k.ty.small).color(k.c.text_muted)))
         .hover(k.c.hover).role("button").focusable(true)
         .on_press(move |s: &mut State| {
             let mut e = rune::TextEdit::new(current.clone().unwrap_or_default());
@@ -395,7 +396,7 @@ fn nickname_line(s: &State, k: &Kit, t: &ThreadRow) -> El {
 fn members(s: &State, k: &Kit, d: &model::Details) -> El {
     let dark = s.dark.get();
     let search_on = s.member_query.is_some();
-    let toggle = el().size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label("搜索成员").focusable(true)
+    let toggle = el().size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label(tr!("搜索成员", "Search members")).focusable(true)
         .on_press(|s: &mut State| {
             s.member_query = if s.member_query.is_some() {
                 None
@@ -406,12 +407,12 @@ fn members(s: &State, k: &Kit, d: &model::Details) -> El {
             };
         })
         .child(icon(&icons::SEARCH, 19.0).color(k.c.text_base));
-    let title = row().center_y().pr(4.0).child(section_title(k, format!("{} 名成员", d.members.len())).grow(1.0)).child(toggle);
+    let title = row().center_y().pr(4.0).child(section_title(k, if crate::i18n::en() { crate::i18n::count(d.members.len() as u64, "member", "members") } else { format!("{} 名成员", d.members.len()) }).grow(1.0)).child(toggle);
     let mut list = card(k);
     let q = s.member_query.as_ref().map(|e| e.text.trim().to_lowercase()).unwrap_or_default();
     if let Some(edit) = &s.member_query {
         list = list.child(row().px(12.0).py(6.0).child(
-            TextInput::new(edit).placeholder("搜索成员").leading_icon(&rune_kit::glyphs::SEARCH).width(None)
+            TextInput::new(edit).placeholder(tr!("搜索成员", "Search members")).leading_icon(&rune_kit::glyphs::SEARCH).width(None)
                 .on_edit(|s: &mut State| s.member_query.as_mut().expect("searching")).build(k).key("member-search"),
         ));
     }
@@ -425,10 +426,10 @@ fn members(s: &State, k: &Kit, d: &model::Details) -> El {
     if d.can_add() && !left && q.is_empty() {
         let key = d.key.clone();
         list = list.child(
-            row().px(14.0).py(7.0).mx(4.0).gap(12.0).center_y().radius(10.0).hover(k.c.hover).role("button").label("添加成员").focusable(true)
+            row().px(14.0).py(7.0).mx(4.0).gap(12.0).center_y().radius(10.0).hover(k.c.hover).role("button").label(tr!("添加成员", "Add members")).focusable(true)
                 .on_press(move |s: &mut State| s.open_people_pick(Some(key.clone())))
                 .child(el().size(36.0, 36.0).radius(18.0).fill(k.c.bg_button_neutral).center().child(icon(&icons::PLUS, 18.0).color(k.c.text_base)))
-                .child(text("添加成员").font(k.ty.ui).color(k.c.text_base)),
+                .child(text(tr!("添加成员", "Add members")).font(k.ty.ui).color(k.c.text_base)),
         );
     }
     for m in &shown[..limit] {
@@ -444,7 +445,7 @@ fn members(s: &State, k: &Kit, d: &model::Details) -> El {
             .child(badged(avatar(k, &face_key, &name, false, 36.0, s.avatars.get(&face_key)), 36.0, s.badges.get(&m.key), dark))
             .child(words);
         if m.admin {
-            r = r.child(text("管理员").font(k.ty.small).color(k.c.text_muted));
+            r = r.child(text(tr!("管理员", "Admin")).font(k.ty.small).color(k.c.text_muted));
         }
         if !m.me {
             let key = m.key.clone();
@@ -454,10 +455,10 @@ fn members(s: &State, k: &Kit, d: &model::Details) -> El {
                 let (key, admin) = (m.key.clone(), m.admin);
                 r = r.on_secondary_press(move |_: &mut State, press, tx: &mut Tx| {
                     let menu = rune::PopupMenu::new()
-                        .item(rune::PopupItem::new("chat", "发消息"))
-                        .item(rune::PopupItem::new("admin", if admin { "取消管理员" } else { "设为管理员" }))
+                        .item(rune::PopupItem::new("chat", tr!("发消息", "Message")))
+                        .item(rune::PopupItem::new("admin", if admin { tr!("取消管理员", "Remove admin") } else { tr!("设为管理员", "Make admin") }))
                         .separator()
-                        .item(rune::PopupItem::new("remove", "移出群组"));
+                        .item(rune::PopupItem::new("remove", tr!("移出群组", "Remove from group")));
                     let key = key.clone();
                     tx.popup_menu(menu, press, move |s: &mut State, picked, _| {
                         let aci = key.trim_start_matches("c:").to_string();
@@ -475,10 +476,10 @@ fn members(s: &State, k: &Kit, d: &model::Details) -> El {
     }
     if limit < shown.len() {
         list = list.child(
-            row().px(14.0).py(7.0).mx(4.0).gap(12.0).center_y().radius(10.0).hover(k.c.hover).role("button").label("查看全部").focusable(true)
+            row().px(14.0).py(7.0).mx(4.0).gap(12.0).center_y().radius(10.0).hover(k.c.hover).role("button").label(tr!("查看全部", "See all")).focusable(true)
                 .on_press(|s: &mut State| s.members_all = true)
                 .child(el().size(36.0, 36.0).radius(18.0).fill(k.c.bg_button_neutral).center().child(icon(&icons::CHEVRON_DOWN, 18.0).color(k.c.text_base)))
-                .child(text("查看全部").font(k.ty.ui).color(k.c.text_base)),
+                .child(text(tr!("查看全部", "See all")).font(k.ty.ui).color(k.c.text_base)),
         );
     }
     col().gap(8.0).child(title).child(list)
@@ -494,7 +495,7 @@ fn links_in(text: &str) -> Vec<String> {
 }
 
 fn media(s: &State, k: &Kit, t: &ThreadRow) -> El {
-    let title = row().justify_center().pt(4.0).child(text("媒体、链接和文件").font(crate::ui::ts(18.0, 650.0)).color(k.c.text_base));
+    let title = row().justify_center().pt(4.0).child(text(tr!("媒体、链接和文件", "Media, links and files")).font(crate::ui::ts(18.0, 650.0)).color(k.c.text_base));
     let msgs: Vec<&model::Msg> = s.msgs.iter().rev().collect();
     let _ = t;
     // Photos and videos, newest first.
@@ -508,7 +509,7 @@ fn media(s: &State, k: &Kit, t: &ThreadRow) -> El {
                 .on_press(move |s: &mut State| s.open_att(&a2));
             cell = match s.images.get(&a.key).filter(|i| i.is_ready()) {
                 Some(img) => cell.child(el().size(132.0, 132.0).radius(8.0).pixels_fit(&img.pixels(), rune::SurfaceFit::Fill)),
-                None => cell.child(text(if a.kind == AttKind::Video { "视频" } else { "图片" }).font(k.ty.text_xsmall).color(k.c.text_muted)),
+                None => cell.child(text(if a.kind == AttKind::Video { tr!("视频", "Video") } else { tr!("图片", "Photo") }).font(k.ty.text_xsmall).color(k.c.text_muted)),
             };
             grid = grid.child(cell);
         }
@@ -547,11 +548,11 @@ fn media(s: &State, k: &Kit, t: &ThreadRow) -> El {
         }
     }
     let mut out = col().gap(16.0).child(title);
-    let empty = |what: &str| row().px(14.0).py(10.0).child(text(format!("还没有{what}")).font(k.ty.small).color(k.c.text_muted));
-    out = out.child(section_title(k, format!("媒体 · {n_media}"))).child(if n_media > 0 { grid } else { empty("照片或视频") });
-    out = out.child(section_title(k, format!("文件 · {n_files}"))).child(if n_files > 0 { files } else { card(k).child(empty("文件")) });
-    out = out.child(section_title(k, format!("链接 · {n_links}"))).child(if n_links > 0 { links } else { card(k).child(empty("链接")) });
-    out.child(row().px(14.0).child(text("只列出这台设备上已有的消息。").font(k.ty.text_xsmall).color(k.c.text_muted)))
+    let empty = |what: &str| row().px(14.0).py(10.0).child(text(trf!("还没有{what}", "No {what} yet")).font(k.ty.small).color(k.c.text_muted));
+    out = out.child(section_title(k, trf!("媒体 · {n_media}", "Media · {n_media}"))).child(if n_media > 0 { grid } else { empty(tr!("照片或视频", "photos or videos")) });
+    out = out.child(section_title(k, trf!("文件 · {n_files}", "Files · {n_files}"))).child(if n_files > 0 { files } else { card(k).child(empty(tr!("文件", "files"))) });
+    out = out.child(section_title(k, trf!("链接 · {n_links}", "Links · {n_links}"))).child(if n_links > 0 { links } else { card(k).child(empty(tr!("链接", "links"))) });
+    out.child(row().px(14.0).child(text(tr!("只列出这台设备上已有的消息。", "Lists only messages on this device.")).font(k.ty.text_xsmall).color(k.c.text_muted)))
 }
 
 // ---------- safety number ----------
@@ -559,7 +560,7 @@ fn media(s: &State, k: &Kit, t: &ThreadRow) -> El {
 fn safety(s: &State, k: &Kit, t: &ThreadRow) -> El {
     let title = s.title_of(&t.key, &t.title);
     let Some(number) = s.details.as_ref().filter(|d| d.key == t.key).and_then(|d| d.safety.clone()) else {
-        return col().child(text("没有这位联系人的身份密钥，暂时算不出安全码。").font(k.ty.small).color(k.c.text_muted));
+        return col().child(text(tr!("没有这位联系人的身份密钥，暂时算不出安全码。", "No identity key for this person yet, so no safety number.")).font(k.ty.small).color(k.c.text_muted));
     };
     let groups: Vec<&str> = number.split(' ').collect();
     let mut digits = col().gap(10.0).items_center().py(24.0).px(28.0).radius(16.0).fill(k.c.bg_base);
@@ -571,7 +572,7 @@ fn safety(s: &State, k: &Kit, t: &ThreadRow) -> El {
         digits = digits.child(r);
     }
     col().gap(18.0).items_center().pt(8.0)
-        .child(text("查看安全码").font(crate::ui::ts(18.0, 650.0)).color(k.c.text_base))
+        .child(text(tr!("查看安全码", "View safety number")).font(crate::ui::ts(18.0, 650.0)).color(k.c.text_base))
         .child(digits)
-        .child(text(format!("如需验证与 {title} 的端到端加密，请将上方号码与对方设备上显示的号码进行比对。号码一致，说明你们之间的通信没有被他人截获。")).font(k.ty.small).color(k.c.text_muted).wrap().align(rune::Align::Center).max_w(480.0))
+        .child(text(trf!("如需验证与 {title} 的端到端加密，请将上方号码与对方设备上显示的号码进行比对。号码一致，说明你们之间的通信没有被他人截获。", "To verify end-to-end encryption with {title}, compare the numbers above with those on their device. If they match, no one is intercepting your messages.")).font(k.ty.small).color(k.c.text_muted).wrap().align(rune::Align::Center).max_w(480.0))
 }

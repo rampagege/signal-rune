@@ -55,7 +55,7 @@ pub fn items(s: &State) -> Vec<Item> {
         .map(|(i, _)| Item::Contact(i))
         .collect();
     if !contacts.is_empty() {
-        out.push(Item::Header("联系人"));
+        out.push(Item::Header(tr!("联系人", "Contact")));
         out.extend(contacts);
     }
     out.extend(hit_items(s));
@@ -66,9 +66,9 @@ pub fn items(s: &State) -> Vec<Item> {
 fn hit_items(s: &State) -> Vec<Item> {
     let current = s.hits_query == s.search.text.trim();
     let mut out = vec![Item::Header(if s.hits.is_empty() {
-        if s.searching || !current { "正在搜索消息…" } else { "没有找到相关消息" }
+        if s.searching || !current { tr!("正在搜索消息…", "Searching messages…") } else { tr!("没有找到相关消息", "No messages found") }
     } else {
-        "消息"
+        tr!("消息", "Messages")
     })];
     out.extend((0..s.hits.len()).map(Item::Hit));
     out
@@ -86,16 +86,16 @@ fn item_key(s: &State, item: &Item) -> String {
 
 pub fn sidebar(s: &State, k: &Kit) -> El {
     // Like Signal: nothing next to the title while connected; a warning while not.
-    let offline = !s.status.is_empty() && !s.status.starts_with("在线");
+    let offline = !s.status.is_empty() && !(s.status.starts_with("在线") || s.status.starts_with("Online"));
     let header = row().h(TITLEBAR).px(20.0).gap(8.0).center_y().window_drag();
     let header = if s.show_archived {
         header.pl(10.0)
-            .child(el().size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label("返回").help("返回").focusable(true)
+            .child(el().size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label(tr!("返回", "Back")).help(tr!("返回", "Back")).focusable(true)
                 .on_press(|s: &mut State| s.show_archived = false)
                 .child(icon(&icons::BACK, 20.0).color(k.c.text_base)))
-            .child(text("已归档的聊天").font(crate::ui::ts(17.0, 700.0)).color(k.c.text_base))
+            .child(text(tr!("已归档的聊天", "Archived chats")).font(crate::ui::ts(17.0, 700.0)).color(k.c.text_base))
     } else {
-        header.child(text("聊天").font(crate::ui::ts(17.0, 700.0)).color(k.c.text_base))
+        header.child(text(tr!("聊天", "Chats")).font(crate::ui::ts(17.0, 700.0)).color(k.c.text_base))
     };
     let header = header
         .child(if offline {
@@ -104,11 +104,11 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
             el().grow(1.0)
         })
         .child(
-            el().key("compose").size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label("新建").help("新建聊天或群组").focusable(true)
+            el().key("compose").size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label(tr!("新建", "New")).help(tr!("新建聊天或群组", "New chat or group")).focusable(true)
                 .on_press_tx(|_: &mut State, tx: &mut Tx| {
                     let menu = rune::PopupMenu::new()
-                        .item(rune::PopupItem::new("chat", "新建聊天").symbol("square.and.pencil"))
-                        .item(rune::PopupItem::new("group", "新建群组").symbol("person.3"));
+                        .item(rune::PopupItem::new("chat", tr!("新建聊天", "New chat")).symbol("square.and.pencil"))
+                        .item(rune::PopupItem::new("group", tr!("新建群组", "New group")).symbol("person.3"));
                     tx.popup_menu(menu, "compose", |s: &mut State, picked, _| match picked.as_deref() {
                         Some("chat") => s.search.focused = true,
                         Some("group") => s.open_people_pick(None),
@@ -118,7 +118,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
                 .child(icon(&icons::COMPOSE, 19.0).color(k.c.text_base)),
         );
     let search = TextInput::new(&s.search)
-        .placeholder(if s.search_in.is_some() { "搜索此聊天中的消息" } else { "搜索或新建聊天" })
+        .placeholder(if s.search_in.is_some() { tr!("搜索此聊天中的消息", "Search this chat") } else { tr!("搜索或新建聊天", "Search or start a chat") })
         .leading_icon(&rune_kit::glyphs::SEARCH)
         .width(None)
         .on_edit(|s: &mut State| &mut s.search)
@@ -168,8 +168,8 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         let title = s.threads.iter().find(|t| t.key == *key).map(|t| s.title_of(&t.key, &t.title)).unwrap_or_default();
         side = side.child(
             row().mx(12.0).mb(6.0).pl(10.0).pr(4.0).py(4.0).gap(6.0).radius(8.0).fill(k.c.pressed).center_y()
-                .child(text(format!("在「{title}」中搜索")).font(k.ty.text_xsmall_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
-                .child(el().size(22.0, 22.0).radius(11.0).center().hover(k.c.hover).role("button").label("搜索全部聊天").focusable(true).help("搜索全部聊天")
+                .child(text(trf!("在「{title}」中搜索", "Searching in “{title}”")).font(k.ty.text_xsmall_medium).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
+                .child(el().size(22.0, 22.0).radius(11.0).center().hover(k.c.hover).role("button").label(tr!("搜索全部聊天", "Search all chats")).focusable(true).help(tr!("搜索全部聊天", "Search all chats"))
                     .on_press(|s: &mut State| s.end_chat_search())
                     .child(icon(&icons::CLOSE, 14.0).color(k.c.text_muted))),
         );
@@ -184,7 +184,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
                 .on_press(move |s: &mut State| s.folder = pick)
                 .child(text(label).font(if on { k.ty.small_medium } else { k.ty.small }).color(if on { k.c.text_base } else { k.c.text_muted }))
         };
-        let mut tabs = row().gap(4.0).child(tab("全部".into(), s.folder.is_none(), None));
+        let mut tabs = row().gap(4.0).child(tab(tr!("全部", "All").into(), s.folder.is_none(), None));
         for (i, f) in s.folders.iter().enumerate() {
             tabs = tabs.child(tab(f.name.clone(), s.folder == Some(i), Some(i)));
         }
@@ -196,17 +196,17 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
     if let crate::UpdateState::Ready { version, .. } = &s.update {
         side = side.child(
             row().mx(10.0).mb(10.0).px(12.0).py(8.0).gap(8.0).radius(10.0).fill(signal_blue()).center_y()
-                .child(text(format!("新版本 {version} 已就绪")).font(k.ty.small_medium).color(Color::WHITE).grow(1.0).min_w(0.0))
-                .child(row().px(10.0).py(4.0).radius(8.0).fill(Color::WHITE.alpha(0.2)).hover(Color::WHITE.alpha(0.3)).role("button").label("重启并更新").focusable(true)
+                .child(text(trf!("新版本 {version} 已就绪", "Version {version} is ready")).font(k.ty.small_medium).color(Color::WHITE).grow(1.0).min_w(0.0))
+                .child(row().px(10.0).py(4.0).radius(8.0).fill(Color::WHITE.alpha(0.2)).hover(Color::WHITE.alpha(0.3)).role("button").label(tr!("重启并更新", "Restart to update")).focusable(true)
                     .on_press(|s: &mut State| s.restart_to_update())
-                    .child(text("重启更新").font(k.ty.small_medium).color(Color::WHITE))),
+                    .child(text(tr!("重启更新", "Restart")).font(k.ty.small_medium).color(Color::WHITE))),
         );
     }
     if let Some(note) = &s.notice {
         side = side.child(
             row().mx(10.0).mb(10.0).px(12.0).py(8.0).gap(8.0).radius(10.0).fill(k.c.pressed).center_y()
                 .child(text(note.clone()).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0))
-                .child(el().size(20.0, 20.0).radius(10.0).center().hover(k.c.hover).role("button").label("关闭提示").focusable(true)
+                .child(el().size(20.0, 20.0).radius(10.0).center().hover(k.c.hover).role("button").label(tr!("关闭提示", "Dismiss")).focusable(true)
                     .on_press(|s: &mut State| s.notice = None)
                     .child(text("✕").font(k.ty.text_xsmall).color(k.c.text_muted))),
         );
@@ -258,18 +258,18 @@ fn thread_row(s: &State, i: usize) -> El {
     let preview_text = match (t.last_mine, t.preview.is_empty()) {
         (_, true) if t.is_group => format!("{}", t.subtitle),
         (_, true) => String::new(),
-        (true, false) if !t.is_self => format!("您: {}", t.preview),
+        (true, false) if !t.is_self => trf!("您: {}", "You: {}", t.preview),
         _ => t.preview.clone(),
     };
-    let typing = s.typing_in.get(&t.key).map(|(name, _)| if t.is_group { format!("{name} 正在输入…") } else { "正在输入…".to_string() });
+    let typing = s.typing_in.get(&t.key).map(|(name, _)| if t.is_group { trf!("{name} 正在输入…", "{name} is typing…") } else { tr!("正在输入…", "typing…").to_string() });
     // An unsent draft shows instead of the last message, as in Signal ("草稿：…" in red).
     let draft = s.drafts.get(&t.key).filter(|_| !selected).map(|d| d.lines().next().unwrap_or_default().to_string());
     let mut preview = row().gap(6.0).center_y()
         .child(match (typing, draft) {
             (Some(tx), _) => text(tx).font(PREVIEW).color(signal_blue()).truncate().grow(1.0).min_w(0.0),
             (None, Some(d)) => {
-                let label = format!("草稿：{d}");
-                let cut = "草稿：".len();
+                let label = trf!("草稿：{d}", "Draft: {d}");
+                let cut = tr!("草稿：", "Draft: ").len();
                 text(label).font(PREVIEW).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0)
                     .spans(vec![rune::text::Span { color: Some(k.c.danger.fg), ..rune::text::Span::new(0, cut) }])
             }
@@ -296,15 +296,15 @@ fn thread_row(s: &State, i: usize) -> El {
             move |_: &mut State, press, tx: &mut Tx| {
                 // Signal's chat menu.
                 let menu = rune::PopupMenu::new()
-                    .item(if pinned { rune::PopupItem::new("unpin", "取消置顶").symbol("pin.slash") } else { rune::PopupItem::new("pin", "置顶").symbol("pin") })
-                    .item(if unread { rune::PopupItem::new("read", "标为已读").symbol("envelope.open") } else { rune::PopupItem::new("unread", "标为未读").symbol("envelope.badge") })
+                    .item(if pinned { rune::PopupItem::new("unpin", tr!("取消置顶", "Unpin")).symbol("pin.slash") } else { rune::PopupItem::new("pin", tr!("置顶", "Pin")).symbol("pin") })
+                    .item(if unread { rune::PopupItem::new("read", tr!("标为已读", "Mark as read")).symbol("envelope.open") } else { rune::PopupItem::new("unread", tr!("标为未读", "Mark as unread")).symbol("envelope.badge") })
                     .item(if archived {
-                        rune::PopupItem::new("unarchive", "取消归档").symbol("tray.and.arrow.up")
+                        rune::PopupItem::new("unarchive", tr!("取消归档", "Unarchive")).symbol("tray.and.arrow.up")
                     } else {
-                        rune::PopupItem::new("archive", "归档").symbol("archivebox")
+                        rune::PopupItem::new("archive", tr!("归档", "Archive")).symbol("archivebox")
                     })
                     .separator()
-                    .item(rune::PopupItem::new("delete", "删除聊天").symbol("trash"));
+                    .item(rune::PopupItem::new("delete", tr!("删除聊天", "Delete chat")).symbol("trash"));
                 let key = key.clone();
                 tx.popup_menu(menu, press, move |s: &mut State, picked, _| match picked.as_deref() {
                     Some("pin") => s.set_chat_pinned(&key, true),
@@ -329,9 +329,9 @@ fn archived_row(s: &State, n: usize) -> El {
     let k = crate::ui::kit(s.dark.get());
     col().w_full().pt(6.0).pb(10.0).child(
         row().mx(8.0).px(10.0).py(10.0).gap(10.0).center_y().justify_center().radius(12.0).hover(k.c.hover)
-            .role("button").label(format!("已归档的聊天（{n}）")).focusable(true)
+            .role("button").label(trf!("已归档的聊天（{n}）", "Archived chats ({n})")).focusable(true)
             .on_press(|s: &mut State| s.show_archived = true)
-            .child(text(format!("已归档的聊天（{n}）")).font(k.ty.small_medium).color(k.c.text_muted)),
+            .child(text(trf!("已归档的聊天（{n}）", "Archived chats ({n})")).font(k.ty.small_medium).color(k.c.text_muted)),
     )
 }
 
@@ -342,13 +342,13 @@ fn hit_row(s: &State, i: usize) -> El {
     let t = s.threads.iter().find(|t| t.key == h.thread);
     let title = t.map(|t| s.title_of(&t.key, &t.title)).unwrap_or_default();
     let (is_group, is_self) = t.map_or((false, false), |t| (t.is_group, t.is_self));
-    let who = if h.mine { "您".to_string() } else { h.sender.clone() };
+    let who = if h.mine { tr!("您", "You").to_string() } else { h.sender.clone() };
     let head = if s.search_in.is_some() || is_self {
         if is_self { title.clone() } else { who }
     } else if is_group {
         format!("{who} · {title}")
     } else if h.mine {
-        format!("您 → {title}")
+        trf!("您 → {title}", "You → {title}")
     } else {
         title.clone()
     };
@@ -364,7 +364,7 @@ fn hit_row(s: &State, i: usize) -> El {
         let key = format!("c:{}", h.sender_aci);
         avatar(&k, &key, &h.sender, false, 40.0, s.avatars.get(&key))
     } else if s.search_in.is_some() && h.mine {
-        avatar(&k, "me", "我", false, 40.0, s.avatars.get("me"))
+        avatar(&k, "me", tr!("我", "Me"), false, 40.0, s.avatars.get("me"))
     } else {
         avatar(&k, &h.thread, &title, is_self, 40.0, s.avatars.get(&h.thread))
     };
@@ -372,7 +372,7 @@ fn hit_row(s: &State, i: usize) -> El {
         row().mx(8.0).px(10.0).py(8.0).gap(12.0).items_start().radius(12.0)
             .fill(if selected { k.c.pressed } else { Color::TRANSPARENT })
             .hover(k.c.hover)
-            .role("button").label(format!("{head}：{}", h.body.chars().take(40).collect::<String>())).focusable(true)
+            .role("button").label(trf!("{head}：{}", "{head}: {}", h.body.chars().take(40).collect::<String>())).focusable(true)
             .on_press(move |s: &mut State| s.open_hit(&hit))
             .child(face)
             .child(col().grow(1.0).min_w(0.0).gap(3.0)

@@ -43,17 +43,17 @@ pub fn signal_blue() -> Color {
 }
 
 /// The app icon, for `scripts/install-app.sh` (snap at 512 pt × 2 → 1024 px).
-fn app_icon() -> El {
-    // macOS icon grid: an 824/1024 rounded square, centred.
-    let tile = el().size(412.0, 412.0).radius(92.0).center()
-        .fill(signal_blue())
-        .child(icon(&icons::CHATS, 300.0).color(Color::WHITE));
-    col().w_full().h_full().center().child(tile)
+fn app_icon(s: &State) -> El {
+    // assets/icon.svg, drawn on the macOS icon grid (an 824 pt tile on 1024): the whole canvas.
+    match s.images.get("app-icon").filter(|i| i.is_ready()) {
+        Some(img) => el().w_full().h_full().pixels(img.pixels()),
+        None => el().w_full().h_full(),
+    }
 }
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.icon_mode {
-        return app_icon();
+        return app_icon(s);
     }
     if s.icons_preview {
         return sidebar::status_preview(s);
@@ -68,7 +68,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     });
     let k = kit(s.dark.get());
     let body = match s.screen {
-        Screen::Starting => center(&k, text("正在打开本地库…").font(k.ty.body).color(k.c.text_muted)),
+        Screen::Starting => center(&k, text(tr!("正在打开本地库…", "Opening the local store…")).font(k.ty.body).color(k.c.text_muted)),
         Screen::Unlock => unlock(s, &k),
         Screen::Link => link(s, &k),
         Screen::Main if s.locked => locked(s, &k),
@@ -109,14 +109,14 @@ fn rail(s: &State, k: &Kit, leading: f32) -> El {
             .child(icon(glyph, 22.0).color(if active { k.c.text_base } else { k.c.text_muted }))
     };
     col().w(RAIL.max(leading + 18.0)).h_full().items_center().pt(TITLEBAR).pb(14.0).gap(6.0).fill(k.c.bg_deep).window_drag()
-        .child(item(&icons::CHATS, "聊天", !s.settings_open).on_press(|s: &mut State| s.settings_open = false))
+        .child(item(&icons::CHATS, tr!("聊天", "Chats"), !s.settings_open).on_press(|s: &mut State| s.settings_open = false))
         .child(el().grow(1.0))
-        .child(item(&icons::SETTINGS, "设置", s.settings_open).on_press(|s: &mut State| s.settings_open = !s.settings_open))
+        .child(item(&icons::SETTINGS, tr!("设置", "Settings"), s.settings_open).on_press(|s: &mut State| s.settings_open = !s.settings_open))
 }
 
 fn locked(s: &State, k: &Kit) -> El {
     let field = TextInput::new(&s.lock_edit)
-        .placeholder("本地库口令")
+        .placeholder(tr!("本地库口令", "Local store passphrase"))
         .width(Some(300.0))
         .secure()
         .on_edit(|s: &mut State| &mut s.lock_edit)
@@ -125,9 +125,9 @@ fn locked(s: &State, k: &Kit) -> El {
         .key("lock");
     let mut card = col().gap(14.0).w(360.0).padding(24.0).radius(14.0).fill(k.c.bg_base).items_center()
         .child(icon(&icons::NOTE, 36.0).color(k.c.text_muted))
-        .child(text("sr 已锁定").font(k.ty.body_medium).color(k.c.text_base))
+        .child(text(tr!("sr 已锁定", "sr is locked")).font(k.ty.body_medium).color(k.c.text_base))
         .child(field)
-        .child(Button::new("解锁").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.try_unlock_screen()).build(k));
+        .child(Button::new(tr!("解锁", "Unlock")).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.try_unlock_screen()).build(k));
     if let Some(e) = &s.lock_error {
         card = card.child(text(e.clone()).font(k.ty.small).color(k.c.danger.fg));
     }
@@ -141,7 +141,7 @@ fn center(k: &Kit, inner: El) -> El {
 
 fn unlock(s: &State, k: &Kit) -> El {
     let field = TextInput::new(&s.passphrase)
-        .placeholder(if s.new_store { "设一个口令（至少 8 位）" } else { "本地库口令" })
+        .placeholder(if s.new_store { tr!("设一个口令（至少 8 位）", "Choose a passphrase (8+ characters)") } else { tr!("本地库口令", "Local store passphrase") })
         .width(Some(320.0))
         .secure()
         .revealed(s.show_passphrase)
@@ -152,9 +152,9 @@ fn unlock(s: &State, k: &Kit) -> El {
         .build(k)
         .key("passphrase");
     let (title, hint, action) = if s.new_store {
-        ("设置本地库口令", "首次使用：消息和密钥会存在本机的加密数据库里。口令用来加密它，丢了就只能重新关联。", "创建并继续")
+        (tr!("设置本地库口令", "Set a local store passphrase"), tr!("首次使用：消息和密钥会存在本机的加密数据库里。口令用来加密它，丢了就只能重新关联。", "First run: messages and keys live in an encrypted database on this Mac. The passphrase encrypts it; lose it and you'll have to link again."), tr!("创建并继续", "Create and continue"))
     } else {
-        ("解锁本地加密库", "消息和密钥存在本机的加密数据库里。输入创建时设的口令。", "解锁")
+        (tr!("解锁本地加密库", "Unlock the local store"), tr!("消息和密钥存在本机的加密数据库里。输入创建时设的口令。", "Messages and keys live in an encrypted database on this Mac. Enter the passphrase you chose."), tr!("解锁", "Unlock"))
     };
     let mut card = col().gap(14.0).w(380.0).padding(24.0).radius(14.0).fill(k.c.bg_base)
         .child(text(title).font(k.ty.body_medium).color(k.c.text_base))
@@ -163,7 +163,7 @@ fn unlock(s: &State, k: &Kit) -> El {
     if s.new_store {
         card = card.child(
             TextInput::new(&s.confirm)
-                .placeholder("再输一遍")
+                .placeholder(tr!("再输一遍", "Enter it again"))
                 .width(Some(320.0))
                 .secure()
                 .revealed(s.show_passphrase)
@@ -174,10 +174,10 @@ fn unlock(s: &State, k: &Kit) -> El {
         );
     }
     card = card
-        .child(Switch::new(s.show_passphrase).label("显示口令").on_toggle(|s: &mut State| s.show_passphrase = !s.show_passphrase).build(k))
-        .child(Switch::new(s.remember).label("记在钥匙串里，下次自动解锁").on_toggle(|s: &mut State| s.remember = !s.remember).build(k))
+        .child(Switch::new(s.show_passphrase).label(tr!("显示口令", "Show passphrase")).on_toggle(|s: &mut State| s.show_passphrase = !s.show_passphrase).build(k))
+        .child(Switch::new(s.remember).label(tr!("记在钥匙串里，下次自动解锁", "Keep it in the Keychain to unlock next time")).on_toggle(|s: &mut State| s.remember = !s.remember).build(k))
         .child(
-            Button::new(if s.unlocking { "处理中…" } else { action })
+            Button::new(if s.unlocking { tr!("处理中…", "Working…") } else { action })
                 .variant(ButtonVariant::Contrast)
                 .on_press(|s: &mut State| s.unlock())
                 .build(k),
@@ -190,12 +190,12 @@ fn unlock(s: &State, k: &Kit) -> El {
 
 fn link(s: &State, k: &Kit) -> El {
     let mut card = col().gap(14.0).padding(24.0).radius(14.0).fill(k.c.bg_base).items_center()
-        .child(text("关联到你的 Signal 账号").font(k.ty.body_medium).color(k.c.text_base))
-        .child(text("手机 Signal → 设置 → 已关联设备 → 关联新设备，扫下面的码。想带上历史消息，扫码后在手机上选「转移消息记录」。").font(k.ty.small).color(k.c.text_muted).wrap().max_w(380.0));
+        .child(text(tr!("关联到你的 Signal 账号", "Link your Signal account")).font(k.ty.body_medium).color(k.c.text_base))
+        .child(text(tr!("手机 Signal → 设置 → 已关联设备 → 关联新设备，扫下面的码。想带上历史消息，扫码后在手机上选「转移消息记录」。", "On your phone: Signal → Settings → Linked devices → Link new device, then scan this code. To bring your history, choose “Transfer message history” after scanning.")).font(k.ty.small).color(k.c.text_muted).wrap().max_w(380.0));
     card = match &s.qr {
         Some(modules) => card.child(qr(modules)),
         None if s.linking => card.child(text(s.status.clone()).font(k.ty.small).color(k.c.text_muted).wrap().max_w(360.0)),
-        None => card.child(Button::new("生成关联二维码").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.start_link()).build(k)),
+        None => card.child(Button::new(tr!("生成关联二维码", "Show a linking code")).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.start_link()).build(k)),
     };
     center(k, card)
 }
@@ -278,7 +278,7 @@ fn viewer(s: &State, k: &Kit, reduced_motion: bool) -> Vec<El> {
     let image = el().key(format!("viewer-{}-{}", v.key, v.quarter)).pixels(&px);
     let preview = rune_kit::Preview::new(|s: &mut State| &mut s.zoom, [w as f32, h as f32], image)
         .icons(&icons::ZOOM_OUT, &icons::ZOOM_IN)
-        .labels("缩小", "适合窗口", "放大", "关闭")
+        .labels(tr!("缩小", "Zoom out"), tr!("适合窗口", "Fit"), tr!("放大", "Zoom in"), tr!("关闭", "Close"))
         .on_close(|s: &mut State, _| s.close_viewer())
         .on_key(|s: &mut State, key: &rune::KeyEvent, _| match key.key {
             rune::Key::Left => {
@@ -298,9 +298,9 @@ fn viewer(s: &State, k: &Kit, reduced_motion: bool) -> Vec<El> {
     };
     let key = v.key.clone();
     let tools = row().pin(None, Some(10.0), Some(14.0), None).gap(8.0)
-        .child(tool(&icons::TURN_LEFT, "向左旋转").on_press(|s: &mut State| s.turn_view(-1)))
-        .child(tool(&icons::TURN_RIGHT, "向右旋转").on_press(|s: &mut State| s.turn_view(1)))
-        .child(tool(&icons::EXTERNAL, "用其他应用打开").on_press(move |s: &mut State| {
+        .child(tool(&icons::TURN_LEFT, tr!("向左旋转", "Rotate left")).on_press(|s: &mut State| s.turn_view(-1)))
+        .child(tool(&icons::TURN_RIGHT, tr!("向右旋转", "Rotate right")).on_press(|s: &mut State| s.turn_view(1)))
+        .child(tool(&icons::EXTERNAL, tr!("用其他应用打开", "Open in another app")).on_press(move |s: &mut State| {
             let att = s.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key).cloned();
             if let Some(a) = att {
                 s.open_att(&a);
@@ -348,26 +348,26 @@ fn video_viewer(s: &State, k: &Kit) -> Vec<El> {
     let track = row().h(4.0).w_full().radius(2.0).fill(white.alpha(0.28))
         .child(el().h(4.0).grow(frac.max(0.0001)).radius(2.0).fill(white))
         .child(el().h(4.0).grow((1.0 - frac).max(0.0001)));
-    let scrubber = col().grow(1.0).min_w(0.0).h(24.0).justify_center().role("slider").label("播放进度").on_drag(seek).child(track);
+    let scrubber = col().grow(1.0).min_w(0.0).h(24.0).justify_center().role("slider").label(tr!("播放进度", "Position")).on_drag(seek).child(track);
     let muted = p.muted();
     let key = v.key.clone();
     let controls = row().w(w.clamp(420.0, 720.0)).px(10.0).py(6.0).gap(8.0).radius(14.0).fill(Color::BLACK.alpha(0.55)).center_y()
-        .child(button(if playing { &icons::PAUSE } else { &icons::PLAY }, if playing { "暂停" } else { "播放" }).autofocus().on_press(|s: &mut State| s.toggle_video()))
+        .child(button(if playing { &icons::PAUSE } else { &icons::PLAY }, if playing { tr!("暂停", "Pause") } else { tr!("播放", "Play") }).autofocus().on_press(|s: &mut State| s.toggle_video()))
         .child(text(format!("{} / {}", crate::voice::clock(time as f32), crate::voice::clock(duration as f32))).font(k.ty.text_xsmall).color(white))
         .child(scrubber)
-        .child(button(if muted { &icons::MUTED } else { &icons::VOLUME }, if muted { "打开声音" } else { "静音" }).on_press(|s: &mut State| {
+        .child(button(if muted { &icons::MUTED } else { &icons::VOLUME }, if muted { tr!("打开声音", "Unmute") } else { tr!("静音", "Mute") }).on_press(|s: &mut State| {
             if let Some(v) = &s.video {
                 v.player.set_muted(!v.player.muted());
             }
         }))
-        .child(button(&icons::EXTERNAL, "用其他应用打开").on_press(move |s: &mut State| {
+        .child(button(&icons::EXTERNAL, tr!("用其他应用打开", "Open in another app")).on_press(move |s: &mut State| {
             let att = s.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key).cloned();
             if let Some(a) = att {
                 s.close_video();
                 s.open_att(&a);
             }
         }));
-    let close = el().size(36.0, 36.0).radius(10.0).center().fill(k.c.layer_01).hover(k.c.hover).role("button").label("关闭").help("关闭").focusable(true)
+    let close = el().size(36.0, 36.0).radius(10.0).center().fill(k.c.layer_01).hover(k.c.hover).role("button").label(tr!("关闭", "Close")).help(tr!("关闭", "Close")).focusable(true)
         .on_press(|s: &mut State| s.close_video())
         .child(icon(&icons::CLOSE, 20.0).color(k.c.text_base))
         .pin(None, Some(10.0), Some(14.0), None);
@@ -399,14 +399,14 @@ fn dialog(k: &Kit, key: &str, panel: El, close: fn(&mut State)) -> Vec<El> {
 fn group_edit_dialog(s: &State, k: &Kit) -> Vec<El> {
     let Some((_, title, desc)) = &s.group_edit else { return Vec::new() };
     let panel = col().key("group-edit").w(400.0).padding(20.0).gap(12.0)
-        .child(text("编辑群组").font(ts(16.0, 650.0)).color(k.c.text_base))
-        .child(col().gap(4.0).child(text("群名").font(k.ty.text_xsmall_medium).color(k.c.text_muted))
+        .child(text(tr!("编辑群组", "Edit group")).font(ts(16.0, 650.0)).color(k.c.text_base))
+        .child(col().gap(4.0).child(text(tr!("群名", "Name")).font(k.ty.text_xsmall_medium).color(k.c.text_muted))
             .child(TextInput::new(title).width(None).on_edit(|s: &mut State| &mut s.group_edit.as_mut().expect("editing").1).build(k)))
-        .child(col().gap(4.0).child(text("群简介").font(k.ty.text_xsmall_medium).color(k.c.text_muted))
+        .child(col().gap(4.0).child(text(tr!("群简介", "Description")).font(k.ty.text_xsmall_medium).color(k.c.text_muted))
             .child(rune_kit::TextArea::new(desc).auto_grow(2, 6).width(None).on_edit(|s: &mut State| &mut s.group_edit.as_mut().expect("editing").2).build(k)))
         .child(row().gap(8.0).justify_end().pt(6.0)
-            .child(Button::new("取消").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.group_edit = None).build(k))
-            .child(Button::new("保存").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.save_group_edit()).build(k)));
+            .child(Button::new(tr!("取消", "Cancel")).variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.group_edit = None).build(k))
+            .child(Button::new(tr!("保存", "Save")).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.save_group_edit()).build(k)));
     dialog(k, "group-edit", panel, |s| s.group_edit = None)
 }
 
@@ -443,16 +443,16 @@ fn people_dialog(s: &State, k: &Kit) -> Vec<El> {
     }
     let creating = p.add_to.is_none();
     let mut panel = col().key("people").w(420.0).h(560.0).padding(16.0).gap(10.0)
-        .child(text(if creating { "新建群组" } else { "添加成员" }).font(ts(16.0, 650.0)).color(k.c.text_base));
+        .child(text(if creating { tr!("新建群组", "New group") } else { tr!("添加成员", "Add members") }).font(ts(16.0, 650.0)).color(k.c.text_base));
     if creating {
-        panel = panel.child(TextInput::new(&p.title).placeholder("群名（必填）").width(None).on_edit(|s: &mut State| &mut s.people_pick.as_mut().expect("picking").title).build(k));
+        panel = panel.child(TextInput::new(&p.title).placeholder(tr!("群名（必填）", "Group name (required)")).width(None).on_edit(|s: &mut State| &mut s.people_pick.as_mut().expect("picking").title).build(k));
     }
-    let done = if creating { format!("创建（{} 人）", p.chosen.len()) } else { format!("添加（{} 人）", p.chosen.len()) };
+    let done = if creating { trf!("创建（{} 人）", "Create ({})", p.chosen.len()) } else { trf!("添加（{} 人）", "Add ({})", p.chosen.len()) };
     panel = panel
-        .child(TextInput::new(&p.query).placeholder("搜索联系人").leading_icon(&rune_kit::glyphs::SEARCH).width(None).on_edit(|s: &mut State| &mut s.people_pick.as_mut().expect("picking").query).build(k))
+        .child(TextInput::new(&p.query).placeholder(tr!("搜索联系人", "Search contacts")).leading_icon(&rune_kit::glyphs::SEARCH).width(None).on_edit(|s: &mut State| &mut s.people_pick.as_mut().expect("picking").query).build(k))
         .child(col().scroll(rune::ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).child(list))
         .child(row().gap(8.0).justify_end()
-            .child(Button::new("取消").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.people_pick = None).build(k))
+            .child(Button::new(tr!("取消", "Cancel")).variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.people_pick = None).build(k))
             .child(Button::new(done).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.finish_pick()).build(k)));
     dialog(k, "people", panel, |s| s.people_pick = None)
 }
@@ -462,11 +462,11 @@ fn confirm_delete(s: &State, k: &Kit) -> Vec<El> {
     let Some(key) = s.confirm_delete_chat.clone() else { return Vec::new() };
     let title = s.threads.iter().find(|t| t.key == key).map(|t| s.title_of(&t.key, &t.title)).unwrap_or_default();
     let panel = col().key("confirm").w(360.0).padding(20.0).gap(12.0).radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base)
-        .child(text(format!("删除与「{title}」的聊天？")).font(ts(16.0, 650.0)).color(k.c.text_base).wrap())
-        .child(text("这会从此设备上删除这个聊天里的全部消息和附件，无法恢复。手机上的消息不受影响。").font(k.ty.small).color(k.c.text_muted).wrap())
+        .child(text(trf!("删除与「{title}」的聊天？", "Delete the chat with “{title}”?")).font(ts(16.0, 650.0)).color(k.c.text_base).wrap())
+        .child(text(tr!("这会从此设备上删除这个聊天里的全部消息和附件，无法恢复。手机上的消息不受影响。", "Deletes every message and attachment in this chat from this device, for good. Your phone keeps its copy.")).font(k.ty.small).color(k.c.text_muted).wrap())
         .child(row().gap(8.0).justify_end().pt(6.0)
-            .child(Button::new("取消").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.confirm_delete_chat = None).build(k))
-            .child(Button::new("删除").variant(ButtonVariant::Danger).on_press(move |s: &mut State| {
+            .child(Button::new(tr!("取消", "Cancel")).variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.confirm_delete_chat = None).build(k))
+            .child(Button::new(tr!("删除", "Delete")).variant(ButtonVariant::Danger).on_press(move |s: &mut State| {
                 s.confirm_delete_chat = None;
                 s.delete_chat(&key);
             }).build(k)));
@@ -479,16 +479,16 @@ fn confirm_delete(s: &State, k: &Kit) -> Vec<El> {
 fn info_dialog(s: &State, k: &Kit) -> Vec<El> {
     let Some((id, by)) = &s.info else { return Vec::new() };
     let Some(m) = s.msgs.iter().find(|m| m.id == *id) else { return Vec::new() };
-    let when = chrono::DateTime::from_timestamp_millis(m.ts as i64).map(|d| d.with_timezone(&chrono::Local).format("%Y年%m月%d日 %H:%M:%S").to_string()).unwrap_or_default();
+    let when = chrono::DateTime::from_timestamp_millis(m.ts as i64).map(|d| d.with_timezone(&chrono::Local).format(tr!("%Y年%m月%d日 %H:%M:%S", "%Y-%m-%d %H:%M:%S")).to_string()).unwrap_or_default();
     let field = |label: &str, value: String| {
         row().gap(12.0).py(4.0).child(text(label.to_string()).font(k.ty.small).color(k.c.text_muted).w(72.0)).child(text(value).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
     };
-    let mut body = col().gap(4.0).child(field(if m.mine { "发送时间" } else { "收到的消息" }, when));
+    let mut body = col().gap(4.0).child(field(if m.mine { tr!("发送时间", "Sent") } else { tr!("收到的消息", "Received") }, when));
     if !m.mine {
-        body = body.child(field("发送者", m.sender.clone()));
+        body = body.child(field(tr!("发送者", "From"), m.sender.clone()));
     }
     if m.expire_secs > 0 {
-        body = body.child(field("限时消息", crate::model::timer_label(m.expire_secs)));
+        body = body.child(field(tr!("限时消息", "Disappearing messages"), crate::model::timer_label(m.expire_secs)));
     }
     if m.mine {
         // Each recipient's best state: a 1:1 chat's from the message itself too.
@@ -504,7 +504,7 @@ fn info_dialog(s: &State, k: &Kit) -> Vec<El> {
             let r = by.get(aci).copied().unwrap_or(0).max(1);
             if key.starts_with("c:") { r.max(own) } else { r }
         };
-        for (rank, title) in [(3u8, "已读"), (2, "已送达"), (1, "已发送")] {
+        for (rank, title) in [(3u8, tr!("已读", "Read")), (2, tr!("已送达", "Delivered")), (1, tr!("已发送", "Sent"))] {
             let list: Vec<&(String, String)> = people.iter().filter(|(a, _)| rank_of(a) == rank).collect();
             if list.is_empty() {
                 continue;
@@ -516,13 +516,13 @@ fn info_dialog(s: &State, k: &Kit) -> Vec<El> {
             }
         }
         if let crate::model::Status::Failed(e) = &m.status {
-            body = body.child(field("发送失败", e.clone()));
+            body = body.child(field(tr!("发送失败", "Not sent"), e.clone()));
         }
     }
     let panel = col().key("info").w(380.0).max_h(560.0).padding(16.0).gap(10.0).radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base)
         .child(row().center_y()
-            .child(text("消息详情").font(ts(16.0, 650.0)).color(k.c.text_base).grow(1.0))
-            .child(el().size(28.0, 28.0).radius(14.0).center().hover(k.c.hover).role("button").label("关闭").focusable(true)
+            .child(text(tr!("消息详情", "Message info")).font(ts(16.0, 650.0)).color(k.c.text_base).grow(1.0))
+            .child(el().size(28.0, 28.0).radius(14.0).center().hover(k.c.hover).role("button").label(tr!("关闭", "Close")).focusable(true)
                 .on_press(|s: &mut State| s.info = None)
                 .child(icon(&icons::CLOSE, 16.0).color(k.c.text_muted))))
         .child(col().scroll(rune::ScrollSpec { stick_bottom: false }).min_h(0.0).child(body));
@@ -554,7 +554,7 @@ fn forward_dialog(s: &State, k: &Kit) -> Vec<El> {
         );
     }
     let search = TextInput::new(&s.forward_query)
-        .placeholder("搜索会话")
+        .placeholder(tr!("搜索会话", "Search chats"))
         .leading_icon(&rune_kit::glyphs::SEARCH)
         .width(None)
         .on_edit(|s: &mut State| &mut s.forward_query)
@@ -562,8 +562,8 @@ fn forward_dialog(s: &State, k: &Kit) -> Vec<El> {
         .key("forward-search");
     let panel = col().key("forward").w(400.0).h(520.0).padding(14.0).gap(10.0).radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base)
         .child(row().center_y()
-            .child(text("转发到…").font(ts(16.0, 650.0)).color(k.c.text_base).grow(1.0))
-            .child(el().size(28.0, 28.0).radius(14.0).center().hover(k.c.hover).role("button").label("取消").focusable(true)
+            .child(text(tr!("转发到…", "Forward to…")).font(ts(16.0, 650.0)).color(k.c.text_base).grow(1.0))
+            .child(el().size(28.0, 28.0).radius(14.0).center().hover(k.c.hover).role("button").label(tr!("取消", "Cancel")).focusable(true)
                 .on_press(|s: &mut State| s.forwarding = None)
                 .child(text("✕").font(k.ty.small).color(k.c.text_muted))))
         .child(search)

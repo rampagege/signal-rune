@@ -12,7 +12,7 @@ use crate::model::{self, Att, AttKind, Msg, Status, ThreadRow};
 
 pub fn conversation(s: &State, k: &Kit) -> El {
     let Some(t) = s.selected.as_deref().and_then(|key| s.threads.iter().find(|t| t.key == key)) else {
-        return col().grow(1.0).h_full().center().window_drag().child(text("选择一个会话").font(k.ty.body).color(k.c.text_muted));
+        return col().grow(1.0).h_full().center().window_drag().child(text(tr!("选择一个会话", "Choose a chat")).font(k.ty.body).color(k.c.text_muted));
     };
     if s.details_open {
         return super::details::page(s, k, t);
@@ -21,13 +21,13 @@ pub fn conversation(s: &State, k: &Kit) -> El {
     let title = text(shown_title.clone()).font(crate::ui::ts(14.0, 650.0)).color(k.c.text_base).truncate();
     let mut titles = col().gap(1.0).min_w(0.0).child(if t.is_self { super::official_title(title, 15.0) } else { title });
     if let Some((name, _)) = s.typing_in.get(&t.key) {
-        let who = if t.is_group { format!("{name} 正在输入…") } else { "正在输入…".to_string() };
+        let who = if t.is_group { trf!("{name} 正在输入…", "{name} is typing…") } else { tr!("正在输入…", "typing…").to_string() };
         titles = titles.child(text(who).font(k.ty.text_xsmall).color(signal_blue()).truncate());
     } else if !t.subtitle.is_empty() {
         titles = titles.child(text(t.subtitle.clone()).font(k.ty.text_xsmall).color(k.c.text_muted).truncate());
     }
     // Clicking the face or name opens the details, as in Signal.
-    let who = row().gap(10.0).center_y().min_w(0.0).radius(10.0).pr(8.0).hover(k.c.hover).role("button").label(format!("{shown_title} 的详情")).focusable(true)
+    let who = row().gap(10.0).center_y().min_w(0.0).radius(10.0).pr(8.0).hover(k.c.hover).role("button").label(trf!("{shown_title} 的详情", "{shown_title} details")).focusable(true)
         .on_press(|s: &mut State| s.open_details())
         .child(badged(avatar(k, &t.key, &shown_title, t.is_self, 32.0, s.avatars.get(&t.key)), 32.0, s.badges.get(&t.key), s.dark.get()))
         .child(titles);
@@ -74,7 +74,7 @@ pub fn conversation(s: &State, k: &Kit) -> El {
                     model::Extra::ViewOnce { viewed } => 1 + u64::from(*viewed),
                     _ => 0,
                 };
-                memo(&m.id, (dark, tag(&m.status), new_day, first_of_run, last_of_run, face, ready, busy, scale, reacts, voice, (text_state, flashed, unread, extra_sig, chosen)), || {
+                memo(&m.id, (dark, tag(&m.status), new_day, first_of_run, last_of_run, face, ready, busy, scale, reacts, voice, (text_state, flashed, unread, extra_sig, chosen, crate::i18n::en())), || {
                     let row = message(s, m, is_group, dark, new_day, first_of_run, last_of_run, unread);
                     let row = if flashed { row.fill(signal_blue().alpha(0.16)) } else { row };
                     match chosen {
@@ -86,7 +86,7 @@ pub fn conversation(s: &State, k: &Kit) -> El {
                             } else {
                                 el().size(20.0, 20.0).radius(10.0).border(1.5, k.c.text_muted)
                             };
-                            rune::row().w_full().items_end().pl(16.0).pb(4.0).role("checkbox").label(if on { "已选择" } else { "未选择" }).focusable(true)
+                            rune::row().w_full().items_end().pl(16.0).pb(4.0).role("checkbox").label(if on { tr!("已选择", "Selected") } else { tr!("未选择", "Not selected") }).focusable(true)
                                 .on_press(move |s: &mut State| s.toggle_selected(&id))
                                 .child(tick)
                                 .child(row.grow(1.0).min_w(0.0))
@@ -111,7 +111,7 @@ pub fn conversation(s: &State, k: &Kit) -> El {
     if s.far_from_bottom {
         // Signal's "jump to latest", with what arrived meanwhile.
         let mut jump = el().size(40.0, 40.0).radius(20.0).center().fill(k.c.bg_base).hover(k.c.hover).border(1.0, k.c.border_base)
-            .role("button").label("回到最新消息").focusable(true)
+            .role("button").label(tr!("回到最新消息", "Jump to latest")).focusable(true)
             .on_press_tx(|s: &mut State, tx: &mut Tx| {
                 s.unseen_below = 0;
                 tx.scroll_to_bottom("scroller");
@@ -141,7 +141,7 @@ pub fn conversation(s: &State, k: &Kit) -> El {
         } else if s.is_request(&t.key) {
             request_bar(s, k, t)
         } else if t.left {
-            col().px(16.0).py(18.0).items_center().child(text("你已不在此群组中，无法发送消息。").font(k.ty.small).color(k.c.text_muted))
+            col().px(16.0).py(18.0).items_center().child(text(tr!("你已不在此群组中，无法发送消息。", "You're no longer in this group, so you can't send messages.")).font(k.ty.small).color(k.c.text_muted))
         } else {
             composer(s, k)
         })
@@ -153,13 +153,13 @@ fn poll_card(s: &State, k: &Kit, m: &Msg, p: &model::Poll, fg: Color) -> El {
     let me = s.account.aci.as_str();
     let mine: Vec<u32> = p.mine(me).map(|v| v.2.clone()).unwrap_or_default();
     let voters = p.voters().max(1);
-    let mut kind = if p.multiple { "投票 · 可多选".to_string() } else { "投票".to_string() };
+    let mut kind = if p.multiple { tr!("投票 · 可多选", "Poll · multiple choice").to_string() } else { tr!("投票", "Poll").to_string() };
     if p.ended {
-        kind.push_str(" · 已结束");
+        kind.push_str(tr!(" · 已结束", " · ended"));
     }
     let mut card = col().gap(8.0)
         .child(row().gap(6.0).center_y().child(icon(&icons::POLL, 14.0).color(fg.alpha(0.7))).child(text(kind).font(k.ty.text_xsmall).color(fg.alpha(0.7))))
-        .child(text(p.question.clone()).font(k.ty.ui_medium).color(fg).wrap());
+        .child(text(p.question.clone()).font(k.ty.ui_medium).color(fg).wrap_anywhere());
     for (i, opt) in p.options.iter().enumerate() {
         let i = i as u32;
         let n = p.count(i);
@@ -175,7 +175,7 @@ fn poll_card(s: &State, k: &Kit, m: &Msg, p: &model::Poll, fg: Color) -> El {
             .child(el().h(4.0).grow((1.0 - frac).max(0.0001)));
         let mut line = row().gap(10.0).center_y().px(6.0).py(5.0).radius(10.0)
             .child(tick)
-            .child(col().gap(5.0).grow(1.0).min_w(0.0).child(text(opt.clone()).font(k.ty.small).color(fg).wrap()).child(bar))
+            .child(col().gap(5.0).grow(1.0).min_w(0.0).child(text(opt.clone()).font(k.ty.small).color(fg).wrap_anywhere()).child(bar))
             .child(text(n.to_string()).font(k.ty.text_xsmall_medium).color(fg.alpha(0.8)));
         if !p.ended {
             let id = m.id.clone();
@@ -185,17 +185,17 @@ fn poll_card(s: &State, k: &Kit, m: &Msg, p: &model::Poll, fg: Color) -> El {
     }
     let who: Vec<&str> = p.votes.iter().filter(|v| !v.2.is_empty()).map(|v| v.1.as_str()).take(4).collect();
     let summary = match p.voters() {
-        0 => "还没有人投票".to_string(),
-        n if n > who.len() => format!("{} 等 {n} 人已投票", who.join("、")),
-        n => format!("{} · {n} 人已投票", who.join("、")),
+        0 => tr!("还没有人投票", "No votes yet").to_string(),
+        n if n > who.len() => trf!("{} 等 {n} 人已投票", "{} and others · {n} voted", who.join(tr!("、", ", "))),
+        n => trf!("{} · {n} 人已投票", "{} · {n} voted", who.join(tr!("、", ", "))),
     };
-    card = card.child(text(summary).font(k.ty.text_xsmall).color(fg.alpha(0.7)).wrap());
+    card = card.child(text(summary).font(k.ty.text_xsmall).color(fg.alpha(0.7)).wrap_anywhere());
     if m.mine && !p.ended {
         let id = m.id.clone();
         card = card.child(
-            row().justify_center().py(4.0).radius(10.0).hover(fg.alpha(0.08)).role("button").label("结束投票").focusable(true)
+            row().justify_center().py(4.0).radius(10.0).hover(fg.alpha(0.08)).role("button").label(tr!("结束投票", "End poll")).focusable(true)
                 .on_press(move |s: &mut State| s.end_poll(&id))
-                .child(text("结束投票").font(k.ty.small_medium).color(fg)),
+                .child(text(tr!("结束投票", "End poll")).font(k.ty.small_medium).color(fg)),
         );
     }
     card
@@ -218,7 +218,7 @@ fn contact_card(k: &Kit, c: &model::ContactCard, fg: Color) -> El {
     for n in c.numbers.iter().take(3) {
         let number = n.clone();
         card = card.child(
-            row().gap(8.0).px(8.0).py(5.0).radius(8.0).fill(fg.alpha(0.08)).hover(fg.alpha(0.14)).center_y().role("button").label(format!("复制 {n}")).focusable(true).help("复制号码")
+            row().gap(8.0).px(8.0).py(5.0).radius(8.0).fill(fg.alpha(0.08)).hover(fg.alpha(0.14)).center_y().role("button").label(trf!("复制 {n}", "Copy {n}")).focusable(true).help(tr!("复制号码", "Copy number"))
                 .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(number.clone()))
                 .child(icon(&icons::PHONE, 14.0).color(fg.alpha(0.8)))
                 .child(text(n.clone()).font(k.ty.small).color(fg).grow(1.0)),
@@ -239,14 +239,14 @@ fn pin_bar(s: &State, k: &Kit) -> Option<El> {
     let preview = if m.body.is_empty() { m.preview() } else { m.body.lines().next().unwrap_or_default().to_string() };
     let target = pins[i].clone();
     let count = pins.len();
-    let mut bar = row().px(16.0).py(8.0).gap(10.0).center_y().fill(k.c.bg_base).hover(k.c.hover).role("button").label("跳到置顶的消息").focusable(true)
+    let mut bar = row().px(16.0).py(8.0).gap(10.0).center_y().fill(k.c.bg_base).hover(k.c.hover).role("button").label(tr!("跳到置顶的消息", "Go to the pinned message")).focusable(true)
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
             tx.scroll_center(target.clone());
             s.pin_index = (s.pin_index + 1) % count.max(1);
         })
         .child(icon(&icons::PIN, 16.0).color(signal_blue()))
         .child(col().grow(1.0).min_w(0.0)
-            .child(text(if m.mine { "你".to_string() } else { m.sender.clone() }).font(k.ty.text_xsmall_medium).color(signal_blue()))
+            .child(text(if m.mine { tr!("你", "You").to_string() } else { m.sender.clone() }).font(k.ty.text_xsmall_medium).color(signal_blue()))
             .child(text(preview).font(k.ty.small).color(k.c.text_base).truncate()));
     if count > 1 {
         bar = bar.child(text(format!("{}/{count}", i + 1)).font(k.ty.text_xsmall).color(k.c.text_muted));
@@ -277,11 +277,11 @@ fn intro(s: &State) -> El {
     let k = crate::ui::kit(s.dark.get());
     let Some(t): Option<&ThreadRow> = s.selected.as_deref().and_then(|key| s.threads.iter().find(|t| t.key == key)) else { return el() };
     let blurb = if t.is_self {
-        "您可以在此聊天中添加备忘。如果您的账户关联了其他设备，新的备忘将会同步到其他设备上。"
+        tr!("您可以在此聊天中添加备忘。如果您的账户关联了其他设备，新的备忘将会同步到其他设备上。", "Add notes to yourself in this chat. If your account has other linked devices, new notes sync to them.")
     } else if t.is_group {
-        "群聊消息端到端加密。"
+        tr!("群聊消息端到端加密。", "Group messages are end-to-end encrypted.")
     } else {
-        "消息端到端加密。"
+        tr!("消息端到端加密。", "Messages are end-to-end encrypted.")
     };
     let title = text(s.title_of(&t.key, &t.title)).font(crate::ui::ts(17.0, 700.0)).color(k.c.text_base);
     let mut card = col().w(250.0).items_center().gap(8.0).padding(20.0).radius(22.0).border(1.0, k.c.border_base)
@@ -294,10 +294,10 @@ fn intro(s: &State) -> El {
         card = card.child(
             row().gap(4.0).px(9.0).py(3.0).radius(12.0).fill(bg).center_y()
                 .child(icon(&icons::CHECK, 15.0).color(fg))
-                .child(text("官方聊天号").font(k.ty.text_xsmall_medium).color(fg)),
+                .child(text(tr!("官方聊天号", "Official chat")).font(k.ty.text_xsmall_medium).color(fg)),
         );
     }
-    let card = card.child(text(blurb).font(k.ty.text_xsmall).color(k.c.text_base.alpha(0.8)).wrap().align(rune::Align::Center));
+    let card = card.child(text(blurb).font(k.ty.text_xsmall).color(k.c.text_base.alpha(0.8)).wrap_anywhere().align(rune::Align::Center));
     row().w_full().justify_center().pt(24.0).pb(8.0).child(card)
 }
 
@@ -324,14 +324,14 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         };
         let mut line = row().gap(6.0).center_y().py(4.0).max_w(520.0)
             .child(icon(glyph, 14.0).color(tint))
-            .child(text(m.body.clone()).font(k.ty.text_xsmall).color(if tint == k.c.text_muted { k.c.text_muted } else { tint }).wrap().min_w(0.0));
+            .child(text(m.body.clone()).font(k.ty.text_xsmall).color(if tint == k.c.text_muted { k.c.text_muted } else { tint }).wrap_anywhere().min_w(0.0));
         if !matches!(m.extra, Extra::Notice(N::MissedCall | N::Call)) {
             line = line.child(text(m.time_label()).font(k.ty.text_xsmall).color(k.c.text_muted.alpha(0.7)));
         }
         // A pin line jumps to what it pinned.
         if let Extra::Pin { target_ts, target_aci, .. } = &m.extra {
             let target = format!("{target_ts}-{target_aci}");
-            line = line.role("button").label("跳到被置顶的消息").on_press_tx(move |_: &mut State, tx: &mut Tx| tx.scroll_center(target.clone()));
+            line = line.role("button").label(tr!("跳到被置顶的消息", "Go to the pinned message")).on_press_tx(move |_: &mut State, tx: &mut Tx| tx.scroll_center(target.clone()));
         }
         return r.child(line);
     }
@@ -340,7 +340,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         meta = meta.child(icon(&icons::HOURGLASS, 12.0).color(fg.alpha(0.7)));
     }
     if m.edited {
-        meta = meta.child(text("已编辑").font(k.ty.text_xsmall).color(fg.alpha(0.7)));
+        meta = meta.child(text(tr!("已编辑", "Edited")).font(k.ty.text_xsmall).color(fg.alpha(0.7)));
     }
     let meta = meta.child(text(m.time_label()).font(k.ty.text_xsmall).color(fg.alpha(0.7)));
     let meta = match status_glyph(&k, &m.status, fg.alpha(0.85), fill).filter(|_| m.mine) {
@@ -376,15 +376,15 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         b.child(meta)
     } else if let model::Extra::ViewOnce { viewed } = &m.extra {
         let video = m.atts.iter().any(|a| a.kind == AttKind::Video);
-        let what = if video { "视频" } else { "照片" };
+        let what = if video { tr!("视频", "video") } else { tr!("照片", "photo") };
         let (label, live) = if m.mine {
-            (format!("查看一次的{what}"), false)
+            (trf!("查看一次的{what}", "View-once {what}"), false)
         } else if *viewed || m.atts.is_empty() {
-            ("已查看".to_string(), false)
+            (tr!("已查看", "Viewed").to_string(), false)
         } else if m.atts.iter().any(|a| s.fetching.contains(&a.key)) {
-            ("下载中…".to_string(), false)
+            (tr!("下载中…", "Downloading…").to_string(), false)
         } else {
-            (format!("查看{what}"), true)
+            (trf!("查看{what}", "View {what}"), true)
         };
         let mut pill = row().gap(8.0).px(12.0).py(8.0).radius(18.0).fill(fill).center_y()
             .child(icon(&icons::ONCE, 20.0).color(fg.alpha(if live { 1.0 } else { 0.6 })))
@@ -463,7 +463,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
             bubble = bubble.child(meta.px(inner_px).pb(if has_image { 4.0 } else { 0.0 }));
         }
         if let Status::Failed(e) = &m.status {
-            bubble = bubble.child(text(format!("发送失败：{e}")).font(k.ty.text_xsmall).color(fg).wrap().px(inner_px));
+            bubble = bubble.child(text(trf!("发送失败：{e}", "Not sent: {e}")).font(k.ty.text_xsmall).color(fg).wrap_anywhere().px(inner_px));
         }
         bubble
     };
@@ -480,7 +480,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         r = r.child(row().w_full().justify_center().py(10.0).child(text(model::day_label(m.ts)).font(k.ty.text_xsmall_medium).color(k.c.text_muted)));
     }
     if let Some(n) = unread {
-        r = r.child(row_divider(&k, format!("{n} 条未读消息")));
+        r = r.child(row_divider(&k, trf!("{n} 条未读消息", "{n} unread")));
     }
     let line = row().w_full();
     if m.mine {
@@ -511,37 +511,37 @@ fn with_menu(content: El, m: &Msg) -> El {
     let deleted = m.deleted;
     content.on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
         let pinned = s.pinned_msgs().contains(&id);
-        let mut menu = rune::PopupMenu::new().item(rune::PopupItem::new("reply", "回复").symbol("arrowshape.turn.up.left")).separator();
+        let mut menu = rune::PopupMenu::new().item(rune::PopupItem::new("reply", tr!("回复", "Reply")).symbol("arrowshape.turn.up.left")).separator();
         for e in QUICK {
-            menu = menu.item(rune::PopupItem::new(format!("react:{e}"), format!("{e}  表情回应")));
+            menu = menu.item(rune::PopupItem::new(format!("react:{e}"), trf!("{e}  表情回应", "{e}  React")));
         }
         menu = menu.separator();
         if !body.is_empty() {
-            menu = menu.item(rune::PopupItem::new("copy", "复制文字").symbol("doc.on.doc"));
+            menu = menu.item(rune::PopupItem::new("copy", tr!("复制文字", "Copy text")).symbol("doc.on.doc"));
         }
         if att.is_some() {
-            menu = menu.item(rune::PopupItem::new("open", "打开附件").symbol("arrow.up.forward.app"));
-            menu = menu.item(rune::PopupItem::new("save", "另存为…").symbol("square.and.arrow.down"));
+            menu = menu.item(rune::PopupItem::new("open", tr!("打开附件", "Open attachment")).symbol("arrow.up.forward.app"));
+            menu = menu.item(rune::PopupItem::new("save", tr!("另存为…", "Save As…")).symbol("square.and.arrow.down"));
         }
         if editable {
-            menu = menu.item(rune::PopupItem::new("edit", "编辑").symbol("pencil"));
+            menu = menu.item(rune::PopupItem::new("edit", tr!("编辑", "Edit")).symbol("pencil"));
         }
         if !deleted {
-            menu = menu.item(rune::PopupItem::new("forward", "转发").symbol("arrowshape.turn.up.right"));
+            menu = menu.item(rune::PopupItem::new("forward", tr!("转发", "Forward")).symbol("arrowshape.turn.up.right"));
             menu = menu.item(if pinned {
-                rune::PopupItem::new("unpin", "取消置顶").symbol("pin.slash")
+                rune::PopupItem::new("unpin", tr!("取消置顶", "Unpin")).symbol("pin.slash")
             } else {
-                rune::PopupItem::new("pin", "置顶消息").symbol("pin")
+                rune::PopupItem::new("pin", tr!("置顶消息", "Pin message")).symbol("pin")
             });
         }
         menu = menu.separator();
         if fresh {
-            menu = menu.item(rune::PopupItem::new("delete-all", "为所有人删除").symbol("trash"));
+            menu = menu.item(rune::PopupItem::new("delete-all", tr!("为所有人删除", "Delete for everyone")).symbol("trash"));
         }
-        menu = menu.item(rune::PopupItem::new("delete", "在此设备上删除").symbol("trash.slash"));
+        menu = menu.item(rune::PopupItem::new("delete", tr!("在此设备上删除", "Delete on this device")).symbol("trash.slash"));
         menu = menu.separator()
-            .item(rune::PopupItem::new("select", "选择").symbol("checkmark.circle"))
-            .item(rune::PopupItem::new("info", "信息").symbol("info.circle"));
+            .item(rune::PopupItem::new("select", tr!("选择", "Select")).symbol("checkmark.circle"))
+            .item(rune::PopupItem::new("info", tr!("信息", "Info")).symbol("info.circle"));
         let (id, body, att) = (id.clone(), body.clone(), att.clone());
         tx.popup_menu(menu, press, move |s: &mut State, picked, tx: &mut Tx| match picked.as_deref() {
             Some("reply") if !deleted => s.start_reply(&id),
@@ -593,7 +593,7 @@ fn reactions(s: &State, k: &Kit, m: &Msg) -> El {
         let e = emoji.clone();
         let who: Vec<String> = m.reactions.iter().filter(|r| r.emoji == emoji).map(|r| r.reactor.clone()).collect();
         let mut pill = row().gap(3.0).px(7.0).py(2.0).radius(11.0).center_y().fill(k.c.bg_button_neutral)
-            .role("button").label(format!("{emoji} {}", who.join("、"))).focusable(true)
+            .role("button").label(format!("{emoji} {}", who.join(tr!("、", ", ")))).focusable(true)
             .on_press(move |s: &mut State| s.react(&id, &e))
             .child(text(emoji).font(crate::ui::ts(13.0, 400.0)));
         if n > 1 {
@@ -655,7 +655,7 @@ fn image_bubble(s: &State, k: &Kit, m: &Msg, show_sender: bool, fill: Color, fg:
         b = b.child(row().px(12.0).py(6.0).justify_end().child(meta));
     }
     if let Status::Failed(e) = &m.status {
-        b = b.child(text(format!("发送失败：{e}")).font(k.ty.text_xsmall).color(fg).wrap().px(12.0).pb(7.0));
+        b = b.child(text(trf!("发送失败：{e}", "Not sent: {e}")).font(k.ty.text_xsmall).color(fg).wrap_anywhere().px(12.0).pb(7.0));
     }
     b
 }
@@ -687,13 +687,13 @@ fn quote_block(s: &State, k: &Kit, m: &Msg, q: &model::Quote, fg: Color) -> El {
                 .and_then(|a| s.images.get(&a.key))
         })
         .filter(|i| i.is_ready());
-    let mut r = row().radius(10.0).fill(bg).clip_rounded(10.0).role("button").label("跳到被引用的消息").focusable(true)
+    let mut r = row().radius(10.0).fill(bg).clip_rounded(10.0).role("button").label(tr!("跳到被引用的消息", "Go to the quoted message")).focusable(true)
         .on_press_tx(move |_: &mut State, tx: &mut Tx| tx.scroll_center(target.clone()))
         .child(el().w(4.0).fill(bar).self_stretch())
         .child(
             col().px(8.0).py(6.0).min_w(0.0).max_w(440.0)
                 .child(text(q.author.clone()).font(k.ty.small_medium).color(text_color))
-                .child(text(q.text.clone()).font(words).color(text_color.alpha(0.9)).wrap().max_lines(2)),
+                .child(text(q.text.clone()).font(words).color(text_color.alpha(0.9)).wrap_anywhere().max_lines(2)),
         );
     if let Some(img) = photo {
         r = r.child(el().size(48.0, 48.0).pixels(img.pixels()).self_stretch());
@@ -732,18 +732,18 @@ fn video_tile(s: &State, k: &Kit, a: &Att, max_w: f32, max_h: f32, exact_w: Opti
         let key = a.key.clone();
         return tile.label("GIF").video(p, rune::SurfaceFit::Fill).on_press(move |s: &mut State| s.toggle_gif(&key));
     }
-    let mut tile = tile.label("播放视频").on_press(move |s: &mut State| s.play_video(&att));
+    let mut tile = tile.label(tr!("播放视频", "Play video")).on_press(move |s: &mut State| s.play_video(&att));
     if let Some(f) = first_frame(s, a) {
         tile = tile.pixels_fit(f.pixels(), rune::SurfaceFit::Fill);
     }
     let note = if s.expired.contains(&a.key) {
-        Some("视频已过期（服务器不再保留）".to_string())
+        Some(tr!("视频已过期（服务器不再保留）", "Video expired (no longer on the server)").to_string())
     } else if s.failed.contains(&a.key) {
-        Some("下载失败，点击重试".to_string())
+        Some(tr!("下载失败，点击重试", "Download failed; click to retry").to_string())
     } else if s.fetching.contains(&a.key) {
-        Some("下载中…".to_string())
+        Some(tr!("下载中…", "Downloading…").to_string())
     } else if !s.media_files.contains_key(&a.key) && a.local.is_none() {
-        Some(format!("视频 · {}", model::human_size(a.size)))
+        Some(trf!("视频 · {}", "Video · {}", model::human_size(a.size)))
     } else {
         None
     };
@@ -792,13 +792,13 @@ fn visual(s: &State, k: &Kit, a: &Att, max_w: f32, max_h: f32, exact_w: Option<f
         Some(i) => base.pixels(i.pixels()),
         None => {
             let note = if s.expired.contains(&a.key) {
-                "图片已过期（服务器不再保留）"
+                tr!("图片已过期（服务器不再保留）", "Image expired (no longer on the server)")
             } else if s.failed.contains(&a.key) {
-                "加载失败，点击重试"
+                tr!("加载失败，点击重试", "Couldn't load; click to retry")
             } else if s.fetching.contains(&a.key) || s.prefs.auto_download_images {
-                "加载中…"
+                tr!("加载中…", "Loading…")
             } else {
-                "点击加载"
+                tr!("点击加载", "Click to load")
             };
             base.fill(k.c.hover).center().child(text(note).font(k.ty.text_xsmall).color(k.c.text_muted))
         }
@@ -818,10 +818,10 @@ fn link_card(s: &State, k: &Kit, p: &model::LinkPreview, fg: Color) -> El {
     }
     let mut words = col().gap(3.0).grow(1.0).min_w(0.0);
     if !p.title.is_empty() {
-        words = words.child(text(p.title.clone()).font(k.ty.small_medium).color(fg).wrap().max_lines(2));
+        words = words.child(text(p.title.clone()).font(k.ty.small_medium).color(fg).wrap_anywhere().max_lines(2));
     }
     if !p.description.is_empty() {
-        words = words.child(text(p.description.clone()).font(k.ty.small).color(fg.alpha(0.85)).wrap().max_lines(3));
+        words = words.child(text(p.description.clone()).font(k.ty.small).color(fg.alpha(0.85)).wrap_anywhere().max_lines(3));
     }
     words = words.child(text(p.domain()).font(k.ty.text_xsmall).color(fg.alpha(0.6)));
     card.child(words)
@@ -838,7 +838,7 @@ fn voice_player(s: &State, k: &Kit, a: &Att, fg: Color, meta: Option<El>) -> El 
     let progress = if duration > 0.0 && (playing || elapsed > 0.05) { (elapsed / duration).clamp(0.0, 1.0) } else { 0.0 };
     let att = a.clone();
     let button = el().size(36.0, 36.0).radius(18.0).center().fill(fg.alpha(0.92)).role("button")
-        .label(if playing { "暂停" } else { "播放语音" }).focusable(true)
+        .label(if playing { tr!("暂停", "Pause") } else { tr!("播放语音", "Play voice message") }).focusable(true)
         .on_press(move |s: &mut State| s.toggle_voice(&att))
         .child(rune::icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 16.0).color(if fg == Color::WHITE { signal_blue() } else { k.c.bg_base }));
     let bars: Vec<f32> = info.map(|i| i.bars.clone()).unwrap_or_else(|| vec![0.15; crate::voice::BARS]);
@@ -848,15 +848,15 @@ fn voice_player(s: &State, k: &Kit, a: &Att, fg: Color, meta: Option<El>) -> El 
         wave = wave.child(el().w(2.5).h(3.0 + b * 25.0).radius(1.25).fill(if played { fg } else { fg.alpha(0.4) }));
     }
     let clock = if s.expired.contains(&a.key) {
-        "已过期".to_string()
+        tr!("已过期", "Expired").to_string()
     } else if s.fetching.contains(&a.key) && info.is_none() {
-        "下载中…".to_string()
+        tr!("下载中…", "Downloading…").to_string()
     } else if playing || progress > 0.0 {
         crate::voice::clock(elapsed)
     } else if duration > 0.0 {
         crate::voice::clock(duration)
     } else {
-        "语音消息".to_string()
+        tr!("语音消息", "Voice message").to_string()
     };
     let mut labels = row().gap(8.0).center_y().pl(46.0).child(text(clock).font(k.ty.text_xsmall).color(fg.alpha(0.8)));
     if playing {
@@ -864,7 +864,7 @@ fn voice_player(s: &State, k: &Kit, a: &Att, fg: Color, meta: Option<El>) -> El 
         let rate = s.voice_rate;
         let label = if rate < 1.25 { "1×" } else if rate < 1.75 { "1.5×" } else { "2×" };
         labels = labels.child(
-            row().px(6.0).h(18.0).radius(9.0).center_y().fill(fg.alpha(0.15)).hover(fg.alpha(0.25)).role("button").label("播放速度").focusable(true)
+            row().px(6.0).h(18.0).radius(9.0).center_y().fill(fg.alpha(0.15)).hover(fg.alpha(0.25)).role("button").label(tr!("播放速度", "Playback speed")).focusable(true)
                 .on_press(|s: &mut State| s.cycle_voice_rate())
                 .child(text(label).font(k.ty.text_xsmall_medium).color(fg)),
         );
@@ -884,17 +884,17 @@ fn chip(s: &State, k: &Kit, a: &Att, fg: Color) -> El {
         _ => "📄",
     };
     let title = match a.kind {
-        AttKind::Voice => "语音消息".to_string(),
+        AttKind::Voice => tr!("语音消息", "Voice message").to_string(),
         _ => a.name.clone().unwrap_or_else(|| a.label()),
     };
     let sub = if s.expired.contains(&a.key) {
-        "已过期，服务器不再保留".to_string()
+        tr!("已过期，服务器不再保留", "Expired; no longer on the server").to_string()
     } else if s.fetching.contains(&a.key) {
-        "下载中…".to_string()
+        tr!("下载中…", "Downloading…").to_string()
     } else if s.failed.contains(&a.key) {
-        "下载失败，点击重试".to_string()
+        tr!("下载失败，点击重试", "Download failed; click to retry").to_string()
     } else {
-        format!("{} · 点击打开", model::human_size(a.size))
+        trf!("{} · 点击打开", "{} · click to open", model::human_size(a.size))
     };
     let att = a.clone();
     row().gap(10.0).center_y().px(8.0).py(6.0).radius(12.0).fill(fg.alpha(0.08)).hover(fg.alpha(0.14))
@@ -919,17 +919,17 @@ fn round_button(k: &Kit, glyph: &'static rune::Icon, label: &str, active: bool) 
 fn request_bar(s: &State, k: &Kit, t: &ThreadRow) -> El {
     let name = s.title_of(&t.key, &t.title);
     let ask = if t.is_group {
-        format!("要加入「{name}」吗？加入后，群成员可以看到你的名称和头像，在你接受前，他们不会知道你已经看过消息。")
+        trf!("要加入「{name}」吗？加入后，群成员可以看到你的名称和头像，在你接受前，他们不会知道你已经看过消息。", "Join “{name}”? Members will see your name and photo. Until you accept, they won't know you've seen their messages.")
     } else {
-        format!("允许{name}给你发消息，并与对方分享你的名称和头像吗？在你接受前，对方不会知道你已经看过消息。")
+        trf!("允许{name}给你发消息，并与对方分享你的名称和头像吗？在你接受前，对方不会知道你已经看过消息。", "Let {name} message you and share your name and photo with them? Until you accept, they won't know you've seen their messages.")
     };
     let (k1, k2, k3) = (t.key.clone(), t.key.clone(), t.key.clone());
     col().px(20.0).py(14.0).gap(12.0).items_center()
-        .child(text(ask).font(k.ty.small).color(k.c.text_muted).wrap().align(rune::Align::Center).max_w(560.0))
+        .child(text(ask).font(k.ty.small).color(k.c.text_muted).wrap_anywhere().align(rune::Align::Center).max_w(560.0))
         .child(row().gap(10.0)
-            .child(rune_kit::Button::new("屏蔽").variant(rune_kit::ButtonVariant::Neutral).on_press(move |s: &mut State| s.set_blocked(&k1, true)).build(k))
-            .child(rune_kit::Button::new("删除").variant(rune_kit::ButtonVariant::Neutral).on_press(move |s: &mut State| s.delete_request(&k2)).build(k))
-            .child(rune_kit::Button::new("接受").variant(rune_kit::ButtonVariant::Contrast).on_press(move |s: &mut State| s.accept_request(&k3)).build(k)))
+            .child(rune_kit::Button::new(tr!("屏蔽", "Block")).variant(rune_kit::ButtonVariant::Neutral).on_press(move |s: &mut State| s.set_blocked(&k1, true)).build(k))
+            .child(rune_kit::Button::new(tr!("删除", "Delete")).variant(rune_kit::ButtonVariant::Neutral).on_press(move |s: &mut State| s.delete_request(&k2)).build(k))
+            .child(rune_kit::Button::new(tr!("接受", "Accept")).variant(rune_kit::ButtonVariant::Contrast).on_press(move |s: &mut State| s.accept_request(&k3)).build(k)))
 }
 
 /// Choosing messages: how many, then forward, delete here, or stop.
@@ -940,25 +940,25 @@ fn selection_bar(k: &Kit, n: usize) -> El {
             .child(text(label.to_string()).font(k.ty.small_medium).color(if on { k.c.text_base } else { k.c.text_muted }))
     };
     row().px(16.0).py(12.0).gap(8.0).center_y()
-        .child(el().size(30.0, 30.0).radius(15.0).center().hover(k.c.hover).role("button").label("取消选择").focusable(true)
+        .child(el().size(30.0, 30.0).radius(15.0).center().hover(k.c.hover).role("button").label(tr!("取消选择", "Cancel selection")).focusable(true)
             .on_press(|s: &mut State| s.selecting = None)
             .child(icon(&icons::CLOSE, 18.0).color(k.c.text_muted)))
-        .child(text(format!("已选择 {n} 条")).font(k.ty.small_medium).color(k.c.text_base).grow(1.0))
-        .child(button("转发", &icons::EXTERNAL, n > 0).on_press(|s: &mut State| s.forward_selected()))
-        .child(button("删除", &icons::CLOSE, n > 0).on_press(|s: &mut State| s.delete_selected()))
+        .child(text(trf!("已选择 {n} 条", "{n} selected")).font(k.ty.small_medium).color(k.c.text_base).grow(1.0))
+        .child(button(tr!("转发", "Forward"), &icons::EXTERNAL, n > 0).on_press(|s: &mut State| s.forward_selected()))
+        .child(button(tr!("删除", "Delete"), &icons::CLOSE, n > 0).on_press(|s: &mut State| s.delete_selected()))
 }
 
 /// A blocked chat takes no messages either way, as in Signal: why, and the way out.
 fn blocked_bar(k: &Kit, t: &ThreadRow) -> El {
     let key = t.key.clone();
-    let what = if t.is_group { "你已屏蔽此群组，解除屏蔽后才能收发消息。" } else { "你已屏蔽此联系人，解除屏蔽后才能互发消息。" };
+    let what = if t.is_group { tr!("你已屏蔽此群组，解除屏蔽后才能收发消息。", "You blocked this group. Unblock it to send and receive messages.") } else { tr!("你已屏蔽此联系人，解除屏蔽后才能互发消息。", "You blocked this person. Unblock them to message each other.") };
     col().px(16.0).py(14.0).gap(10.0).items_center()
         .child(text(what).font(k.ty.small).color(k.c.text_muted))
-        .child(rune_kit::Button::new("解除屏蔽").variant(rune_kit::ButtonVariant::Neutral).on_press(move |s: &mut State| s.set_blocked(&key, false)).build(k))
+        .child(rune_kit::Button::new(tr!("解除屏蔽", "Unblock")).variant(rune_kit::ButtonVariant::Neutral).on_press(move |s: &mut State| s.set_blocked(&key, false)).build(k))
 }
 
 fn send_button(press: fn(&mut State)) -> El {
-    el().size(34.0, 34.0).radius(17.0).fill(signal_blue()).center().role("button").label("发送").focusable(true)
+    el().size(34.0, 34.0).radius(17.0).fill(signal_blue()).center().role("button").label(tr!("发送", "Send")).focusable(true)
         .on_press(press)
         .child(icon(&icons::SEND, 18.0).color(Color::WHITE))
 }
@@ -981,13 +981,13 @@ fn recording_bar(k: &Kit, r: &crate::VoiceRec) -> El {
     }
     let pill = row().grow(1.0).min_w(0.0).h(36.0).px(14.0).gap(10.0).radius(18.0).fill(k.c.bg_button_neutral).center_y()
         .child(dot)
-        .child(text(if live || elapsed > 0.0 { crate::voice::clock(elapsed.floor()) } else { "正在打开麦克风…".to_string() }).font(k.ty.small).color(k.c.text_base))
+        .child(text(if live || elapsed > 0.0 { crate::voice::clock(elapsed.floor()) } else { tr!("正在打开麦克风…", "Opening the microphone…").to_string() }).font(k.ty.small).color(k.c.text_base))
         .child(wave);
-    let cancel = el().size(34.0, 34.0).radius(17.0).center().hover(k.c.hover).role("button").label("取消录音").focusable(true).help("取消")
+    let cancel = el().size(34.0, 34.0).radius(17.0).center().hover(k.c.hover).role("button").label(tr!("取消录音", "Cancel recording")).focusable(true).help(tr!("取消", "Cancel"))
         .on_press(|s: &mut State| s.cancel_recording())
         .child(icon(&icons::CLOSE, 20.0).color(k.c.text_muted));
     // Stop: keep it as a draft to listen to before sending.
-    let stop = el().size(34.0, 34.0).radius(17.0).center().hover(k.c.hover).role("button").label("停止并试听").focusable(true).help("停止并试听")
+    let stop = el().size(34.0, 34.0).radius(17.0).center().hover(k.c.hover).role("button").label(tr!("停止并试听", "Stop and review")).focusable(true).help(tr!("停止并试听", "Stop and review"))
         .on_press(|s: &mut State| s.stop_to_draft())
         .child(el().size(12.0, 12.0).radius(2.5).fill(k.c.text_base));
     row().px(12.0).py(12.0).gap(8.0).center_y().child(cancel).child(pill).child(stop).child(send_button(|s: &mut State| s.finish_recording()))
@@ -995,7 +995,7 @@ fn recording_bar(k: &Kit, r: &crate::VoiceRec) -> El {
 
 fn composer(s: &State, k: &Kit) -> El {
     let field = TextArea::new(&s.composer)
-        .placeholder(if s.prefs.cmd_enter_sends { "消息（⌘回车发送）" } else { "消息" })
+        .placeholder(if s.prefs.cmd_enter_sends { tr!("消息（⌘回车发送）", "Message (⌘Return to send)") } else { tr!("消息", "Messages") })
         .plain()
         .spellcheck(s.prefs.spellcheck)
         .on_key(|s: &mut State, key: &rune::KeyEvent, _: &mut Tx| s.composer_key(key))
@@ -1019,13 +1019,13 @@ fn composer(s: &State, k: &Kit) -> El {
             }
         });
     let pill = row().grow(1.0).min_w(0.0).px(14.0).py(6.0).radius(18.0).fill(k.c.bg_button_neutral).center_y().child(field);
-    let emoji = round_button(k, &icons::SMILE, "表情", s.emoji_open).key(super::picker::ANCHOR).on_press(|s: &mut State| s.toggle_picker());
-    let attach = round_button(k, &icons::PLUS, "发送附件", false).on_press_tx(|_: &mut State, tx: &mut Tx| {
-        let options = rune::FileDialogOptions { title: "选择要发送的文件".into(), ..Default::default() };
+    let emoji = round_button(k, &icons::SMILE, tr!("表情", "Emoji"), s.emoji_open).key(super::picker::ANCHOR).on_press(|s: &mut State| s.toggle_picker());
+    let attach = round_button(k, &icons::PLUS, tr!("发送附件", "Attach"), false).on_press_tx(|_: &mut State, tx: &mut Tx| {
+        let options = rune::FileDialogOptions { title: tr!("选择要发送的文件", "Choose files to send").into(), ..Default::default() };
         tx.open_files(options, |s: &mut State, result, _tx| match result {
             Ok(Some(paths)) => s.stage(&paths),
             Ok(None) => {}
-            Err(e) => s.notice = Some(format!("打开文件失败：{e}")),
+            Err(e) => s.notice = Some(trf!("打开文件失败：{e}", "Couldn't open files: {e}")),
         });
     });
     let mut bar = row().px(12.0).py(12.0).gap(8.0).center_y().child(emoji).child(pill).child(attach);
@@ -1033,14 +1033,14 @@ fn composer(s: &State, k: &Kit) -> El {
         bar = bar.child(send_button(|s: &mut State| s.send()));
     } else if s.editing.is_none() {
         // An empty composer offers a voice message instead, as in Signal.
-        bar = bar.child(round_button(k, &icons::MIC, "录制语音消息", false).help("语音消息").on_press(|s: &mut State| s.start_recording()));
+        bar = bar.child(round_button(k, &icons::MIC, tr!("录制语音消息", "Record a voice message"), false).help(tr!("语音消息", "Voice message")).on_press(|s: &mut State| s.start_recording()));
     }
     if let Some(r) = &s.recording {
         bar = recording_bar(k, r);
     } else if let Some(a) = &s.voice_draft {
         // The draft: listen, then send or throw away.
         let pill = row().grow(1.0).min_w(0.0).px(8.0).py(4.0).radius(18.0).fill(k.c.bg_button_neutral).child(voice_player(s, k, a, k.c.text_base, None).grow(1.0));
-        let delete = el().size(34.0, 34.0).radius(17.0).center().hover(k.c.hover).role("button").label("删除语音").focusable(true).help("删除")
+        let delete = el().size(34.0, 34.0).radius(17.0).center().hover(k.c.hover).role("button").label(tr!("删除语音", "Delete voice message")).focusable(true).help(tr!("删除", "Delete"))
             .on_press(|s: &mut State| s.discard_draft())
             .child(icon(&icons::CLOSE, 20.0).color(k.c.text_muted));
         bar = row().px(12.0).py(12.0).gap(8.0).center_y().child(delete).child(pill).child(send_button(|s: &mut State| s.send_draft()));
@@ -1057,7 +1057,7 @@ fn composer(s: &State, k: &Kit) -> El {
             }
             chip = chip
                 .child(text(name).font(k.ty.small).color(k.c.text_base).truncate().max_w(180.0))
-                .child(el().size(22.0, 22.0).radius(11.0).center().hover(k.c.hover).role("button").label("移除").focusable(true)
+                .child(el().size(22.0, 22.0).radius(11.0).center().hover(k.c.hover).role("button").label(tr!("移除", "Remove")).focusable(true)
                     .on_press(move |s: &mut State| {
                         if i < s.staged.len() {
                             s.staged.remove(i);
@@ -1073,9 +1073,9 @@ fn composer(s: &State, k: &Kit) -> El {
             row().mx(16.0).mt(8.0).px(10.0).py(6.0).gap(10.0).radius(10.0).fill(k.c.bg_base).center_y()
                 .child(el().w(3.0).h(32.0).radius(1.5).fill(signal_blue()))
                 .child(col().grow(1.0).min_w(0.0)
-                    .child(text("编辑消息").font(k.ty.small_medium).color(k.c.text_base))
+                    .child(text(tr!("编辑消息", "Editing message")).font(k.ty.small_medium).color(k.c.text_base))
                     .child(text(e.body.clone()).font(k.ty.small).color(k.c.text_muted).truncate()))
-                .child(el().size(24.0, 24.0).radius(12.0).center().hover(k.c.hover).role("button").label("取消编辑").focusable(true)
+                .child(el().size(24.0, 24.0).radius(12.0).center().hover(k.c.hover).role("button").label(tr!("取消编辑", "Cancel editing")).focusable(true)
                     .on_press(|s: &mut State| {
                         s.editing = None;
                         s.composer.clear();
@@ -1108,9 +1108,9 @@ fn composer(s: &State, k: &Kit) -> El {
             row().mx(16.0).mt(8.0).px(10.0).py(6.0).gap(10.0).radius(10.0).fill(k.c.bg_base).center_y()
                 .child(el().w(3.0).h(32.0).radius(1.5).fill(signal_blue()))
                 .child(col().grow(1.0).min_w(0.0)
-                    .child(text(format!("回复 {}", r.sender)).font(k.ty.small_medium).color(k.c.text_base))
+                    .child(text(trf!("回复 {}", "Replying to {}", r.sender)).font(k.ty.small_medium).color(k.c.text_base))
                     .child(text(what).font(k.ty.small).color(k.c.text_muted).truncate()))
-                .child(el().size(24.0, 24.0).radius(12.0).center().hover(k.c.hover).role("button").label("取消回复").focusable(true)
+                .child(el().size(24.0, 24.0).radius(12.0).center().hover(k.c.hover).role("button").label(tr!("取消回复", "Cancel reply")).focusable(true)
                     .on_press(|s: &mut State| s.replying = None)
                     .child(text("✕").font(k.ty.small).color(k.c.text_muted))),
         );
@@ -1126,9 +1126,9 @@ fn body_text(s: &State, m: &Msg, fg: Color, z: f32) -> El {
     use model::RangeKind as K;
     let font = crate::ui::ts(14.0 * z, 400.0).lh(20.0 * z);
     if m.deleted {
-        return text(m.body.clone()).font(font.italic()).color(fg.alpha(0.7)).wrap();
+        return text(m.body.clone()).font(font.italic()).color(fg.alpha(0.7)).wrap_anywhere();
     }
-    let mut t = text(m.body.clone()).font(font).color(fg).wrap().selectable(true);
+    let mut t = text(m.body.clone()).font(font).color(fg).wrap_anywhere().selectable(true);
     if m.ranges.is_empty() {
         return t;
     }
