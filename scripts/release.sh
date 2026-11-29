@@ -23,7 +23,9 @@ if gh_ release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then echo "$TAG is al
 export CARGO_TARGET_DIR="$PWD/target/dist"
 RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=." cargo build --release -p sr-app
 BIN="$CARGO_TARGET_DIR/release/sr-app"
-if strings "$BIN" | grep -q "$HOME"; then echo "the binary still names $HOME; not publishing"; exit 1; fi
+# (Counted, not `grep -q`: an early exit would fail `strings` and, under pipefail, the check.)
+LEAKS=$(strings "$BIN" | grep -c -e "$HOME" -e "/Users/" || true)
+if [ "$LEAKS" != "0" ]; then echo "the binary still names a local path ($LEAKS); not publishing"; exit 1; fi
 
 OUT="$CARGO_TARGET_DIR/out-$VERSION"
 rm -rf "$OUT"; mkdir -p "$OUT"

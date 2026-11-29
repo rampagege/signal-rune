@@ -3092,6 +3092,13 @@ pub fn composer_edit(text: impl Into<String>) -> TextEdit {
     TextEdit::new(text).rich().allow_marks([rune::Mark::Bold, rune::Mark::Italic, rune::Mark::Strike, rune::Mark::Code]).allow_color(true)
 }
 
+/// A snapshot fixture file in the crate, found at run time (`cargo` sets the manifest dir;
+/// otherwise from the repo root), so no build path ends up in the binary.
+fn fixture(rel: &str) -> std::path::PathBuf {
+    let base = std::env::var_os("CARGO_MANIFEST_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("crates/sr-app"));
+    base.join(rel)
+}
+
 /// Signal Desktop's keyboard shortcuts.
 fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if s.screen != Screen::Main || s.locked {
@@ -3181,7 +3188,7 @@ fn setup(s: &mut State, waker: Waker) {
         s.stage(&staged);
         let stills: Vec<String> = s.gif_results.iter().map(|g| format!("gifstill:{}", g.id)).collect();
         if !stills.is_empty() {
-            let photo: Arc<[u8]> = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/demo-photo.png")).unwrap_or_default().into();
+            let photo: Arc<[u8]> = std::fs::read(fixture("assets/demo-photo.png")).unwrap_or_default().into();
             for key in stills {
                 s.store_bytes(key, photo.clone(), true);
             }
@@ -3799,7 +3806,7 @@ fn main() {
             ("staged", |s| {
                 demo(s);
                 s.replying = None;
-                s.staged = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/demo-photo.png")), std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))];
+                s.staged = vec![fixture("assets/demo-photo.png"), fixture("Cargo.toml")];
                 s.far_from_bottom = true;
                 s.unseen_below = 3;
                 s.pinned = vec!["c:b".into()];
@@ -3834,7 +3841,7 @@ fn main() {
             ("video", |s| {
                 demo(s);
                 s.replying = None;
-                let path = std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/demo-video.mp4"));
+                let path = fixture("assets/demo-video.mp4");
                 let mut big = Att::from_path(std::path::Path::new("/demo/big.mp4"), 23_400_000);
                 big.local = None;
                 big.dims = Some((1920, 1080));
