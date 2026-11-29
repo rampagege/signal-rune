@@ -1382,6 +1382,7 @@ impl State {
             changed = true;
             match msg {
                 UpdateMsg::Checked(Ok(Some(release)), manual) => {
+                    prefs::diag(&format!("update check: {} available (running {})", release.version, update::current()));
                     // Without its bundle (a dev build) it can't swap itself, so only offer.
                     if (self.prefs.auto_update || manual) && update::running_bundle().is_some() {
                         self.download_update(release);
@@ -1389,8 +1390,14 @@ impl State {
                         self.update = UpdateState::Available(release);
                     }
                 }
-                UpdateMsg::Checked(Ok(None), _) => self.update = UpdateState::UpToDate,
-                UpdateMsg::Checked(Err(e), manual) => self.update = if manual { UpdateState::Failed(e) } else { UpdateState::Idle },
+                UpdateMsg::Checked(Ok(None), _) => {
+                    prefs::diag(&format!("update check: up to date ({})", update::current()));
+                    self.update = UpdateState::UpToDate;
+                }
+                UpdateMsg::Checked(Err(e), manual) => {
+                    prefs::diag("update check failed");
+                    self.update = if manual { UpdateState::Failed(e) } else { UpdateState::Idle };
+                }
                 UpdateMsg::Downloaded(Ok(app), r) => {
                     prefs::diag(&format!("update {} downloaded and checked", r.version));
                     self.update = UpdateState::Ready { version: r.version, notes: r.notes, app };
