@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Publish a release the app's updater accepts:
+#   1. bump [workspace.package] version in Cargo.toml, write docs/releases/<version>.md, commit;
+#   2. scripts/release.sh
+# Builds with local paths stripped from the binary, bundles and signs it ("sr release"),
+# zips it, signs the zip with the update key (~/.config/sr-release/update.key, never in the
+# repo), tags, pushes and uploads both files to GitHub releases.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+REPO="rampagege/signal-rune"
+VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+TAG="v$VERSION"
+NOTES="docs/releases/$VERSION.md"
+gh_() { env -u GITHUB_TOKEN gh "$@"; }
+
+[ -f "$HOME/.config/sr-release/update.key" ] || { echo "no update key (sr-app --release-keygen makes one)"; exit 1; }
+[ -f "$NOTES" ] || { echo "write $NOTES first"; exit 1; }
+git diff --quiet && git diff --cached --quiet || { echo "commit your changes first"; exit 1; }
+if gh_ release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then echo "$TAG is already released"; exit 1; fi
+./scripts/make-signing-identity.sh >/dev/null
+
+# Release build in its own target dir; no home or checkout paths in the binary.
+export CARGO_TARGET_DIR="$PWD/target/dist"
+RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=." cargo build --release -p sr-app
+BIN="$CARGO_TARGET_DIR/release/sr-app"
+if strings "$BIN" | grep -q "$HOME"; then echo "the binary still names $HOME; not publishing"; exit 1; fi
+
+OUT="$CARGO_TARGET_DIR/out-$VERSION"
+rm -rf "$OUT"; mkdir -p "$OUT"
+source scripts/bundle.sh
+make_bundle "$BIN" "$OUT" "sr release"
+codesign --verify --deep --strict "$OUT/sr.app"
+ZIP="$OUT/sr-$VERSION.zip"
+(cd "$OUT" && ditto -c -k --keepParent sr.app "$(basename "$ZIP")")
+"$BIN" --release-sign "$ZIP" >/dev/null
+
+git tag -a "$TAG" -m "sr $VERSION"
+git push origin HEAD "$TAG"
+gh_ release create "$TAG" "$ZIP" "$ZIP.sig" --repo "$REPO" --title "sr $VERSION" --notes-file "$NOTES"
+echo "released $TAG"

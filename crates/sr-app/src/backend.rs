@@ -1,0 +1,2164 @@
+//! The presage side: one OS thread with a current-thread tokio runtime (presage's futures are
+//! `!Send`). The UI sends `Cmd`s; the backend answers with `Event`s and wakes the window.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use anyhow::Context as _;
+use futures::channel::oneshot;
+use futures::{StreamExt, future, pin_mut};
+use presage::Manager;
+use presage::libsignal_service::configuration::SignalServers;
+use presage::libsignal_service::content::DataMessage;
+use presage::libsignal_service::protocol::ServiceId;
+use presage::manager::Registered;
+use presage::model::identity::OnNewIdentity;
+use presage::model::messages::Received;
+use presage::store::{ContentsStore as _, MessagesQueryParams, StateStore as _, Thread};
+use presage_store_sqlite::SqliteStore;
+use rune::Waker;
+use tokio::sync::mpsc as tmpsc;
+
+use crate::model::{self, ContactRow, Msg, Names, Status, ThreadRow, thread_key};
+
+const KEYCHAIN_SERVICE: &str = "dev.signal-rune.sr.store-passphrase";
+/// Stored contents to read per thread (receipts and reactions are stored too).
+const HISTORY: u64 = 1500;
+
+pub enum Cmd {
+    Unlock { passphrase: String, remember: bool },
+    Link,
+    OpenThread(String),
+    /// `text` as sent (mentions as U+FFFC), with its styles and mentions.
+    Send { thread: String, local_id: String, text: String, ranges: Vec<model::WireRange>, quote: Option<model::Quote> },
+    React { thread: String, emoji: String, remove: bool, target_aci: String, target_ts: u64 },
+    /// Send files (with `text` as the message body, may be empty).
+    /// `kind`: plain files, one recorded voice message (AAC in MP4, flagged as a voice note),
+    /// or one GIF (MP4, flagged as a GIF).
+    SendFiles { thread: String, local_id: String, paths: Vec<PathBuf>, text: String, kind: model::SendKind },
+    /// GIF search (trending without a query); answered with `Event::Gifs`.
+    Gifs { seq: u64, query: Option<String>, offset: u32 },
+    /// A file from Giphy's CDN; answered with `Event::GifBytes` under the same key.
+    GifFetch { key: String, url: String },
+    /// Download an attachment; answered with `Event::Fetched`.
+    Fetch { key: String, pointer: Box<presage::proto::AttachmentPointer> },
+    ForgetPassphrase,
+    /// Check a passphrase against the store (app lock); answered with `Event::Verified`.
+    Verify(String),
+    /// Verify, then keep the passphrase in the Keychain; answered with `Event::Keychain`.
+    SavePassphrase(String),
+    /// Remove this device from the account; the store is archived at next launch.
+    UnlinkAndQuit,
+    /// The same, then relaunch to link again (with history transfer).
+    UnlinkAndRelink,
+    /// We read these incoming messages (sender ACI, sent timestamp): read receipts (if enabled)
+    /// and a read sync to our other devices.
+    /// `receipts`: false for a message request (no read receipts before accepting).
+    MarkRead { entries: Vec<(String, u64)>, receipts: bool },
+    /// Answer a message request: accept (share our profile), or delete.
+    AnswerRequest { thread: String, accept: bool },
+    /// Typing started/stopped in a thread (sent only if typing indicators are on).
+    Typing { thread: String, started: bool },
+    SetPrivacy { read_receipts: bool, typing: bool },
+    /// Fill the sticker picker: installed packs and packs met in chats.
+    LoadStickers,
+    /// A conversation's details page; answered with `Event::Details`.
+    Details(String),
+    /// Send a data message to a chat as it is (a vote, a poll's end, a pin); `what` names it in
+    /// a failure notice.
+    SendData { thread: String, message: Box<DataMessage>, what: String },
+    /// Drop attachments from the encrypted cache (a view-once message, once seen).
+    ForgetAttachments(Vec<String>),
+    /// Tell our other devices we opened a view-once message (sender ACI, sent time).
+    ViewOnceOpened { sender: String, ts: u64 },
+    /// Change a group (name, photo, timer, members, roles, invite link).
+    GroupChange { thread: String, change: crate::groups::Change },
+    /// Create a group with these people (ACIs).
+    CreateGroup { title: String, members: Vec<String> },
+    /// Leave a group (Signal asks the only admin to hand over first).
+    LeaveGroup(String),
+    /// Block or unblock a contact or group (on the phone too, through a blocked-list sync).
+    SetBlocked { thread: String, blocked: bool },
+    /// Find messages containing `query`, in one chat or all; answered with `Event::SearchHits`
+    /// (a newer search cancels an older one).
+    Search { seq: u64, query: String, thread: Option<String> },
+    /// A new profile photo (a square JPEG), or none.
+    SetAvatar(Option<Vec<u8>>),
+    /// Our profile (name, about); answered with `Event::MyProfile`.
+    LoadProfile,
+    /// Change our name and about (the avatar stays); the phone is told to refetch.
+    SaveProfile { given: String, family: String, about: String, emoji: String },
+    /// Delete a chat's messages and their cached attachments from this device.
+    DeleteThread(String),
+    /// A group's members, for @mentions; answered with `Event::Members`.
+    Members(String),
+    /// A chat's whole history (to reach an old search result).
+    OpenThreadFull(String),
+    /// Replace the text of our message sent at `target`.
+    Edit { thread: String, target: u64, text: String },
+    /// Delete our message sent at `target` for everyone.
+    DeleteForEveryone { thread: String, target: u64 },
+    /// Delete messages here only.
+    DeleteLocal { thread: String, items: Vec<(u64, Vec<String>)> },
+    /// Set a 1:1 chat's disappearing-message timer (seconds, 0 off).
+    SetTimer { thread: String, secs: u32 },
+    /// These disappearing messages ran out: delete them and their cached attachments.
+    DeleteExpired { thread: String, items: Vec<(u64, Vec<String>)> },
+    SendSticker { thread: String, local_id: String, sticker: model::StickerRef },
+}
+
+pub enum Event {
+    /// `new`: no store yet, so the passphrase entered now creates it.
+    NeedPassphrase { error: Option<String>, new: bool },
+    NeedLink,
+    LinkUrl(String),
+    /// Linked; a history transfer may follow (progress in `Status`).
+    Linked,
+    Ready { threads: Vec<ThreadRow> },
+    Threads(Vec<ThreadRow>),
+    History { thread: String, msgs: Vec<Msg> },
+    Incoming { thread: ThreadRow, msg: Msg },
+    Reaction { thread: String, react: model::React },
+    /// Receipts for our messages sent at these timestamps.
+    Receipt { status: Status, timestamps: Vec<u64> },
+    Contacts(Vec<ContactRow>),
+    Fetched { key: String, result: Result<Vec<u8>, String> },
+    Account { device_id: u32, number: String, aci: String },
+    /// Whether the Keychain holds the passphrase now, with an error to show.
+    Keychain { saved: bool, error: Option<String> },
+    Verified(bool),
+    Unlinked(Result<(), String>),
+    /// Unlinked for a fresh link: restart the app.
+    Relaunch,
+    Typing { thread: String, name: String, started: bool },
+    /// Our other device read the thread up to this sent timestamp.
+    ReadUpTo { thread: String, ts: u64 },
+    Privacy { read_receipts: bool, typing: bool },
+    /// A profile or group avatar for a thread key (`me` for our own).
+    Avatar { key: String, bytes: Vec<u8> },
+    /// A person's donor badge (thread key `c:<aci>`): name, and Signal's SVG for dark and
+    /// light themes.
+    Badge { key: String, name: String, dark: Vec<u8>, light: Vec<u8> },
+    /// That person no longer shows a badge.
+    NoBadge(String),
+    /// The whole delivery-state index (sent timestamp → 1 sent, 2 delivered, 3 read).
+    ReceiptIndex(HashMap<u64, u8>),
+    /// A message was edited: thread, its sent time, author, new body and ranges.
+    Edited { thread: String, ts: u64, author: String, body: String, ranges: Vec<model::TextRange> },
+    /// A message was deleted for everyone.
+    Deleted { thread: String, ts: u64 },
+    /// Mute, archive and nickname per chat, from the storage service.
+    ChatStates(HashMap<String, model::ChatSync>, Vec<String>, Vec<model::Folder>),
+    Details(model::Details),
+    SearchHits { seq: u64, hits: Vec<model::SearchHit> },
+    Gifs { seq: u64, offset: u32, result: Result<Vec<model::Gif>, String> },
+    GifBytes { key: String, result: Result<Vec<u8>, String> },
+    /// We left this group.
+    Left(String),
+    /// A group changed here (refresh its details and the list), or was created.
+    GroupChanged(String),
+    GroupCreated(String),
+    Members { thread: String, members: Vec<(String, String)> },
+    /// A vote, poll end or admin delete for a message in `thread`.
+    Aimed { thread: String, aimed: model::Aimed },
+    /// Our profile photo changed here (the new one, or none).
+    MyAvatar(Option<Vec<u8>>),
+    /// Our profile: given name, family name, about, about emoji.
+    MyProfile { given: String, family: String, about: String, emoji: String },
+    /// The phone answered a message request.
+    RequestAnswered { thread: String, accepted: bool },
+    /// A view-once message was opened on another device (its row id).
+    ViewedOnce(String),
+    /// A block or unblock went through.
+    Blocked { thread: String, blocked: bool },
+    /// The sticker picker's contents: stickers we sent lately, and packs.
+    Stickers { recent: Vec<model::StickerRef>, packs: Vec<model::PackView> },
+    /// One sticker's image for the picker (key from `StickerRef::key`).
+    StickerImage { key: String, bytes: Vec<u8> },
+    SendResult { thread: String, local_id: String, ts: u64, error: Option<String> },
+    /// Connection state, shown by the title when not online.
+    Status(String),
+    /// A passing problem worth telling (not connection state).
+    Notice(String),
+}
+
+pub struct Handle {
+    pub cmds: tmpsc::UnboundedSender<Cmd>,
+    pub events: mpsc::Receiver<Event>,
+}
+
+pub fn store_path() -> PathBuf {
+    // Same store the backend spike linked, so an existing link carries over.
+    directories::ProjectDirs::from("dev", "signal-rune", "sr-spike")
+        .map(|d| d.data_dir().join("presage.db3"))
+        .unwrap_or_else(|| PathBuf::from("presage.db3"))
+}
+
+fn archive_marker() -> PathBuf {
+    store_path().with_file_name("archive-on-start")
+}
+
+/// After "unlink and quit": move the old store into `_Archive/<time>/` (never deleted).
+fn archive_if_marked() {
+    let marker = archive_marker();
+    if !marker.exists() {
+        return;
+    }
+    let path = store_path();
+    if let Some(dir) = path.parent() {
+        let dest = dir.join("_Archive").join(chrono::Local::now().format("%Y%m%d-%H%M%S").to_string());
+        if std::fs::create_dir_all(&dest).is_ok()
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with("presage.db3") {
+                    let _ = std::fs::rename(e.path(), dest.join(name));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(marker);
+}
+
+pub fn start(waker: Waker, app_lock: bool) -> Handle {
+    let (cmd_tx, cmd_rx) = tmpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("presage".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime");
+            let local = tokio::task::LocalSet::new();
+            let out = Out { tx: ev_tx, waker };
+            local.block_on(&rt, async move {
+                if let Err(e) = run(cmd_rx, out.clone(), app_lock).await {
+                    out.send(Event::Notice(format!("后台出错：{e:#}")));
+                }
+            });
+        })
+        .expect("spawn presage thread");
+    Handle { cmds: cmd_tx, events: ev_rx }
+}
+
+#[derive(Clone)]
+struct Out {
+    tx: mpsc::Sender<Event>,
+    waker: Waker,
+}
+
+impl Out {
+    fn send(&self, e: Event) {
+        let _ = self.tx.send(e);
+        (self.waker)();
+    }
+}
+
+async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) -> anyhow::Result<()> {
+    archive_if_marked();
+    let path = store_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    // 1. Unlock the store: the Keychain first, else ask.
+    let new = !path.exists();
+    let saved = rune::credentials::Credentials::system().read(KEYCHAIN_SERVICE).ok().flatten();
+    let in_keychain = saved.is_some();
+    // App lock: always ask, even when the Keychain could unlock.
+    let saved = if app_lock { None } else { saved };
+    let mut store = match saved.and_then(|c| String::from_utf8(c.secret().to_vec()).ok()) {
+        Some(p) => match open(&path, &p).await {
+            Ok(s) => Some(s),
+            Err(_) => None,
+        },
+        None => None,
+    };
+    if store.is_none() {
+        out.send(Event::NeedPassphrase { error: None, new });
+    }
+    while store.is_none() {
+        let Some(cmd) = cmds.recv().await else { return Ok(()) };
+        if let Cmd::Unlock { passphrase, remember } = cmd {
+            match open(&path, &passphrase).await {
+                Ok(s) => {
+                    if remember && !in_keychain {
+                        let _ = rune::credentials::Credentials::system().write(KEYCHAIN_SERVICE, "sr", passphrase.as_bytes());
+                    }
+                    store = Some(s);
+                }
+                Err(e) => out.send(Event::NeedPassphrase { error: Some(format!("打不开本地库（口令不对？）：{e}")), new }),
+            }
+        }
+    }
+    let store = store.expect("unlocked above");
+
+    // 2. Linked? Otherwise link with a QR.
+    let manager = if store.is_registered().await {
+        Manager::load_registered(store).await?
+    } else {
+        out.send(Event::NeedLink);
+        loop {
+            match cmds.recv().await {
+                Some(Cmd::Link) => break,
+                Some(_) => continue,
+                None => return Ok(()),
+            }
+        }
+        let (url_tx, url_rx) = oneshot::channel();
+        let o = out.clone();
+        let (linked, ()) = future::join(
+            Manager::link_secondary_device(store, SignalServers::Production, "sr (Mac)".into(), url_tx),
+            async move {
+                if let Ok(url) = url_rx.await {
+                    // Tell the phone this device can take a history transfer.
+                    o.send(Event::LinkUrl(format!("{url}{}", crate::transfer::LINK_CAPABILITIES)));
+                }
+            },
+        )
+        .await;
+        let m = linked.context("关联失败")?;
+        // The phone offered a history transfer: import it before anything else arrives.
+        if let Some(eph) = m.registration_data().ephemeral_backup_key() {
+            out.send(Event::Linked);
+            let o = out.clone();
+            match crate::transfer::run(&m, eph, &move |s| o.send(Event::Status(s))).await {
+                Ok(Some(i)) => out.send(Event::Status(format!("已导入 {} 条历史消息（{} 个会话）", i.messages, i.chats))),
+                Ok(None) => out.send(Event::Status("手机没有上传历史消息".into())),
+                Err(e) => out.send(Event::Status(format!("历史消息导入失败：{e:#}"))),
+            }
+        } else {
+            out.send(Event::Status("已关联，正在同步联系人…".into()));
+        }
+        m
+    };
+
+    let mut names = load_names(&manager).await;
+    out.send(Event::Ready { threads: threads(&manager, &names).await });
+    // Faces and badges from the last run, before any network: the list opens as it was left.
+    faces::show_cached(&out);
+    let reg = manager.registration_data();
+    out.send(Event::Account {
+        device_id: u32::from(manager.device_id()),
+        number: reg.phone_number.to_string(),
+        aci: reg.service_ids.aci.to_string(),
+    });
+    out.send(Event::Keychain { saved: rune::credentials::Credentials::system().read(KEYCHAIN_SERVICE).ok().flatten().is_some(), error: None });
+    let st = manager.settings();
+    out.send(Event::Privacy { read_receipts: st.read_receipts, typing: st.typing_indicators });
+    out.send(Event::Contacts(contacts(&names)));
+
+    // Contacts and groups from Storage Service, then refresh names and threads.
+    match manager.sync_from_storage_service().await {
+        Ok(()) => {
+            names = load_names(&manager).await;
+            out.send(Event::Threads(threads(&manager, &names).await));
+            out.send(Event::Contacts(contacts(&names)));
+        }
+        Err(e) => out.send(Event::Notice(format!("同步联系人失败：{e}"))),
+    }
+    let keys: Vec<String> = threads(&manager, &names).await.into_iter().map(|t| t.key).collect();
+    tokio::task::spawn_local(backfill_receipts(manager.clone(), keys.clone(), names.clone(), out.clone()));
+    tokio::task::spawn_local(avatars(manager.clone(), keys, names.clone(), out.clone()));
+
+    tokio::task::spawn_local(receive_forever(manager.clone(), names.clone(), out.clone()));
+    let cache = std::rc::Rc::new(crate::cache::Cache::open());
+    match chat_states(&manager).await {
+        Ok((states, pinned, folders)) => out.send(Event::ChatStates(states, pinned, folders)),
+        Err(e) => crate::prefs::diag(&format!("chat states: {e:#}")),
+    }
+    // Fill the sticker shelf ahead of the first open (images land in the encrypted cache).
+    let sticker_keys: Vec<String> = threads(&manager, &names).await.into_iter().map(|t| t.key).collect();
+    tokio::task::spawn_local(load_stickers(manager.clone(), sticker_keys, names.clone(), out.clone(), cache.clone()));
+
+    let mut manager = manager;
+    let mut searching: Option<tokio::task::JoinHandle<()>> = None;
+    while let Some(cmd) = cmds.recv().await {
+        match cmd {
+            Cmd::OpenThread(key) => {
+                if let Some(thread) = parse_key(&key) {
+                    let msgs = history(&manager, &thread, &names).await;
+                    out.send(Event::History { thread: key, msgs });
+                }
+            }
+            Cmd::AnswerRequest { thread, accept } => {
+                use presage::proto::{SyncMessage, sync_message, sync_message::message_request_response::Type};
+                let ts = model::now_millis();
+                let me = manager.registration_data().service_ids.aci;
+                let (aci, group_id) = match parse_key(&thread) {
+                    Some(Thread::Contact(id)) => (Some(id.service_id_string()), None),
+                    Some(Thread::Group(m)) => (None, Some(group_identifier(&m).to_vec())),
+                    None => (None, None),
+                };
+                let r = sync_message::MessageRequestResponse { thread_aci: aci, group_id, r#type: Some(if accept { Type::Accept } else { Type::Delete } as i32), ..Default::default() };
+                let sync = SyncMessage { content: Some(sync_message::Content::MessageRequestResponse(r)), ..Default::default() };
+                let _ = manager.send_message(ServiceId::Aci(me.into()), sync, ts).await;
+                // Accepting shares our profile key with them (a silent profile-key update).
+                if accept && let Some(Thread::Contact(id)) = parse_key(&thread) {
+                    let update = DataMessage { flags: Some(presage::proto::data_message::Flags::ProfileKeyUpdate as u32), timestamp: Some(ts), ..Default::default() };
+                    if let Err(e) = manager.send_message(id, update, ts).await {
+                        out.send(Event::Notice(format!("接受失败：{e}")));
+                    }
+                }
+            }
+            Cmd::SetAvatar(jpeg) => match set_avatar(&mut manager, jpeg.clone()).await {
+                Ok(()) => {
+                    // The face cache shows the new one from the next start on.
+                    let mut faces = faces::Faces::open();
+                    match &jpeg {
+                        Some(bytes) => faces.avatar(&out, "me", bytes.clone()),
+                        None => faces.forget("me"),
+                    }
+                    faces.save();
+                    out.send(Event::MyAvatar(jpeg));
+                    out.send(Event::Notice("头像已更新".into()));
+                }
+                Err(e) => out.send(Event::Notice(format!("更新头像失败：{e:#}"))),
+            },
+            Cmd::LoadProfile => match manager.retrieve_profile().await {
+                Ok(p) => out.send(my_profile(&p)),
+                Err(e) => out.send(Event::Notice(format!("读取个人资料失败：{e}"))),
+            },
+            Cmd::SaveProfile { given, family, about, emoji } => {
+                use presage::libsignal_service::profile_name::ProfileName;
+                use presage::proto::{SyncMessage, sync_message};
+                let name = ProfileName { given_name: given, family_name: (!family.trim().is_empty()).then_some(family) };
+                let about = (!about.trim().is_empty()).then_some(about);
+                let emoji = (!emoji.trim().is_empty()).then_some(emoji);
+                match manager.update_profile(name, about, emoji).await {
+                    Ok(()) => {
+                        // Our other devices (the phone) refetch it.
+                        let me = manager.registration_data().service_ids.aci;
+                        let fetch = sync_message::FetchLatest { r#type: Some(sync_message::fetch_latest::Type::LocalProfile as i32) };
+                        let sync = SyncMessage { content: Some(sync_message::Content::FetchLatest(fetch)), ..Default::default() };
+                        let _ = manager.send_message(ServiceId::Aci(me.into()), sync, model::now_millis()).await;
+                        if let Ok(p) = manager.retrieve_profile().await {
+                            out.send(my_profile(&p));
+                        }
+                        out.send(Event::Notice("个人资料已更新".into()));
+                    }
+                    Err(e) => out.send(Event::Notice(format!("更新个人资料失败：{e}"))),
+                }
+            }
+            Cmd::DeleteThread(key) => {
+                if let Some(thread) = parse_key(&key) {
+                    let mut keys = Vec::new();
+                    if let Ok(iter) = manager.store().messages(&thread, MessagesQueryParams::from(..)).await {
+                        for c in iter.flatten() {
+                            if let Some((dm, _)) = model::data_message_of(&c, &names) {
+                                keys.extend(dm.attachments.iter().filter_map(|p| p.digest.as_ref().map(hex::encode)));
+                            }
+                        }
+                    }
+                    let mut store = manager.store().clone();
+                    let _ = store.clear_thread(&thread).await;
+                    if let Some(c) = cache.as_ref() {
+                        for k in &keys {
+                            c.remove(k);
+                        }
+                    }
+                    let mut known = crate::prefs::Known::load();
+                    known.threads.retain(|t| *t != key);
+                    known.activity.remove(&key);
+                    known.save();
+                    crate::prefs::diag(&format!("deleted a chat ({} attachment(s))", keys.len()));
+                }
+            }
+            Cmd::Members(key) => {
+                if let Some(Thread::Group(master)) = parse_key(&key)
+                    && let Ok(Some(g)) = manager.store().group(master).await
+                {
+                    let members = g.members.iter().map(|m| {
+                        let u = ServiceId::Aci(m.aci).raw_uuid();
+                        (u.to_string(), names.name(&u))
+                    }).collect();
+                    out.send(Event::Members { thread: key, members });
+                }
+            }
+            Cmd::OpenThreadFull(key) => {
+                if let Some(thread) = parse_key(&key) {
+                    let msgs = history_limit(&manager, &thread, &names, u64::MAX).await;
+                    out.send(Event::History { thread: key, msgs });
+                }
+            }
+            Cmd::SendData { thread, message, what } => {
+                let ts = model::now_millis();
+                let message = DataMessage { timestamp: Some(ts), ..*message };
+                let r = match parse_key(&thread) {
+                    Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ()).map_err(|e| e.to_string()),
+                    Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ()).map_err(|e| e.to_string()),
+                    None => Err("未知会话".into()),
+                };
+                if let Err(e) = r {
+                    out.send(Event::Notice(format!("{what}失败：{e}")));
+                }
+            }
+            Cmd::ForgetAttachments(keys) => {
+                if let Some(c) = cache.as_ref() {
+                    for k in &keys {
+                        c.remove(k);
+                    }
+                }
+            }
+            Cmd::ViewOnceOpened { sender, ts } => {
+                use presage::proto::{SyncMessage, sync_message};
+                if let Ok(uuid) = sender.parse::<presage::libsignal_service::prelude::Uuid>() {
+                    let me = manager.registration_data().service_ids.aci;
+                    let open = sync_message::ViewOnceOpen { sender_aci: Some(sender.clone()), timestamp: Some(ts), sender_aci_binary: Some(uuid.as_bytes().to_vec()) };
+                    let sync = SyncMessage { content: Some(sync_message::Content::ViewOnceOpen(open)), ..Default::default() };
+                    let _ = manager.send_message(ServiceId::Aci(me.into()), sync, model::now_millis()).await;
+                }
+            }
+            Cmd::GroupChange { thread, change } => {
+                if let Some(Thread::Group(master)) = parse_key(&thread) {
+                    match crate::groups::change(&mut manager, master, change).await {
+                        Ok(_) => {
+                            out.send(Event::Threads(threads(&manager, &names).await));
+                            out.send(Event::GroupChanged(thread));
+                        }
+                        Err(e) => out.send(Event::Notice(format!("修改群组失败：{e:#}"))),
+                    }
+                }
+            }
+            Cmd::CreateGroup { title, members } => match crate::groups::create(&mut manager, &title, &members).await {
+                Ok(master) => {
+                    let key = thread_key(&Thread::Group(master));
+                    // Listed at once, though nothing's been said in it yet.
+                    let mut known = crate::prefs::Known::load();
+                    if !known.threads.contains(&key) {
+                        known.threads.push(key.clone());
+                    }
+                    known.activity.insert(key.clone(), model::now_millis());
+                    known.save();
+                    out.send(Event::Threads(threads(&manager, &names).await));
+                    out.send(Event::GroupCreated(key));
+                }
+                Err(e) => out.send(Event::Notice(format!("创建群组失败：{e:#}"))),
+            },
+            Cmd::LeaveGroup(thread) => match leave_group(&mut manager, &thread, &cache).await {
+                Ok(()) => out.send(Event::Left(thread)),
+                Err(e) => out.send(Event::Notice(format!("退出群组失败：{e:#}"))),
+            },
+            Cmd::SetBlocked { thread, blocked } => match set_blocked(&mut manager, &thread, blocked).await {
+                Ok(()) => out.send(Event::Blocked { thread, blocked }),
+                Err(e) => out.send(Event::Notice(format!("{}失败：{e:#}", if blocked { "屏蔽" } else { "解除屏蔽" }))),
+            },
+            Cmd::Search { seq, query, thread } => {
+                if let Some(old) = searching.take() {
+                    old.abort();
+                }
+                searching = Some(tokio::task::spawn_local(search(manager.clone(), names.clone(), seq, query, thread, out.clone())));
+            }
+            Cmd::Send { thread, local_id, text, ranges, quote } => {
+                let ts = model::now_millis();
+                crate::prefs::diag(&format!("send message {ts}"));
+                // A quoted photo goes with a small thumbnail of it, as Signal's apps send.
+                let mut thumbnail = None;
+                if let Some(a) = quote.as_ref().and_then(|q| q.thumb.as_ref()) {
+                    let bytes = match &a.local {
+                        Some(p) => std::fs::read(p).ok(),
+                        None => cache.as_ref().as_ref().and_then(|c| c.get(&a.key)),
+                    };
+                    if let Some(jpeg) = bytes.and_then(|b| quote_thumbnail(&b)) {
+                        thumbnail = upload_thumbnail(&mut manager, jpeg).await;
+                    }
+                }
+                let quote = quote.map(|q| presage::proto::data_message::Quote {
+                    attachments: q.thumb.iter().map(|a| presage::proto::data_message::quote::QuotedAttachment {
+                        content_type: Some(a.mime.clone()),
+                        file_name: a.name.clone(),
+                        thumbnail: thumbnail.clone(),
+                    }).collect(),
+                    id: Some(q.target_ts),
+                    author_aci_binary: presage::libsignal_service::prelude::Uuid::parse_str(&q.target_aci).ok().map(|u| u.as_bytes().to_vec()),
+                    author_aci: Some(q.target_aci),
+                    text: if q.label { None } else { Some(q.text) },
+                    r#type: Some(presage::proto::data_message::quote::Type::Normal as i32),
+                    ..Default::default()
+                });
+                let body_ranges = ranges.iter().map(wire_range).collect();
+                let message = DataMessage { body: Some(text), timestamp: Some(ts), quote, body_ranges, ..Default::default() };
+                let result = match parse_key(&thread) {
+                    Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ()),
+                    Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ()),
+                    None => Ok(()),
+                };
+                out.send(Event::SendResult { thread, local_id, ts, error: result.err().map(|e| e.to_string()) });
+            }
+            Cmd::React { thread, emoji, remove, target_aci, target_ts } => {
+                let ts = model::now_millis();
+                let reaction = presage::proto::data_message::Reaction {
+                    emoji: Some(emoji),
+                    remove: Some(remove),
+                    target_author_aci_binary: presage::libsignal_service::prelude::Uuid::parse_str(&target_aci).ok().map(|u| u.as_bytes().to_vec()),
+                    target_author_aci: Some(target_aci),
+                    target_sent_timestamp: Some(target_ts),
+                };
+                let message = DataMessage { reaction: Some(reaction), timestamp: Some(ts), ..Default::default() };
+                let r = match parse_key(&thread) {
+                    Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ()),
+                    Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ()),
+                    None => Ok(()),
+                };
+                if let Err(e) = r {
+                    out.send(Event::Notice(format!("表情回应发送失败：{e}")));
+                }
+            }
+            Cmd::Fetch { key, pointer } => {
+                let (m, o, c) = (manager.clone(), out.clone(), cache.clone());
+                tokio::task::spawn_local(async move {
+                    if let Some(bytes) = c.as_ref().as_ref().and_then(|c| c.get(&key)) {
+                        o.send(Event::Fetched { key, result: Ok(bytes) });
+                        return;
+                    }
+                    // presage checks the ciphertext digest; history-transfer pointers have none or
+                    // one for another upload. The attachment HMAC authenticates either way.
+                    let presage_first = pointer.digest.as_ref().is_some_and(|d| !d.is_empty());
+                    let mut result = if presage_first { m.get_attachment(&pointer).await.map_err(|e| e.to_string()) } else { Err(String::new()) };
+                    if result.is_err() {
+                        result = crate::transfer::download_attachment(&m, &pointer).await.map_err(|e| format!("{e:#}"));
+                    }
+                    if let (Ok(bytes), Some(c)) = (&result, c.as_ref()) {
+                        c.put(&key, bytes);
+                    }
+                    o.send(Event::Fetched { key, result });
+                });
+            }
+            Cmd::Gifs { seq, query, offset } => {
+                let o = out.clone();
+                tokio::task::spawn_local(async move {
+                    let result = crate::gif::search(query.as_deref(), offset).await.map_err(|e| format!("{e:#}"));
+                    o.send(Event::Gifs { seq, offset, result });
+                });
+            }
+            Cmd::GifFetch { key, url } => {
+                let o = out.clone();
+                tokio::task::spawn_local(async move {
+                    let result = crate::gif::fetch(&url).await.map_err(|e| format!("{e:#}"));
+                    o.send(Event::GifBytes { key, result });
+                });
+            }
+            Cmd::SendFiles { thread, local_id, paths, text, kind } => {
+                let ts = model::now_millis();
+                let result = send_files(&mut manager, &thread, paths, text, kind, ts).await;
+                out.send(Event::SendResult { thread, local_id, ts, error: result.err().map(|e| format!("{e:#}")) });
+            }
+            Cmd::MarkRead { entries, receipts } => {
+                if let Err(e) = mark_read(&mut manager, &names, entries, receipts).await {
+                    out.send(Event::Notice(format!("发送已读失败：{e:#}")));
+                }
+            }
+            Cmd::Typing { thread, started } => {
+                if manager.settings().typing_indicators {
+                    let _ = send_typing(&mut manager, &thread, started).await;
+                }
+            }
+            Cmd::Edit { thread, target, text } => {
+                let ts = model::now_millis();
+                let edit = presage::proto::EditMessage {
+                    target_sent_timestamp: Some(target),
+                    data_message: Some(DataMessage { body: Some(text), timestamp: Some(ts), ..Default::default() }),
+                };
+                let r = match parse_key(&thread) {
+                    Some(Thread::Contact(id)) => manager.send_message(id, edit, ts).await.map(|_| ()).map_err(|e| e.to_string()),
+                    Some(Thread::Group(key)) => manager.send_message_to_group(&key, edit, ts).await.map(|_| ()).map_err(|e| e.to_string()),
+                    None => Err("未知会话".into()),
+                };
+                if let Err(e) = r {
+                    out.send(Event::Notice(format!("编辑失败：{e}")));
+                }
+            }
+            Cmd::DeleteForEveryone { thread, target } => {
+                let ts = model::now_millis();
+                let message = DataMessage {
+                    delete: Some(presage::proto::data_message::Delete { target_sent_timestamp: Some(target) }),
+                    timestamp: Some(ts),
+                    ..Default::default()
+                };
+                let r = match parse_key(&thread) {
+                    Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ()).map_err(|e| e.to_string()),
+                    Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ()).map_err(|e| e.to_string()),
+                    None => Err("未知会话".into()),
+                };
+                if let Err(e) = r {
+                    out.send(Event::Notice(format!("删除失败：{e}")));
+                }
+            }
+            Cmd::DeleteLocal { thread, items } => {
+                if let Some(t) = parse_key(&thread) {
+                    delete_messages(&manager, &t, &items, &cache).await;
+                }
+            }
+            Cmd::SetTimer { thread, secs } => {
+                let ts = model::now_millis();
+                let message = DataMessage {
+                    flags: Some(presage::proto::data_message::Flags::ExpirationTimerUpdate as u32),
+                    expire_timer: Some(secs),
+                    timestamp: Some(ts),
+                    ..Default::default()
+                };
+                let result = match parse_key(&thread) {
+                    Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ()).map_err(|e| format!("{e}")),
+                    _ => Err("群组的限时消息需要在手机上修改".into()),
+                };
+                if let Err(e) = result {
+                    out.send(Event::Notice(format!("修改限时消息失败：{e}")));
+                }
+                let d = details(&mut manager, &thread, &names).await;
+                out.send(Event::Details(d));
+            }
+            Cmd::DeleteExpired { thread, items } => {
+                if let Some(t) = parse_key(&thread) {
+                    delete_messages(&manager, &t, &items, &cache).await;
+                }
+            }
+            Cmd::Details(key) => {
+                let d = details(&mut manager, &key, &names).await;
+                out.send(Event::Details(d));
+            }
+            Cmd::LoadStickers => {
+                let keys: Vec<String> = threads(&manager, &names).await.into_iter().map(|t| t.key).collect();
+                tokio::task::spawn_local(load_stickers(manager.clone(), keys, names.clone(), out.clone(), cache.clone()));
+            }
+            Cmd::SendSticker { thread, local_id, sticker } => {
+                let ts = model::now_millis();
+                let result = send_sticker(&mut manager, &thread, &sticker, ts, &cache).await;
+                out.send(Event::SendResult { thread, local_id, ts, error: result.err().map(|e| format!("{e:#}")) });
+            }
+            Cmd::SetPrivacy { read_receipts, typing } => {
+                let _ = manager.set_read_receipts(read_receipts).await;
+                let _ = manager.set_typing_indicators(typing).await;
+                let st = manager.settings();
+                out.send(Event::Privacy { read_receipts: st.read_receipts, typing: st.typing_indicators });
+            }
+            Cmd::ForgetPassphrase => {
+                let r = rune::credentials::Credentials::system().delete(KEYCHAIN_SERVICE);
+                out.send(Event::Keychain { saved: r.is_err(), error: r.err().map(|e| e.to_string()) });
+            }
+            Cmd::Verify(passphrase) => {
+                out.send(Event::Verified(open(&path, &passphrase).await.is_ok()));
+            }
+            Cmd::SavePassphrase(passphrase) => {
+                if open(&path, &passphrase).await.is_err() {
+                    out.send(Event::Keychain { saved: false, error: Some("口令不对".into()) });
+                } else {
+                    let r = rune::credentials::Credentials::system().write(KEYCHAIN_SERVICE, "sr", passphrase.as_bytes());
+                    out.send(Event::Keychain { saved: r.is_ok(), error: r.err().map(|e| e.to_string()) });
+                }
+            }
+            Cmd::UnlinkAndRelink => {
+                let r = manager.clone().unlink_self().await.map_err(|e| e.to_string());
+                if r.is_ok() {
+                    let _ = std::fs::write(archive_marker(), b"");
+                    let _ = rune::credentials::Credentials::system().delete(KEYCHAIN_SERVICE);
+                    out.send(Event::Relaunch);
+                } else {
+                    out.send(Event::Unlinked(r));
+                }
+            }
+            Cmd::UnlinkAndQuit => {
+                let r = manager.clone().unlink_self().await.map_err(|e| e.to_string());
+                if r.is_ok() {
+                    let _ = std::fs::write(archive_marker(), b"");
+                    let _ = rune::credentials::Credentials::system().delete(KEYCHAIN_SERVICE);
+                }
+                out.send(Event::Unlinked(r));
+            }
+            Cmd::Unlock { .. } | Cmd::Link => {}
+        }
+    }
+    Ok(())
+}
+
+/// presage files each receipt under its sender's 1:1 thread, so a group message's receipts
+/// are scattered over its members' threads. Read them all once into the delivery index.
+async fn backfill_receipts(manager: Manager<SqliteStore, Registered>, keys: Vec<String>, names: Names, out: Out) {
+    let mut found: HashMap<u64, u8> = HashMap::new();
+    let (mut threads_n, mut contents_n, mut receipts_n, mut other_receipts) = (0, 0, 0, 0);
+    let mut by: Vec<(u64, String, u8)> = Vec::new();
+    // Every 1:1 thread a receipt could sit in: listed chats, contacts, and group members
+    // (who may never have written to us directly).
+    let mut people: std::collections::BTreeSet<presage::libsignal_service::prelude::Uuid> = names.by_uuid.keys().copied().collect();
+    for key in keys.iter() {
+        match parse_key(key) {
+            Some(Thread::Contact(id)) => {
+                people.insert(id.raw_uuid());
+            }
+            Some(Thread::Group(master)) => {
+                if let Ok(Some(g)) = manager.store().group(master).await {
+                    people.extend(g.members.iter().map(|m| ServiceId::Aci(m.aci).raw_uuid()));
+                }
+            }
+            None => {}
+        }
+    }
+    if let Some(me) = names.me {
+        people.remove(&me);
+    }
+    for uuid in people {
+        let thread = Thread::Contact(ServiceId::Aci(uuid.into()));
+        let Ok(iter) = manager.store().messages(&thread, MessagesQueryParams::from(..).limit(5000)).await else { continue };
+        threads_n += 1;
+        for c in iter.flatten() {
+            contents_n += 1;
+            if matches!(c.body, presage::libsignal_service::content::ContentBody::ReceiptMessage(_)) {
+                other_receipts += 1;
+            }
+            if let Some((status, timestamps)) = model::receipt(&c, &names) {
+                receipts_n += 1;
+                let who = c.metadata.sender.raw_uuid().to_string();
+                for ts in timestamps {
+                    let e = found.entry(ts).or_default();
+                    *e = (*e).max(status.rank());
+                    by.push((ts, who.clone(), status.rank()));
+                }
+            }
+        }
+    }
+    for rank in 1..=3u8 {
+        let ts: Vec<u64> = found.iter().filter(|(_, r)| **r == rank).map(|(t, _)| *t).collect();
+        crate::prefs::Receipts::raise(&ts, rank);
+    }
+    crate::prefs::ReceiptsBy::raise(&by);
+    crate::prefs::diag(&format!(
+        "backfill: threads {threads_n}, contents {contents_n}, receipt contents {other_receipts}, from others {receipts_n}, messages covered {}",
+        found.len()
+    ));
+    out.send(Event::ReceiptIndex(crate::prefs::Receipts::load()));
+}
+
+/// Profile and group avatars, one at a time (presage caches them in the store).
+async fn avatars(mut manager: Manager<SqliteStore, Registered>, keys: Vec<String>, names: Names, out: Out) {
+    use presage::libsignal_service::content::GroupContextV2;
+    let mut faces = faces::Faces::open();
+    if let Some(me) = names.me {
+        let pk = manager.registration_data().profile_key();
+        if let Ok(Some(bytes)) = manager.retrieve_profile_avatar_by_uuid(me, pk).await {
+            faces.avatar(&out, "me", bytes);
+        }
+    }
+    // Group members' faces for the timeline, with the profile keys the groups carry.
+    let mut member_keys: Vec<(String, presage::libsignal_service::prelude::Uuid, presage::libsignal_service::prelude::ProfileKey)> = Vec::new();
+    for key in &keys {
+        if let Some(Thread::Group(master)) = parse_key(key)
+            && let Ok(Some(g)) = manager.store().group(master).await
+        {
+            for m in g.members {
+                let uuid = ServiceId::Aci(m.aci).raw_uuid();
+                let k = thread_key(&Thread::Contact(ServiceId::Aci(m.aci)));
+                if names.me != Some(uuid) && !keys.contains(&k) && !member_keys.iter().any(|(x, _, _)| *x == k) {
+                    member_keys.push((k, uuid, m.profile_key));
+                }
+            }
+        }
+    }
+    for key in keys.clone() {
+        let bytes = match parse_key(&key) {
+            Some(Thread::Contact(id)) if names.me.as_ref() != Some(&id.raw_uuid()) => {
+                let Ok(Some(pk)) = manager.store().profile_key(&id).await else { continue };
+                manager.retrieve_profile_avatar_by_uuid(id.raw_uuid(), pk).await.ok().flatten()
+            }
+            Some(Thread::Group(master)) => {
+                let revision = manager.store().group(master).await.ok().flatten().map(|g| g.revision);
+                let context = GroupContextV2 { master_key: Some(master.to_vec()), revision, ..Default::default() };
+                manager.retrieve_group_avatar(context).await.ok().flatten()
+            }
+            _ => None,
+        };
+        if let Some(bytes) = bytes.filter(|b| !b.is_empty()) {
+            faces.avatar(&out, &key, bytes);
+        }
+    }
+    let mut people = Vec::new();
+    for key in &keys {
+        if let Some(Thread::Contact(id)) = parse_key(key)
+            && names.me.as_ref() != Some(&id.raw_uuid())
+            && let Ok(Some(pk)) = manager.store().profile_key(&id).await
+        {
+            people.push((key.clone(), id.raw_uuid(), pk));
+        }
+    }
+    for (key, uuid, pk) in &member_keys {
+        if let Ok(Some(bytes)) = manager.retrieve_profile_avatar_by_uuid(*uuid, *pk).await
+            && !bytes.is_empty()
+        {
+            faces.avatar(&out, key, bytes);
+        }
+    }
+    people.extend(member_keys);
+    badges(&manager, people, &out, &mut faces).await;
+    faces.save();
+}
+
+/// Delete messages (by sent timestamp) from the store, and their attachments from the cache.
+async fn delete_messages(manager: &Manager<SqliteStore, Registered>, thread: &Thread, items: &[(u64, Vec<String>)], cache: &Option<crate::cache::Cache>) {
+    let mut store = manager.store().clone();
+    for (ts, keys) in items {
+        let _ = store.delete_message(thread, *ts).await;
+        if let Some(c) = cache {
+            for k in keys {
+                c.remove(k);
+            }
+        }
+    }
+    crate::prefs::diag(&format!("disappearing: deleted {} message(s)", items.len()));
+}
+
+/// Mute, archive and nickname per chat as the storage service holds them (presage's sync
+/// keeps neither).
+async fn chat_states(manager: &Manager<SqliteStore, Registered>) -> anyhow::Result<(HashMap<String, model::ChatSync>, Vec<String>, Vec<model::Folder>)> {
+    use presage::libsignal_service::StorageService;
+    use presage::libsignal_service::master_key::StorageServiceKey;
+    use presage::libsignal_service::prelude::Uuid;
+    use presage::libsignal_service::proto::{manifest_record, storage_record};
+    let master = manager.store().fetch_master_key().await.map_err(|e| anyhow::anyhow!("{e}"))?.context("没有主密钥")?;
+    let push = crate::transfer::push_service(manager)?;
+    let storage = StorageService::new(push, StorageServiceKey::from_master_key(&master)).await?;
+    let manifest = storage.manifest().await?;
+    use manifest_record::identifier::Type;
+    let ids: Vec<Vec<u8>> = manifest.identifiers.iter().filter(|id| matches!(id.r#type(), Type::Contact | Type::Groupv2 | Type::Account | Type::ChatFolder)).map(|id| id.raw.clone()).collect();
+    let mut folders: Vec<model::Folder> = Vec::new();
+    let mut out = HashMap::new();
+    let mut pinned = Vec::new();
+    let mut store = manager.store().clone();
+    for chunk in ids.chunks(100) {
+        let Ok(records) = storage.read_items(chunk.to_vec(), Some(&manifest.record_ikm)).await else { continue };
+        for r in records {
+            match r.record {
+                Some(storage_record::Record::Contact(c)) => {
+                    let uuid = c.aci.parse::<Uuid>().ok().or_else(|| Uuid::from_slice(&c.aci_binary).ok());
+                    let Some(uuid) = uuid else { continue };
+                    let nickname = c.nickname.as_ref().map(|n| format!("{} {}", n.given, n.family).trim().to_string()).filter(|n| !n.is_empty());
+                    let thread = Thread::Contact(ServiceId::Aci(uuid.into()));
+                    // presage drops messages from what its store calls blocked: keep it as the phone has it.
+                    let _ = store.set_blocked(&thread, c.blocked).await;
+                    out.insert(thread_key(&thread), model::ChatSync { muted_until: c.muted_until_timestamp, archived: c.archived, nickname, blocked: c.blocked, whitelisted: c.whitelisted });
+                }
+                Some(storage_record::Record::Account(a)) => {
+                    use presage::libsignal_service::proto::account_record::pinned_conversation::Identifier;
+                    for p in &a.pinned_conversations {
+                        let key = match &p.identifier {
+                            Some(Identifier::Contact(c)) => c.service_id.parse::<Uuid>().ok().or_else(|| Uuid::from_slice(&c.service_id_binary).ok()).map(|u| thread_key(&Thread::Contact(ServiceId::Aci(u.into())))),
+                            Some(Identifier::GroupMasterKey(k)) => <[u8; 32]>::try_from(k.as_slice()).ok().map(|m| thread_key(&Thread::Group(m))),
+                            _ => None,
+                        };
+                        pinned.extend(key);
+                    }
+                }
+                Some(storage_record::Record::ChatFolder(f)) => {
+                    use presage::libsignal_service::proto::{chat_folder_record::FolderType, recipient::Identifier};
+                    // The default "All chats" one is our "全部"; deleted ones are gone.
+                    if f.deleted_at_timestamp_ms > 0 || f.folder_type == FolderType::All as i32 {
+                        continue;
+                    }
+                    let keys = |list: &[presage::libsignal_service::proto::Recipient]| -> Vec<String> {
+                        list.iter()
+                            .filter_map(|r| match &r.identifier {
+                                Some(Identifier::Contact(c)) => c.service_id.parse::<Uuid>().ok().or_else(|| Uuid::from_slice(&c.service_id_binary).ok()).map(|u| thread_key(&Thread::Contact(ServiceId::Aci(u.into())))),
+                                Some(Identifier::GroupMasterKey(k)) => <[u8; 32]>::try_from(k.as_slice()).ok().map(|m| thread_key(&Thread::Group(m))),
+                                _ => None,
+                            })
+                            .collect()
+                    };
+                    folders.push(model::Folder {
+                        name: f.name.clone(),
+                        position: f.position,
+                        only_unread: f.show_only_unread,
+                        show_muted: f.show_muted_chats,
+                        all_individual: f.include_all_individual_chats,
+                        all_groups: f.include_all_group_chats,
+                        include: keys(&f.included_recipients),
+                        exclude: keys(&f.excluded_recipients),
+                    });
+                }
+                Some(storage_record::Record::GroupV2(g)) => {
+                    let Ok(master) = <[u8; 32]>::try_from(g.master_key.as_slice()) else { continue };
+                    let _ = store.set_blocked(&Thread::Group(master), g.blocked).await;
+                    out.insert(thread_key(&Thread::Group(master)), model::ChatSync { muted_until: g.muted_until_timestamp, archived: g.archived, nickname: None, blocked: g.blocked, whitelisted: g.whitelisted });
+                }
+                _ => {}
+            }
+        }
+    }
+    let muted = out.values().filter(|c| c.muted_until > model::now_millis()).count();
+    crate::prefs::diag(&format!("chat states: {} chats, {muted} muted, {} archived, {} pinned, {} not accepted", out.len(), out.values().filter(|c| c.archived).count(), pinned.len(), out.values().filter(|c| !c.whitelisted).count()));
+    folders.sort_by_key(|f| f.position);
+    crate::prefs::diag(&format!("chat folders: {}", folders.len()));
+    Ok((out, pinned, folders))
+}
+
+/// A quote's thumbnail: the photo at most 150 pt on its long side, as JPEG.
+fn quote_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let small = img.thumbnail(150, 150).to_rgb8();
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 75).encode_image(&small).ok()?;
+    Some(out.into_inner())
+}
+
+async fn upload_thumbnail(manager: &mut Manager<SqliteStore, Registered>, jpeg: Vec<u8>) -> Option<presage::proto::AttachmentPointer> {
+    use presage::libsignal_service::sender::AttachmentSpec;
+    let spec = AttachmentSpec { content_type: "image/jpeg".into(), length: jpeg.len(), file_name: None, preview: None, voice_note: None, borderless: None, width: None, height: None, caption: None, blur_hash: None };
+    manager.upload_attachments(vec![(spec, jpeg)]).await.ok()?.into_iter().next()?.ok()
+}
+
+/// Change our profile photo, as Signal's apps do (libsignal-service leaves this out): write
+/// the profile again (name and about as they are) asking for a photo slot, encrypt the photo
+/// with our profile key, and upload it to the CDN with the form the server gave; then our other
+/// devices refetch the profile.
+async fn set_avatar(manager: &mut Manager<SqliteStore, Registered>, jpeg: Option<Vec<u8>>) -> anyhow::Result<()> {
+    use base64::Engine as _;
+    use presage::libsignal_service::configuration::Endpoint;
+    use presage::libsignal_service::profile_cipher::ProfileCipher;
+    use presage::libsignal_service::profile_name::ProfileName;
+    use presage::libsignal_service::push_service::{AttachmentV2UploadAttributes, HttpAuthOverride};
+    use presage::proto::{SyncMessage, sync_message};
+    let reg = manager.registration_data();
+    let aci = reg.service_ids.aci();
+    let key = reg.profile_key();
+    let me = reg.service_ids.aci;
+    let current = manager.retrieve_profile().await?;
+    let cipher = ProfileCipher::new(key);
+    let mut rng = rand::rng();
+    let given = current.name.as_ref().map(|n| n.given_name.clone()).unwrap_or_default();
+    let family = current.name.as_ref().and_then(|n| n.family_name.clone());
+    let name = cipher.encrypt_name(ProfileName { given_name: given.as_str(), family_name: family.as_deref() }, &mut rng).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let about = cipher.encrypt_about(current.about.clone().unwrap_or_default(), &mut rng).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let emoji = cipher.encrypt_emoji(current.about_emoji.clone().unwrap_or_default(), &mut rng).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let version = bincode::serialize(&key.get_profile_key_version(aci))?;
+    let commitment = bincode::serialize(&key.get_commitment(aci))?;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let body = serde_json::json!({
+        "version": std::str::from_utf8(&version)?,
+        "name": b64(&name),
+        "about": b64(&about),
+        "aboutEmoji": b64(&emoji),
+        "avatar": jpeg.is_some(),
+        "sameAvatar": false,
+        "commitment": b64(&commitment),
+    });
+    let mut push = crate::transfer::push_service(manager)?;
+    let response = push
+        .request(http::Method::PUT, Endpoint::service("/v1/profile"), HttpAuthOverride::NoOverride)?
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?;
+    let uploaded = jpeg.is_some();
+    if let Some(jpeg) = jpeg {
+        let form: AttachmentV2UploadAttributes = response.json().await.context("服务器没有给上传地址")?;
+        let sealed = seal_avatar(&key.get_bytes(), &jpeg)?;
+        push.upload_to_cdn0("", form, "file".into(), std::io::Cursor::new(sealed)).await?;
+    }
+    // presage's copy of our profile (and so the photo it fetches) follows: writing the same name
+    // again keeps the new photo and stores the profile fresh.
+    // (Only after an upload: "keep the photo" with none there would point at an empty slot.)
+    if uploaded && let Some(name) = current.name.clone() {
+        let _ = manager.update_profile(name, current.about.clone(), current.about_emoji.clone()).await;
+    }
+    let fetch = sync_message::FetchLatest { r#type: Some(sync_message::fetch_latest::Type::LocalProfile as i32) };
+    let sync = SyncMessage { content: Some(sync_message::Content::FetchLatest(fetch)), ..Default::default() };
+    let _ = manager.send_message(ServiceId::Aci(me.into()), sync, model::now_millis()).await;
+    crate::prefs::diag("profile photo changed");
+    Ok(())
+}
+
+/// A profile photo as Signal stores it: a random 12-byte nonce, then the photo sealed with
+/// AES-256-GCM under the profile key (what `ProfileCipher::decrypt_avatar` opens).
+fn seal_avatar(key: &[u8; 32], plain: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    use rand::RngCore as _;
+    let cipher = aes_gcm::Aes256Gcm::new(key.into());
+    let mut nonce = [0u8; 12];
+    rand::rng().fill_bytes(&mut nonce);
+    let sealed = cipher.encrypt(&nonce.into(), plain).map_err(|_| anyhow::anyhow!("头像加密失败"))?;
+    let mut out = nonce.to_vec();
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+#[cfg(test)]
+mod avatar_tests {
+    /// What we seal, libsignal-service's profile cipher opens.
+    #[test]
+    fn sealed_avatar_opens_with_the_profile_cipher() {
+        use presage::libsignal_service::profile_cipher::ProfileCipher;
+        use presage::libsignal_service::zkgroup::profiles::ProfileKey;
+        let bytes = [7u8; 32];
+        let photo = b"\xff\xd8\xff\xe0 a jpeg, more or less \xff\xd9".to_vec();
+        let sealed = super::seal_avatar(&bytes, &photo).unwrap();
+        let opened = ProfileCipher::new(ProfileKey::create(bytes)).decrypt_avatar(&sealed).unwrap();
+        assert_eq!(opened, photo);
+    }
+}
+
+fn my_profile(p: &presage::libsignal_service::Profile) -> Event {
+    let (given, family) = p.name.as_ref().map(|n| (n.given_name.clone(), n.family_name.clone().unwrap_or_default())).unwrap_or_default();
+    Event::MyProfile { given, family, about: p.about.clone().unwrap_or_default(), emoji: p.about_emoji.clone().unwrap_or_default() }
+}
+
+fn wire_range(r: &model::WireRange) -> presage::proto::BodyRange {
+    use presage::proto::body_range::{AssociatedValue, Style};
+    let value = match (&r.mention, r.style) {
+        (Some(aci), _) => AssociatedValue::MentionAci(aci.clone()),
+        (None, Some(k)) => AssociatedValue::Style(match k {
+            model::RangeKind::Bold => Style::Bold,
+            model::RangeKind::Italic => Style::Italic,
+            model::RangeKind::Spoiler => Style::Spoiler,
+            model::RangeKind::Strike => Style::Strikethrough,
+            model::RangeKind::Mono => Style::Monospace,
+            model::RangeKind::Mention => Style::None,
+        } as i32),
+        (None, None) => AssociatedValue::Style(Style::None as i32),
+    };
+    presage::proto::BodyRange { start: Some(r.start), length: Some(r.len), associated_value: Some(value) }
+}
+
+/// Leave a group: remove ourselves on the groups server (a signed change at the next revision),
+/// then hand the change to the other members so their apps update at once.
+async fn leave_group(manager: &mut Manager<SqliteStore, Registered>, key: &str, cache: &Option<crate::cache::Cache>) -> anyhow::Result<()> {
+    use presage::libsignal_service::configuration::{ServiceConfiguration, SignalServers};
+    use presage::libsignal_service::groups_v2::{GroupOperations, GroupsManager, InMemoryCredentialsCache, Role};
+    use presage::libsignal_service::proto::{GroupContextV2, group_change};
+    use presage::libsignal_service::push_service::PushService;
+    use presage::libsignal_service::websocket::Unidentified;
+    use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    use presage::libsignal_service::prelude::ProtobufMessage as _;
+    let Some(Thread::Group(master)) = parse_key(key) else { anyhow::bail!("不是群组") };
+    let reg = manager.registration_data();
+    let me = reg.service_ids.aci();
+    let push = crate::transfer::push_service(manager)?;
+    let mut anonymous = PushService::new(SignalServers::Production, None, "presage-rs");
+    let ws = anonymous.ws::<Unidentified>("/v1/websocket/", "/v1/keepalive", &[], None).await?;
+    let cfg: ServiceConfiguration = SignalServers::Production.into();
+    let mut groups = GroupsManager::new(reg.service_ids.clone(), push, ws, InMemoryCredentialsCache::default(), cfg.zkgroup_server_public_params);
+    let mut rng = rand::rng();
+    let ops = GroupOperations::new(GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master)));
+    let group = ops.decrypt_group(groups.fetch_encrypted_group(&mut rng, &master).await?).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    anyhow::ensure!(group.members.iter().any(|m| m.aci == me), "你已经不在这个群组里了");
+    let admins = group.members.iter().filter(|m| m.role == Role::Administrator).count();
+    let my_role = group.members.iter().find(|m| m.aci == me).map(|m| m.role);
+    anyhow::ensure!(
+        !(my_role == Some(Role::Administrator) && admins == 1 && group.members.len() > 1),
+        "你是唯一的管理员，请先在手机上指定新管理员"
+    );
+    let revision = group.version + 1;
+    let actions = group_change::Actions {
+        version: revision,
+        delete_members: vec![ops.build_remove_member_action(me).map_err(|e| anyhow::anyhow!("{e:?}"))?],
+        ..Default::default()
+    };
+    let change = groups.modify_group(&mut rng, &master, actions).await?;
+    // Our copy: no longer a member.
+    let mut mine = group.clone();
+    mine.version = revision;
+    mine.members.retain(|m| m.aci != me);
+    let _ = manager.store().save_group(master, mine).await;
+    // The others: the signed change, in a group-context message (presage files a copy in
+    // each 1:1 chat; those copies go).
+    let ts = model::now_millis();
+    let message = DataMessage {
+        group_v2: Some(GroupContextV2 { master_key: Some(master.to_vec()), revision: Some(revision), group_change: Some(change.encode_to_vec()) }),
+        timestamp: Some(ts),
+        ..Default::default()
+    };
+    let mut told = 0;
+    for m in group.members.iter().filter(|m| m.aci != me) {
+        let to = ServiceId::Aci(m.aci);
+        if manager.send_message(to, message.clone(), ts).await.is_ok() {
+            told += 1;
+        }
+        delete_messages(manager, &Thread::Contact(to), &[(ts, Vec::new())], cache).await;
+    }
+    crate::prefs::diag(&format!("left a group at revision {revision}; told {told} member(s)"));
+    Ok(())
+}
+
+/// Block or unblock: the phone takes a blocked-list sync as the whole list (anyone left out is
+/// unblocked), so the list is read fresh and complete from the storage service, where the phone
+/// keeps it, and nothing is sent unless every record came back.
+async fn set_blocked(manager: &mut Manager<SqliteStore, Registered>, key: &str, blocked: bool) -> anyhow::Result<()> {
+    use presage::libsignal_service::StorageService;
+    use presage::libsignal_service::master_key::StorageServiceKey;
+    use presage::libsignal_service::prelude::Uuid;
+    use presage::libsignal_service::proto::{SyncMessage, manifest_record, storage_record, sync_message};
+    let thread = parse_key(key).context("未知会话")?;
+    let master = manager.store().fetch_master_key().await.map_err(|e| anyhow::anyhow!("{e}"))?.context("没有主密钥")?;
+    let push = crate::transfer::push_service(manager)?;
+    let storage = StorageService::new(push, StorageServiceKey::from_master_key(&master)).await?;
+    let manifest = storage.manifest().await?;
+    use manifest_record::identifier::Type;
+    let ids: Vec<Vec<u8>> = manifest.identifiers.iter().filter(|id| matches!(id.r#type(), Type::Contact | Type::Groupv2 | Type::Groupv1)).map(|id| id.raw.clone()).collect();
+    let mut list = sync_message::Blocked::default();
+    let mut read = 0usize;
+    // The contact's number, as its record has it (a block by number has to go too).
+    let target = match &thread {
+        Thread::Contact(id) => Some(id.raw_uuid()),
+        Thread::Group(_) => None,
+    };
+    let mut target_number = None;
+    for chunk in ids.chunks(100) {
+        let records = storage.read_items(chunk.to_vec(), Some(&manifest.record_ikm)).await.context("读取屏蔽列表")?;
+        read += records.len();
+        for r in records {
+            match r.record {
+                Some(storage_record::Record::Contact(c)) => {
+                    let uuid = c.aci.parse::<Uuid>().ok().or_else(|| Uuid::from_slice(&c.aci_binary).ok());
+                    if uuid.is_some() && uuid == target && !c.e164.is_empty() {
+                        target_number = Some(c.e164.clone());
+                    }
+                    if !c.blocked {
+                        continue;
+                    }
+                    if let Some(u) = uuid {
+                        list.acis.push(u.to_string());
+                        list.acis_binary.push(u.as_bytes().to_vec());
+                    }
+                    if !c.e164.is_empty() {
+                        list.numbers.push(c.e164.clone());
+                    }
+                }
+                Some(storage_record::Record::GroupV2(g)) if g.blocked => {
+                    if let Ok(m) = <[u8; 32]>::try_from(g.master_key.as_slice()) {
+                        list.group_ids.push(group_identifier(&m).to_vec());
+                    }
+                }
+                Some(storage_record::Record::GroupV1(g)) if g.blocked => list.group_ids.push(g.id.clone()),
+                _ => {}
+            }
+        }
+    }
+    anyhow::ensure!(read == ids.len(), "屏蔽列表不完整（{read}/{}），没有改动", ids.len());
+    match &thread {
+        Thread::Contact(id) => {
+            let uuid = id.raw_uuid();
+            let (s, b) = (uuid.to_string(), uuid.as_bytes().to_vec());
+            list.acis.retain(|a| *a != s);
+            list.acis_binary.retain(|a| *a != b);
+            if let Some(n) = &target_number {
+                list.numbers.retain(|x| x != n);
+            }
+            if blocked {
+                list.acis.push(s);
+                list.acis_binary.push(b);
+            }
+        }
+        Thread::Group(m) => {
+            let gid = group_identifier(m).to_vec();
+            list.group_ids.retain(|g| *g != gid);
+            if blocked {
+                list.group_ids.push(gid);
+            }
+        }
+    }
+    let mut store = manager.store().clone();
+    store.set_blocked(&thread, blocked).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let me = manager.registration_data().service_ids.aci;
+    let now = model::now_millis();
+    let sync = SyncMessage { content: Some(sync_message::Content::Blocked(list)), ..Default::default() };
+    manager.send_message(ServiceId::Aci(me.into()), sync, now).await?;
+    crate::prefs::diag(&format!("{} a chat; blocked-list sync sent", if blocked { "blocked" } else { "unblocked" }));
+    Ok(())
+}
+
+/// A conversation's details: profile about, safety number and shared groups for a person;
+/// description, members and requests for a group.
+async fn details(manager: &mut Manager<SqliteStore, Registered>, key: &str, names: &Names) -> model::Details {
+    let mut d = model::Details { key: key.to_string(), ..Default::default() };
+    match parse_key(key) {
+        Some(Thread::Contact(id)) => {
+            let uuid = id.raw_uuid();
+            if let Ok(Some(pk)) = manager.store().profile_key(&id).await
+                && let Ok(p) = manager.retrieve_profile_by_uuid(uuid, pk).await
+            {
+                d.about = [p.about_emoji.unwrap_or_default(), p.about.unwrap_or_default()].join(" ").trim().to_string();
+            }
+            d.safety = safety_number(manager, uuid).await;
+            d.timer = manager.store().expire_timer(&Thread::Contact(id)).await.ok().flatten().map_or(0, |(t, _)| t);
+            if let Ok(groups) = manager.store().groups().await {
+                for (master, g) in groups.flatten() {
+                    if g.members.iter().any(|m| ServiceId::Aci(m.aci).raw_uuid() == uuid) {
+                        d.common_groups.push((thread_key(&Thread::Group(master)), g.title));
+                    }
+                }
+            }
+        }
+        Some(Thread::Group(master)) => {
+            if let Ok(Some(g)) = manager.store().group(master).await {
+                d.description = g.description.clone().unwrap_or_default();
+                d.requests = g.pending_members.len() + g.requesting_members.len();
+                d.timer = g.disappearing_messages_timer.as_ref().map_or(0, |t| t.duration);
+                for m in &g.members {
+                    let uuid = ServiceId::Aci(m.aci).raw_uuid();
+                    let me = names.me == Some(uuid);
+                    d.members.push(model::MemberRow {
+                        key: thread_key(&Thread::Contact(ServiceId::Aci(m.aci))),
+                        name: if me { "您".into() } else { names.name(&uuid) },
+                        admin: m.role == presage::libsignal_service::groups_v2::Role::Administrator,
+                        label: m.label.clone().unwrap_or_default(),
+                        me,
+                    });
+                }
+                // Signal's order: you, then admins, then everyone by name.
+                d.members.sort_by(|a, b| b.me.cmp(&a.me).then(b.admin.cmp(&a.admin)).then(a.name.cmp(&b.name)));
+                use presage::libsignal_service::groups_v2::AccessRequired as A;
+                d.admin = d.members.iter().any(|m| m.me && m.admin);
+                if let Some(ac) = &g.access_control {
+                    d.edit_admin_only = ac.attributes == A::Administrator;
+                    d.add_admin_only = ac.members == A::Administrator;
+                    d.link = crate::groups::invite_link(master, &g.invite_link_password, &ac.add_from_invite_link);
+                    d.link_approval = ac.add_from_invite_link == A::Administrator;
+                }
+            }
+        }
+        None => {}
+    }
+    d
+}
+
+/// The safety number with a person (version 2, ACI-based, as Signal shows it).
+async fn safety_number(manager: &Manager<SqliteStore, Registered>, uuid: presage::libsignal_service::prelude::Uuid) -> Option<String> {
+    use presage::libsignal_service::protocol::{DeviceId, Fingerprint, IdentityKeyStore as _, ProtocolAddress};
+    use presage::store::Store as _;
+    let me = names_me(manager)?;
+    let ps = manager.store().aci_protocol_store();
+    let local = ps.get_identity_key_pair().await.ok()?;
+    let remote_addr = ProtocolAddress::new(ServiceId::Aci(uuid.into()).service_id_string(), DeviceId::try_from(1u32).ok()?);
+    let remote = ps.get_identity(&remote_addr).await.ok()??;
+    let local_id = ServiceId::Aci(me.into()).service_id_binary();
+    let remote_id = ServiceId::Aci(uuid.into()).service_id_binary();
+    let fp = Fingerprint::new(2, 5200, &local_id, local.identity_key(), &remote_id, &remote).ok()?;
+    let digits = fp.display.to_string();
+    Some(digits.as_bytes().chunks(5).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" "))
+}
+
+fn names_me(manager: &Manager<SqliteStore, Registered>) -> Option<presage::libsignal_service::prelude::Uuid> {
+    Some(manager.registration_data().service_ids.aci)
+}
+
+/// One badge image from Signal's static badge server (its own CA, so through libsignal's
+/// client), kept in the encrypted cache.
+async fn badge_file(push: &presage::libsignal_service::push_service::PushService, file: &str, cache: Option<&crate::cache::Cache>) -> Option<Vec<u8>> {
+    use presage::libsignal_service::configuration::Endpoint;
+    use presage::libsignal_service::push_service::HttpAuthOverride;
+    let ck = format!("badge-{file}");
+    if let Some(b) = cache.and_then(|c| c.get(&ck)) {
+        return Some(b);
+    }
+    let url = url::Url::parse(&format!("https://updates2.signal.org/static/badges/{file}")).ok()?;
+    let resp = push.request(crate::transfer::reqwest_get(), Endpoint::Absolute(url), HttpAuthOverride::Unidentified).ok()?.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?.to_vec();
+    if let Some(c) = cache {
+        c.put(&ck, &bytes);
+    }
+    Some(bytes)
+}
+
+/// Donor badges: presage's decrypted profile drops them, so read the profile's `badges` from
+/// the server's answer directly, and the badge image from Signal's static CDN.
+async fn badges(
+    manager: &Manager<SqliteStore, Registered>,
+    people: Vec<(String, presage::libsignal_service::prelude::Uuid, presage::libsignal_service::prelude::ProfileKey)>,
+    out: &Out,
+    faces: &mut faces::Faces,
+) {
+    use presage::libsignal_service::configuration::Endpoint;
+    use presage::libsignal_service::protocol::Aci;
+    use presage::libsignal_service::push_service::HttpAuthOverride;
+    let Ok(push) = crate::transfer::push_service(manager) else { return };
+    let cache = crate::cache::Cache::open();
+    let mut images: HashMap<String, (Vec<u8>, Vec<u8>)> = HashMap::new();
+    let (mut asked, mut with_badge) = (0, 0);
+    let mut seen: Vec<String> = Vec::new();
+    for (key, uuid, pk) in people {
+        let aci = Aci::from(uuid);
+        let Ok(version) = bincode::serialize(&pk.get_profile_key_version(aci)) else { continue };
+        let Ok(version) = String::from_utf8(version) else { continue };
+        let path = format!("/v1/profile/{}/{version}", aci.service_id_string());
+        let Ok(req) = push.request(crate::transfer::reqwest_get(), Endpoint::service(path), HttpAuthOverride::NoOverride) else { continue };
+        let Ok(resp) = req.send().await else { continue };
+        asked += 1;
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.bytes().await else { continue };
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) else { continue };
+        // Read this profile: whatever badge it lacks now goes.
+        seen.push(key.clone());
+        // Others' profiles list only the badges they show (no `visible` field).
+        let Some(b) = v["badges"].as_array().and_then(|bs| bs.iter().find(|b| b["visible"].as_bool().unwrap_or(true))) else { continue };
+        let id = b["id"].as_str().unwrap_or_default().to_string();
+        let name = b["name"].as_str().unwrap_or_default().to_string();
+        // Signal Desktop's avatar badge: the largest of `svgs` (16, 24, 36 pt), per theme.
+        let Some(svg) = b["svgs"].as_array().and_then(|s| s.last()) else { continue };
+        let (Some(dark), Some(light)) = (svg["dark"].as_str(), svg["light"].as_str()) else { continue };
+        with_badge += 1;
+        if !images.contains_key(&id) {
+            let (Some(d), Some(l)) = (badge_file(&push, dark, cache.as_ref()).await, badge_file(&push, light, cache.as_ref()).await) else {
+                crate::prefs::diag("badges: image download failed");
+                continue;
+            };
+            images.insert(id.clone(), (d, l));
+        }
+        let (d, l) = images[&id].clone();
+        faces.badge(out, &key, faces::BadgeRef { name: name.clone(), dark: dark.to_string(), light: light.to_string() }, d, l);
+    }
+    // Badges gone from profiles we could read leave the cache too.
+    faces.drop_badges_except(&seen, out);
+    crate::prefs::diag(&format!("badges: profiles asked {asked}, with a badge {with_badge}"));
+}
+
+async fn mark_read(manager: &mut Manager<SqliteStore, Registered>, names: &Names, entries: Vec<(String, u64)>, receipts: bool) -> anyhow::Result<()> {
+    use presage::proto::{ReceiptMessage, SyncMessage, receipt_message, sync_message};
+    let now = model::now_millis();
+    if receipts && manager.settings().read_receipts {
+        let mut by_sender: HashMap<String, Vec<u64>> = HashMap::new();
+        for (aci, ts) in &entries {
+            by_sender.entry(aci.clone()).or_default().push(*ts);
+        }
+        for (aci, timestamps) in by_sender {
+            if let Some(id) = ServiceId::parse_from_service_id_string(&aci) {
+                let receipt = ReceiptMessage { r#type: Some(receipt_message::Type::Read as i32), timestamp: timestamps };
+                manager.send_message(id, receipt, now).await?;
+            }
+        }
+    }
+    // Tell our other devices (the phone) these are read.
+    if let Some(me) = names.me {
+        let read = entries
+            .iter()
+            .filter_map(|(aci, ts)| {
+                let uuid = presage::libsignal_service::prelude::Uuid::parse_str(aci).ok()?;
+                Some(sync_message::Read { sender_aci: Some(aci.clone()), sender_aci_binary: Some(uuid.as_bytes().to_vec()), timestamp: Some(*ts) })
+            })
+            .collect();
+        let sync = SyncMessage { read, ..Default::default() };
+        manager.send_message(ServiceId::Aci(me.into()), sync, now).await?;
+    }
+    Ok(())
+}
+
+async fn send_typing(manager: &mut Manager<SqliteStore, Registered>, thread: &str, started: bool) -> anyhow::Result<()> {
+    use presage::proto::{TypingMessage, typing_message};
+    let now = model::now_millis();
+    let action = if started { typing_message::Action::Started } else { typing_message::Action::Stopped } as i32;
+    match parse_key(thread) {
+        Some(Thread::Contact(id)) => {
+            manager.send_message(id, TypingMessage { timestamp: Some(now), action: Some(action), group_id: None }, now).await?;
+        }
+        Some(Thread::Group(key)) => {
+            let id = group_identifier(&key).to_vec();
+            manager.send_message_to_group(&key, TypingMessage { timestamp: Some(now), action: Some(action), group_id: Some(id) }, now).await?;
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+fn group_identifier(master: &[u8; 32]) -> [u8; 32] {
+    use presage::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
+    GroupSecretParams::derive_from_master_key(GroupMasterKey::new(*master)).get_group_identifier()
+}
+
+async fn send_files(
+    manager: &mut Manager<SqliteStore, Registered>,
+    thread: &str,
+    paths: Vec<PathBuf>,
+    text: String,
+    kind: model::SendKind,
+    ts: u64,
+) -> anyhow::Result<()> {
+    use model::SendKind;
+    let voice = kind == SendKind::Voice;
+    use presage::libsignal_service::sender::AttachmentSpec;
+    let mut specs = Vec::new();
+    for path in paths {
+        let data = std::fs::read(&path).with_context(|| format!("读取 {}", path.display()))?;
+        // Voice notes go as the phones send theirs: "audio/aac", no file name, the voice flag.
+        let (width, height) = match kind {
+            SendKind::Gif(w, h) => (Some(w), Some(h)),
+            _ => (None, None),
+        };
+        let spec = AttachmentSpec {
+            content_type: match kind {
+                SendKind::Voice => "audio/aac".into(),
+                SendKind::Gif(..) => "video/mp4".into(),
+                SendKind::Files => mime_guess::from_path(&path).first_or_octet_stream().to_string(),
+            },
+            length: data.len(),
+            file_name: if kind == SendKind::Files { path.file_name().map(|n| n.to_string_lossy().into_owned()) } else { None },
+            preview: None,
+            voice_note: voice.then_some(true),
+            borderless: None,
+            width,
+            height,
+            caption: None,
+            blur_hash: None,
+        };
+        specs.push((spec, data));
+    }
+    let mut pointers = manager
+        .upload_attachments(specs)
+        .await?
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("上传失败：{e:?}"))?;
+    // AttachmentPointer.Flags.GIF: the apps loop it silently, as a GIF.
+    if matches!(kind, SendKind::Gif(..)) {
+        for p in &mut pointers {
+            p.flags = Some(p.flags.unwrap_or(0) | 8);
+        }
+    }
+    let message = DataMessage {
+        body: (!text.is_empty()).then_some(text),
+        attachments: pointers,
+        timestamp: Some(ts),
+        ..Default::default()
+    };
+    match parse_key(thread) {
+        Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ())?,
+        Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ())?,
+        None => anyhow::bail!("未知会话"),
+    }
+    Ok(())
+}
+
+/// Messages containing `query` (any case), newest first, in one chat or in all: the text as
+/// shown (latest edit), leaving out deleted and expired ones.
+async fn search(manager: Manager<SqliteStore, Registered>, names: Names, seq: u64, query: String, thread: Option<String>, out: Out) {
+    const MAX: usize = 300;
+    let started = std::time::Instant::now();
+    let keys: Vec<String> = match thread {
+        Some(k) => vec![k],
+        None => threads(&manager, &names).await.into_iter().map(|t| t.key).collect(),
+    };
+    let starts = crate::prefs::Expiry::load();
+    let now = model::now_millis();
+    let (mut hits, mut scanned) = (Vec::new(), 0usize);
+    for key in &keys {
+        let Some(th) = parse_key(key) else { continue };
+        let Ok(iter) = manager.store().messages(&th, MessagesQueryParams::from(..)).await else { continue };
+        let mut msgs = Vec::new();
+        let mut edits: HashMap<u64, (u64, String, String)> = HashMap::new();
+        for c in iter.flatten() {
+            scanned += 1;
+            if let Some((_, target, author, body, _)) = model::edit(&c, &names) {
+                let at = c.metadata.client_timestamp.timestamp_millis() as u64;
+                if edits.get(&target).is_none_or(|(t, ..)| *t < at) {
+                    edits.insert(target, (at, author, body));
+                }
+            } else if let Some((_, m)) = model::text_message(&c, &names) {
+                msgs.push(m);
+            }
+        }
+        for mut m in msgs {
+            if let Some((_, author, body)) = edits.get(&m.ts)
+                && *author == m.sender_aci
+            {
+                m.body = body.clone();
+            }
+            if !m.notice && !m.deleted && !model::expired(&m, starts.get(&m.id).copied(), now) && model::contains_folded(&m.body, &query) {
+                hits.push(model::SearchHit { thread: key.clone(), id: m.id, ts: m.ts, sender: m.sender, sender_aci: m.sender_aci, mine: m.mine, body: m.body });
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+    hits.sort_by_key(|h| std::cmp::Reverse(h.ts));
+    hits.truncate(MAX);
+    crate::prefs::diag(&format!("search: {} chats, {scanned} rows, {} hits, {} ms", keys.len(), hits.len(), started.elapsed().as_millis()));
+    out.send(Event::SearchHits { seq, hits });
+}
+
+/// Installed packs come with their images; packs only met in chats (most recent first, up to a
+/// limit) are fetched from the sticker CDN and kept in the encrypted cache. Nothing is installed:
+/// installing would also install on the phone.
+async fn load_stickers(
+    manager: Manager<SqliteStore, Registered>,
+    keys: Vec<String>,
+    names: Names,
+    out: Out,
+    cache: std::rc::Rc<Option<crate::cache::Cache>>,
+) {
+    const MET_PACKS: usize = 24;
+    let mut packs: Vec<model::PackView> = Vec::new();
+    let mut images: Vec<(String, Vec<u8>)> = Vec::new();
+    let view = |id: &str, key: &str, m: &presage::store::StickerPackManifest| model::PackView {
+        id: id.to_string(),
+        title: m.title.clone(),
+        cover: m.cover.as_ref().map(|c| model::StickerRef { pack_id: id.into(), pack_key: key.into(), id: c.id, emoji: c.emoji.clone().unwrap_or_default() }),
+        stickers: m.stickers.iter().map(|st| model::StickerRef { pack_id: id.into(), pack_key: key.into(), id: st.id, emoji: st.emoji.clone().unwrap_or_default() }).collect(),
+    };
+    if let Ok(iter) = manager.store().sticker_packs().await {
+        for pack in iter.flatten() {
+            let (id, key) = (hex::encode(&pack.id), hex::encode(&pack.key));
+            for st in &pack.manifest.stickers {
+                if let Some(b) = &st.bytes {
+                    images.push((format!("stk:{id}:{}", st.id), b.clone()));
+                }
+            }
+            packs.push(view(&id, &key, &pack.manifest));
+        }
+    }
+    // Stickers in chats, newest first.
+    let mut seen: Vec<(u64, model::StickerRef, bool)> = Vec::new();
+    for key in &keys {
+        let Some(thread) = parse_key(key) else { continue };
+        let Ok(iter) = manager.store().messages(&thread, MessagesQueryParams::from(..).limit(HISTORY)).await else { continue };
+        for c in iter.flatten() {
+            if let Some((dm, mine)) = model::data_message_of(&c, &names)
+                && let Some(st) = model::sticker_of(dm)
+            {
+                use presage::store::ContentExt as _;
+                seen.push((c.timestamp(), st, mine));
+            }
+        }
+    }
+    seen.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut recent: Vec<model::StickerRef> = Vec::new();
+    for (_, st, mine) in &seen {
+        if *mine && !recent.contains(st) && recent.len() < 16 {
+            recent.push(st.clone());
+        }
+    }
+    let mut met: Vec<(String, String)> = Vec::new();
+    for (_, st, _) in &seen {
+        if !packs.iter().any(|p| p.id == st.pack_id) && !met.iter().any(|(id, _)| *id == st.pack_id) && met.len() < MET_PACKS {
+            met.push((st.pack_id.clone(), st.pack_key.clone()));
+        }
+    }
+    for st in &recent {
+        if !met.iter().any(|(id, _)| *id == st.pack_id) && !packs.iter().any(|p| p.id == st.pack_id) {
+            met.push((st.pack_id.clone(), st.pack_key.clone()));
+        }
+    }
+    let mut met_views = Vec::new();
+    for (id, key) in &met {
+        let Some(manifest) = pack_manifest(&manager, id, key, &cache).await else { continue };
+        met_views.push(view(id, key, &manifest));
+    }
+    let installed = packs.len();
+    packs.extend(met_views);
+    crate::prefs::diag(&format!("stickers: installed packs {installed}, packs met in chats {}, stickers seen {}, recent mine {}", packs.len() - installed, seen.len(), recent.len()));
+    out.send(Event::Stickers { recent: recent.clone(), packs: packs.clone() });
+    for (key, bytes) in images {
+        out.send(Event::StickerImage { key, bytes });
+    }
+    // Covers and recent ones first, so the shelf fills in where the eye is.
+    let mut wanted: Vec<model::StickerRef> = recent;
+    wanted.extend(packs.iter().filter_map(|p| p.cover.clone().or_else(|| p.stickers.first().cloned())));
+    wanted.extend(packs.iter().flat_map(|p| p.stickers.iter().cloned()));
+    let mut done = std::collections::HashSet::new();
+    for st in wanted {
+        if !done.insert(st.key()) {
+            continue;
+        }
+        if let Some(bytes) = sticker_bytes(&manager, &st, &cache).await {
+            out.send(Event::StickerImage { key: st.key(), bytes });
+        }
+    }
+}
+
+async fn pack_manifest(
+    manager: &Manager<SqliteStore, Registered>,
+    id: &str,
+    key: &str,
+    cache: &Option<crate::cache::Cache>,
+) -> Option<presage::store::StickerPackManifest> {
+    let ck = format!("stkpack-{id}");
+    if let Some(m) = cache.as_ref().and_then(|c| c.get(&ck)).and_then(|b| serde_json::from_slice(&b).ok()) {
+        return Some(m);
+    }
+    let m = manager.sticker_pack_manifest(&hex::decode(id).ok()?, &hex::decode(key).ok()?).await.ok()?;
+    if let (Some(c), Ok(b)) = (cache.as_ref(), serde_json::to_vec(&m)) {
+        c.put(&ck, &b);
+    }
+    Some(m)
+}
+
+/// A sticker's image: installed pack, then the cache, then the sticker CDN.
+async fn sticker_bytes(manager: &Manager<SqliteStore, Registered>, st: &model::StickerRef, cache: &Option<crate::cache::Cache>) -> Option<Vec<u8>> {
+    let id = hex::decode(&st.pack_id).ok()?;
+    if let Ok(Some(pack)) = manager.store().sticker_pack(&id).await
+        && let Some(b) = pack.manifest.stickers.iter().find(|s| s.id == st.id).and_then(|s| s.bytes.clone())
+    {
+        return Some(b);
+    }
+    let ck = format!("stk-{}-{}", st.pack_id, st.id);
+    if let Some(b) = cache.as_ref().and_then(|c| c.get(&ck)) {
+        return Some(b);
+    }
+    let b = manager.download_sticker(&id, &hex::decode(&st.pack_key).ok()?, st.id).await.ok()?;
+    if let Some(c) = cache.as_ref() {
+        c.put(&ck, &b);
+    }
+    Some(b)
+}
+
+async fn send_sticker(
+    manager: &mut Manager<SqliteStore, Registered>,
+    thread: &str,
+    st: &model::StickerRef,
+    ts: u64,
+    cache: &Option<crate::cache::Cache>,
+) -> anyhow::Result<()> {
+    use presage::libsignal_service::sender::AttachmentSpec;
+    let bytes = sticker_bytes(manager, st, cache).await.context("取不到贴纸")?;
+    let content_type = if bytes.starts_with(b"\x89PNG") { "image/png" } else { "image/webp" };
+    let spec = AttachmentSpec {
+        content_type: content_type.into(),
+        length: bytes.len(),
+        file_name: None,
+        preview: None,
+        voice_note: None,
+        borderless: Some(true),
+        width: None,
+        height: None,
+        caption: None,
+        blur_hash: None,
+    };
+    let pointer = manager
+        .upload_attachments(vec![(spec, bytes)])
+        .await?
+        .into_iter()
+        .next()
+        .context("上传失败")?
+        .map_err(|e| anyhow::anyhow!("上传失败：{e:?}"))?;
+    let message = DataMessage {
+        sticker: Some(presage::proto::data_message::Sticker {
+            pack_id: Some(hex::decode(&st.pack_id)?),
+            pack_key: Some(hex::decode(&st.pack_key)?),
+            sticker_id: Some(st.id),
+            data: Some(pointer),
+            emoji: (!st.emoji.is_empty()).then(|| st.emoji.clone()),
+        }),
+        timestamp: Some(ts),
+        ..Default::default()
+    };
+    match parse_key(thread) {
+        Some(Thread::Contact(id)) => manager.send_message(id, message, ts).await.map(|_| ())?,
+        Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ())?,
+        None => anyhow::bail!("未知会话"),
+    }
+    Ok(())
+}
+
+pub async fn open(path: &std::path::Path, passphrase: &str) -> anyhow::Result<SqliteStore> {
+    let store = SqliteStore::open_with_passphrase(&path.to_string_lossy(), Some(passphrase), OnNewIdentity::Trust).await?;
+    // SQLCipher reports a wrong key on first read.
+    store.is_registered().await;
+    store.load_registration_data().await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(store)
+}
+
+async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: Names, out: Out) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        match manager.receive_messages().await {
+            Ok(stream) => {
+                backoff = Duration::from_secs(1);
+                crate::prefs::diag("receive: connected");
+                out.send(Event::Status("在线".into()));
+                pin_mut!(stream);
+                while let Some(item) = stream.next().await {
+                    match item {
+                        Received::QueueEmpty => out.send(Event::Status("在线 · 已同步".into())),
+                        Received::DecryptionError(_) => {}
+                        Received::Content(content) => {
+                            if let Some((status, timestamps)) = model::receipt(&content, &names) {
+                                crate::prefs::diag(&format!("receipt {:?} for {} message(s), newest {}", status, timestamps.len(), timestamps.iter().max().copied().unwrap_or(0)));
+                                crate::prefs::Receipts::raise(&timestamps, status.rank());
+                                let who = content.metadata.sender.raw_uuid().to_string();
+                                crate::prefs::ReceiptsBy::raise(&timestamps.iter().map(|t| (*t, who.clone(), status.rank())).collect::<Vec<_>>());
+                                out.send(Event::Receipt { status, timestamps });
+                            } else if let Some((thread, name, started)) = model::typing(&content, &names) {
+                                out.send(Event::Typing { thread, name, started });
+                            } else if let Some(reads) = model::read_sync(&content, &names) {
+                                let mut latest: HashMap<String, u64> = HashMap::new();
+                                for (sender, ts) in reads {
+                                    if let Ok(Some(t)) = manager.store().thread_for_sender_and_timestamp(&ServiceId::Aci(sender.into()), ts).await {
+                                        let e = latest.entry(thread_key(&t)).or_default();
+                                        *e = (*e).max(ts);
+                                    }
+                                }
+                                for (thread, ts) in latest {
+                                    out.send(Event::ReadUpTo { thread, ts });
+                                }
+                            } else if let Some((thread, ts, author, body, ranges)) = model::edit(&content, &names) {
+                                out.send(Event::Edited { thread: thread_key(&thread), ts, author, body, ranges });
+                            } else if let Some((thread, ts)) = model::remote_delete(&content, &names) {
+                                out.send(Event::Deleted { thread: thread_key(&thread), ts });
+                            } else if let Some((thread, react)) = model::reaction(&content, &names) {
+                                out.send(Event::Reaction { thread: thread_key(&thread), react });
+                            } else if let Some((key, accepted)) = model::request_answered(&content, &names) {
+                                out.send(Event::RequestAnswered { thread: key, accepted });
+                            } else if let Some(id) = model::view_once_opened(&content, &names) {
+                                crate::prefs::ViewedOnce::add(&id);
+                                out.send(Event::ViewedOnce(id));
+                            } else if let Some((thread, aimed)) = model::aimed(&content, &names) {
+                                let end = matches!(aimed, model::Aimed::End { .. });
+                                out.send(Event::Aimed { thread: thread_key(&thread), aimed });
+                                if end && let Some((thread, msg)) = model::text_message(&content, &names) {
+                                    let row = thread_row(&manager, &thread, &names, Some(&msg)).await;
+                                    out.send(Event::Incoming { thread: row, msg });
+                                }
+                            } else if let Some((Some(thread), msg)) = model::call_line(&content, &names) {
+                                crate::prefs::Known::add_thread(&thread_key(&thread));
+                                let row = thread_row(&manager, &thread, &names, Some(&msg)).await;
+                                out.send(Event::Incoming { thread: row, msg });
+                            } else if let Some((thread, msg)) = model::text_message(&content, &names) {
+                                crate::prefs::Known::add_thread(&thread_key(&thread));
+                                let row = thread_row(&manager, &thread, &names, Some(&msg)).await;
+                                out.send(Event::Incoming { thread: row, msg });
+                            }
+                        }
+                    }
+                }
+                crate::prefs::diag("receive: stream ended");
+                out.send(Event::Status("连接断开，正在重连…".into()));
+            }
+            Err(e) => out.send(Event::Status(format!("连接失败：{e}，{}s 后重试", backoff.as_secs()))),
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(Duration::from_secs(60));
+    }
+}
+
+async fn load_names(manager: &Manager<SqliteStore, Registered>) -> Names {
+    let mut by_uuid = HashMap::new();
+    if let Ok(contacts) = manager.store().contacts().await {
+        for c in contacts.flatten() {
+            if !c.name.is_empty() {
+                by_uuid.insert(c.uuid, c.name);
+            }
+        }
+    }
+    let mut group_ids = HashMap::new();
+    if let Ok(groups) = manager.store().groups().await {
+        for (key, _) in groups.flatten() {
+            group_ids.insert(group_identifier(&key).to_vec(), key);
+        }
+    }
+    for (uuid, name) in crate::prefs::Known::load().names {
+        if let Ok(u) = presage::libsignal_service::prelude::Uuid::parse_str(&uuid) {
+            by_uuid.entry(u).or_insert(name);
+        }
+    }
+    Names { me: Some(manager.registration_data().service_ids.aci), by_uuid, group_ids }
+}
+
+async fn threads(manager: &Manager<SqliteStore, Registered>, names: &Names) -> Vec<ThreadRow> {
+    let store = manager.store();
+    let mut all = Vec::new();
+    if let Some(me) = names.me {
+        all.push(Thread::Contact(ServiceId::Aci(me.into())));
+    }
+    if let Ok(contacts) = store.contacts().await {
+        for c in contacts.flatten() {
+            all.push(Thread::Contact(ServiceId::Aci(c.uuid.into())));
+        }
+    }
+    if let Ok(groups) = store.groups().await {
+        for (key, _) in groups.flatten() {
+            all.push(Thread::Group(key));
+        }
+    }
+    all.extend(crate::prefs::Known::load().threads.iter().filter_map(|k| parse_key(k)));
+    let mut rows: Vec<ThreadRow> = Vec::new();
+    for t in all {
+        let row = thread_row(manager, &t, names, None).await;
+        // Like Signal's list: a chat shows once it has activity; Note to Self always.
+        if (row.is_self || row.last_ts > 0) && !rows.iter().any(|r| r.key == row.key) {
+            rows.push(row);
+        }
+    }
+    rows.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.title.cmp(&b.title)));
+    rows
+}
+
+async fn thread_row(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names, last: Option<&Msg>) -> ThreadRow {
+    let store = manager.store();
+    let is_self = matches!(thread, Thread::Contact(id) if names.me.as_ref() == Some(&id.raw_uuid()));
+    let mut left = false;
+    let (title, subtitle, is_group) = match thread {
+        _ if is_self => ("备忘录".to_string(), "官方聊天号".to_string(), false),
+        Thread::Contact(id) => (names.name(&id.raw_uuid()), String::new(), false),
+        Thread::Group(key) => match store.group(*key).await.ok().flatten() {
+            Some(g) => {
+                left = names.me.is_some_and(|me| !g.members.iter().any(|m| ServiceId::Aci(m.aci).raw_uuid() == me));
+                (g.title, format!("{} 位成员", g.members.len()), true)
+            }
+            None => ("群聊".into(), String::new(), true),
+        },
+    };
+    let last = match last {
+        Some(m) => Some(m.clone()),
+        None => history_limit(manager, thread, names, 30).await.pop(),
+    };
+    // A chat whose newest item wasn't a message (a call, a chat update) still lists by it.
+    let activity = crate::prefs::Known::load().activity.get(&thread_key(thread)).copied().unwrap_or(0);
+    ThreadRow {
+        key: thread_key(thread),
+        title,
+        is_group,
+        is_self,
+        subtitle,
+        last_ts: last.as_ref().map_or(0, |m| m.ts).max(activity),
+        preview: last.as_ref().map(Msg::preview).unwrap_or_default(),
+        last_mine: last.as_ref().is_some_and(|m| m.mine),
+        last_status: last.map_or(Status::Received, |m| m.status),
+        unread: 0,
+        left,
+    }
+}
+
+fn contacts(names: &Names) -> Vec<ContactRow> {
+    let mut rows: Vec<ContactRow> = names
+        .by_uuid
+        .iter()
+        .filter(|(uuid, _)| names.me.as_ref() != Some(*uuid))
+        .map(|(uuid, name)| ContactRow { key: thread_key(&Thread::Contact(ServiceId::Aci((*uuid).into()))), title: name.clone() })
+        .collect();
+    rows.sort_by(|a, b| a.title.cmp(&b.title));
+    rows
+}
+
+async fn history(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names) -> Vec<Msg> {
+    history_limit(manager, thread, names, HISTORY).await
+}
+
+/// The newest `limit` stored contents of a thread, as messages oldest first, with the
+/// reactions among them applied to the messages they target.
+async fn history_limit(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names, limit: u64) -> Vec<Msg> {
+    let Ok(iter) = manager.store().messages(thread, MessagesQueryParams::from(..).limit(limit)).await else {
+        return Vec::new();
+    };
+    let mut contents: Vec<_> = iter.flatten().collect();
+    contents.reverse();
+    let mut msgs = Vec::new();
+    let mut reacts = Vec::new();
+    let mut aims = Vec::new();
+    let mut by: Vec<(u64, String, u8)> = Vec::new();
+    // Edits by target: (edit time, author, body, ranges); the newest wins.
+    let mut edits: HashMap<u64, (u64, String, String, Vec<model::TextRange>)> = HashMap::new();
+    let mut ranks = crate::prefs::Receipts::load();
+    for c in &contents {
+        use presage::libsignal_service::content::ContentBody as B;
+        if let Some((_, target, author, body, ranges)) = model::edit(c, names) {
+            let at = c.metadata.client_timestamp.timestamp_millis() as u64;
+            if edits.get(&target).is_none_or(|(t, ..)| *t < at) {
+                edits.insert(target, (at, author, body, ranges));
+            }
+        } else if matches!(c.body, B::NullMessage(_)) && c.metadata.sender.raw_uuid().is_nil() {
+            // presage blanks a message deleted for everyone: keep Signal's placeholder line.
+            use presage::store::ContentExt as _;
+            let ts = c.timestamp();
+            msgs.push(Msg { id: format!("{ts}-deleted"), ts, sender: String::new(), sender_aci: String::new(), mine: false, body: model::DELETED.into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Received, expire_secs: 0, notice: true, ranges: Vec::new(), edited: false, deleted: true, extra: model::Extra::None });
+        } else if let Some((_, a)) = model::aimed(c, names) {
+            // A poll's end is also a line of its own.
+            if matches!(a, model::Aimed::End { .. })
+                && let Some((_, m)) = model::text_message(c, names)
+            {
+                msgs.push(m);
+            }
+            aims.push(a);
+        } else if let Some((_, m)) = model::call_line(c, names) {
+            // An offer and the phone's record of the same call make one line (the record's words).
+            match msgs.iter().position(|x| x.id == m.id) {
+                Some(i) => {
+                    let ts = msgs[i].ts;
+                    msgs[i] = model::Msg { ts, ..m };
+                }
+                None => msgs.push(m),
+            }
+        } else if let Some((_, r)) = model::reaction(c, names) {
+            reacts.push(r);
+        } else if let Some((status, timestamps)) = model::receipt(c, names) {
+            // presage stores receipts too (1:1 ones land in this thread).
+            let who = c.metadata.sender.raw_uuid().to_string();
+            for ts in timestamps {
+                let e = ranks.entry(ts).or_default();
+                *e = (*e).max(status.rank());
+                by.push((ts, who.clone(), status.rank()));
+            }
+        } else if let Some((_, m)) = model::text_message(c, names) {
+            msgs.push(m);
+        }
+    }
+    for r in &reacts {
+        model::apply_reaction(&mut msgs, r);
+    }
+    for a in &aims {
+        model::apply_aimed(&mut msgs, a);
+    }
+    crate::prefs::ReceiptsBy::raise(&by);
+    // View-once: opened ones (here or elsewhere) stay closed; our own can't be opened.
+    let viewed = crate::prefs::ViewedOnce::load();
+    for m in msgs.iter_mut() {
+        if let model::Extra::ViewOnce { viewed: v } = &mut m.extra {
+            *v = m.mine || viewed.contains(&m.id);
+            if *v {
+                m.atts.clear();
+            }
+        }
+    }
+    for m in msgs.iter_mut() {
+        if let Some((_, author, body, ranges)) = edits.get(&m.ts)
+            && *author == m.sender_aci
+        {
+            m.body = body.clone();
+            m.ranges = ranges.clone();
+            m.edited = true;
+        }
+    }
+    for m in msgs.iter_mut().filter(|m| m.mine) {
+        if let Some(st) = ranks.get(&m.ts).and_then(|r| Status::from_rank(*r)) {
+            m.status.advance(st);
+        }
+    }
+    // Disappearing messages that ran out while we weren't looking go now, store and all.
+    let starts = crate::prefs::Expiry::load();
+    let now = model::now_millis();
+    let mut gone: Vec<(u64, Vec<String>)> = Vec::new();
+    msgs.retain(|m| {
+        let out = model::expired(m, starts.get(&m.id).copied(), now);
+        if out {
+            gone.push((m.ts, m.atts.iter().map(|a| a.key.clone()).collect()));
+        }
+        !out
+    });
+    if !gone.is_empty() {
+        delete_messages(manager, thread, &gone, &crate::cache::Cache::open()).await;
+    }
+    model::carry_receipts_back(&mut msgs);
+    if matches!(thread, Thread::Contact(id) if names.me.as_ref() == Some(&id.raw_uuid())) {
+        // Note to Self: Signal shows what we sent there as read.
+        for m in msgs.iter_mut().filter(|m| m.mine) {
+            m.status.advance(Status::Read);
+        }
+    } else {
+        model::infer_old_receipts(&mut msgs, crate::prefs::linked_at());
+    }
+    msgs
+}
+
+fn parse_key(key: &str) -> Option<Thread> {
+    if let Some(id) = key.strip_prefix("c:") {
+        ServiceId::parse_from_service_id_string(id).map(Thread::Contact)
+    } else if let Some(hex_key) = key.strip_prefix("g:") {
+        hex::decode(hex_key).ok()?.try_into().ok().map(Thread::Group)
+    } else {
+        None
+    }
+}
+
+/// The faces cache: avatar bytes and badge choices from the last run, in the encrypted cache,
+/// shown at launch and refreshed in the background (sent again only when they change, so a
+/// face never drops back to initials while it re-decodes).
+mod faces {
+    use std::collections::HashMap;
+
+    use serde::{Deserialize, Serialize};
+
+    use super::{Event, Out};
+
+    #[derive(Clone, PartialEq, Serialize, Deserialize)]
+    pub struct BadgeRef {
+        pub name: String,
+        pub dark: String,
+        pub light: String,
+    }
+
+    #[derive(Default, Serialize, Deserialize)]
+    #[serde(default)]
+    struct Index {
+        avatars: Vec<String>,
+        badges: HashMap<String, BadgeRef>,
+    }
+
+    const INDEX: &str = "faces-index";
+
+    fn face_key(key: &str) -> String {
+        format!("face-{key}")
+    }
+
+    pub fn show_cached(out: &Out) {
+        let Some(cache) = crate::cache::Cache::open() else { return };
+        let index: Index = cache.get(INDEX).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        for key in &index.avatars {
+            if let Some(bytes) = cache.get(&face_key(key)) {
+                out.send(Event::Avatar { key: key.clone(), bytes });
+            }
+        }
+        for (key, b) in &index.badges {
+            if let (Some(dark), Some(light)) = (cache.get(&format!("badge-{}", b.dark)), cache.get(&format!("badge-{}", b.light))) {
+                out.send(Event::Badge { key: key.clone(), name: b.name.clone(), dark, light });
+            }
+        }
+    }
+
+    pub struct Faces {
+        cache: Option<crate::cache::Cache>,
+        index: Index,
+        /// Badges confirmed this run.
+        confirmed: Vec<String>,
+    }
+
+    impl Faces {
+        pub fn open() -> Faces {
+            let cache = crate::cache::Cache::open();
+            let index = cache.as_ref().and_then(|c| c.get(INDEX)).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            Faces { cache, index, confirmed: Vec::new() }
+        }
+
+        /// A fresh avatar: sent and kept if it differs from the cached one.
+        pub fn avatar(&mut self, out: &Out, key: &str, bytes: Vec<u8>) {
+            let fk = face_key(key);
+            if let Some(c) = &self.cache {
+                if c.get(&fk).as_deref() == Some(bytes.as_slice()) {
+                    return;
+                }
+                c.put(&fk, &bytes);
+            }
+            if !self.index.avatars.iter().any(|k| k == key) {
+                self.index.avatars.push(key.to_string());
+            }
+            out.send(Event::Avatar { key: key.to_string(), bytes });
+        }
+
+        /// No avatar any more (removed).
+        pub fn forget(&mut self, key: &str) {
+            if let Some(c) = &self.cache {
+                c.remove(&face_key(key));
+            }
+            self.index.avatars.retain(|k| k != key);
+        }
+
+        pub fn badge(&mut self, out: &Out, key: &str, b: BadgeRef, dark: Vec<u8>, light: Vec<u8>) {
+            self.confirmed.push(key.to_string());
+            if self.index.badges.get(key) == Some(&b) {
+                return;
+            }
+            out.send(Event::Badge { key: key.to_string(), name: b.name.clone(), dark, light });
+            self.index.badges.insert(key.to_string(), b);
+        }
+
+        /// Profiles read this run (`read`) that no longer show a badge lose it.
+        pub fn drop_badges_except(&mut self, read: &[String], out: &Out) {
+            let gone: Vec<String> = self.index.badges.keys().filter(|k| read.contains(k) && !self.confirmed.contains(k)).cloned().collect();
+            for k in gone {
+                self.index.badges.remove(&k);
+                out.send(Event::NoBadge(k));
+            }
+        }
+
+        pub fn save(&self) {
+            if let (Some(c), Ok(b)) = (&self.cache, serde_json::to_vec(&self.index)) {
+                c.put(INDEX, &b);
+            }
+        }
+    }
+}

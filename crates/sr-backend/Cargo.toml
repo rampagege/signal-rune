@@ -1,0 +1,25 @@
+[package]
+name = "sr-backend"
+description = "Spike: link as a Signal secondary device with presage, then send and receive."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sr-link"
+path = "src/main.rs"
+
+[dependencies]
+presage.workspace = true
+presage-store-sqlite.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+clap.workspace = true
+directories.workspace = true
+futures.workspace = true
+qrcode.workspace = true
+image.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

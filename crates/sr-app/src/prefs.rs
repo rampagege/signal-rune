@@ -1,0 +1,327 @@
+//! User preferences, kept as JSON next to the store (nothing secret in here).
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, Default)]
+pub enum Preview {
+    /// Sender and message text.
+    #[default]
+    NameAndText,
+    NameOnly,
+    /// "新消息" only.
+    Nothing,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub notify: bool,
+    pub notify_preview: Preview,
+    pub notify_sound: bool,
+    pub dock_badge: bool,
+    pub launch_at_login: bool,
+    /// Closing the window keeps sr running in the menu bar (and receiving).
+    pub close_to_menubar: bool,
+    /// Download new versions by themselves (installing still waits for a restart).
+    pub auto_update: bool,
+    pub menubar_icon: bool,
+    pub theme: Theme,
+    /// Chat text scale: 0.9, 1.0, 1.15, 1.3.
+    pub text_scale: f32,
+    /// Return inserts a newline and ⌘Return sends.
+    pub cmd_enter_sends: bool,
+    pub spellcheck: bool,
+    pub auto_download_images: bool,
+    /// Ask for the passphrase at launch and after `lock_after_min` minutes in the background.
+    pub app_lock: bool,
+    pub lock_after_min: u32,
+    /// Most recent first, for the picker's "最近使用".
+    pub recent_emoji: Vec<String>,
+    /// Default skin tone for emoji that take one (0: none, 1–5: light to dark).
+    pub skin_tone: u8,
+    /// Chats pinned here (after the phone's pins), phone pins taken down here, and chats
+    /// marked unread here.
+    pub pins: Vec<String>,
+    pub unpins: Vec<String>,
+    pub marked_unread: Vec<String>,
+    /// Per-chat choices made here, by thread key (over what the phone synced).
+    pub chats: std::collections::HashMap<String, ChatPref>,
+}
+
+/// One chat's local choices: nickname, bubble colour, mute.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChatPref {
+    pub nickname: Option<String>,
+    /// Index into the chat colour palette (`None`: Signal blue).
+    pub color: Option<usize>,
+    /// Muted until (ms); `Some(0)` unmuted here, `None` as synced.
+    pub muted_until: Option<u64>,
+    /// Archived (or not) here; `None` as synced.
+    pub archived: Option<bool>,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            notify: true,
+            notify_preview: Preview::NameAndText,
+            notify_sound: false,
+            dock_badge: true,
+            launch_at_login: false,
+            close_to_menubar: true,
+            auto_update: true,
+            menubar_icon: true,
+            theme: Theme::System,
+            text_scale: 1.0,
+            cmd_enter_sends: false,
+            spellcheck: false,
+            auto_download_images: true,
+            app_lock: false,
+            lock_after_min: 5,
+            recent_emoji: Vec::new(),
+            skin_tone: 0,
+            pins: Vec::new(),
+            unpins: Vec::new(),
+            marked_unread: Vec::new(),
+            chats: std::collections::HashMap::new(),
+        }
+    }
+}
+
+fn path() -> std::path::PathBuf {
+    crate::backend::store_path().with_file_name("prefs.json")
+}
+
+impl Prefs {
+    pub fn load() -> Prefs {
+        std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Ok(json) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(path(), json);
+        }
+    }
+}
+
+const AGENT_LABEL: &str = "dev.signal-rune.sr";
+
+fn agent_path() -> Option<std::path::PathBuf> {
+    directories::BaseDirs::new().map(|d| d.home_dir().join("Library/LaunchAgents").join(format!("{AGENT_LABEL}.plist")))
+}
+
+/// The `.app` this process runs from, if any (`…/sr.app/Contents/MacOS/sr`).
+pub fn bundle_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let app = contents.parent()?;
+    (app.extension().is_some_and(|e| e == "app")).then(|| app.to_path_buf())
+}
+
+/// Open at login through a per-user LaunchAgent that opens the bundle in the background.
+pub fn set_launch_at_login(on: bool) -> Result<(), String> {
+    let path = agent_path().ok_or("找不到主目录")?;
+    if !on {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    let app = bundle_path().ok_or("需要从 sr.app 启动（scripts/install-app.sh）才能开机启动")?;
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{AGENT_LABEL}</string>
+  <key>ProgramArguments</key><array><string>/usr/bin/open</string><string>-g</string><string>{}</string></array>
+  <key>RunAtLoad</key><true/>
+</dict></plist>
+"#,
+        app.display()
+    );
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, plist).map_err(|e| e.to_string())
+}
+
+/// Per thread: the newest incoming message we have told the sender (and our devices) we read.
+pub fn load_read_marks() -> std::collections::HashMap<String, u64> {
+    std::fs::read(path().with_file_name("read_marks.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub fn save_read_marks(marks: &std::collections::HashMap<String, u64>) {
+    if let Ok(json) = serde_json::to_vec(marks) {
+        let _ = std::fs::write(path().with_file_name("read_marks.json"), json);
+    }
+}
+
+/// Threads and names learned outside the contact list (history import, strangers writing in).
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Known {
+    pub threads: Vec<String>,
+    pub names: std::collections::HashMap<String, String>,
+    /// Newest activity per chat from the history transfer (any item: calls and chat updates
+    /// too), so a chat whose last item isn't a message still lists, as Signal lists it.
+    pub activity: std::collections::HashMap<String, u64>,
+}
+
+impl Known {
+    fn file() -> std::path::PathBuf {
+        path().with_file_name("known.json")
+    }
+
+    pub fn load() -> Known {
+        std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        if let Ok(json) = serde_json::to_vec(self) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+
+    pub fn add_thread(key: &str) {
+        let mut k = Known::load();
+        if !k.threads.iter().any(|t| t == key) {
+            k.threads.push(key.to_string());
+            k.save();
+        }
+    }
+}
+
+/// Delivery state of our sent messages by sent timestamp: 1 sent, 2 delivered, 3 read.
+/// Receipts come once; this keeps them across conversation switches and restarts.
+pub struct Receipts;
+
+impl Receipts {
+    fn file() -> std::path::PathBuf {
+        path().with_file_name("receipts.json")
+    }
+
+    pub fn load() -> std::collections::HashMap<u64, u8> {
+        std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Raise the state of these messages to `rank` (never lowers it).
+    pub fn raise(timestamps: &[u64], rank: u8) {
+        let mut map = Self::load();
+        let mut changed = false;
+        for ts in timestamps {
+            let e = map.entry(*ts).or_insert(0);
+            if rank > *e {
+                *e = rank;
+                changed = true;
+            }
+        }
+        if changed && let Ok(json) = serde_json::to_vec(&map) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+}
+
+/// Receipts per recipient: for each message we sent (by time), each person's best state
+/// (1 sent, 2 delivered, 3 read), for "信息".
+pub struct ReceiptsBy;
+
+impl ReceiptsBy {
+    fn file() -> std::path::PathBuf {
+        path().with_file_name("receipts_by.json")
+    }
+
+    pub fn load() -> std::collections::HashMap<u64, std::collections::HashMap<String, u8>> {
+        std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Raise each (message time, person, state); written once.
+    pub fn raise(entries: &[(u64, String, u8)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut map = Self::load();
+        let mut changed = false;
+        for (ts, who, rank) in entries {
+            let e = map.entry(*ts).or_default().entry(who.clone()).or_insert(0);
+            if *rank > *e {
+                *e = *rank;
+                changed = true;
+            }
+        }
+        if changed && let Ok(json) = serde_json::to_vec(&map) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+}
+
+/// One line of diagnostics (counts and states only, never content) to ~/Library/Logs/sr/diag.log.
+pub fn diag(line: &str) {
+    use std::io::Write as _;
+    let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) else { return };
+    let dir = home.join("Library/Logs/sr");
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("diag.log")) {
+        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%m-%d %H:%M:%S"));
+    }
+}
+
+/// When this device was linked (ms): the history transfer wrote `known.json` then.
+pub fn linked_at() -> u64 {
+    let path = path().with_file_name("known.json");
+    std::fs::metadata(path)
+        .and_then(|m| m.created())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// View-once messages already opened (here, or on another device), by message id.
+pub struct ViewedOnce;
+
+impl ViewedOnce {
+    fn file() -> std::path::PathBuf {
+        path().with_file_name("viewed_once.json")
+    }
+
+    pub fn load() -> std::collections::HashSet<String> {
+        std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn add(id: &str) {
+        let mut set = Self::load();
+        if set.insert(id.to_string())
+            && let Ok(json) = serde_json::to_vec(&set)
+        {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+}
+
+/// When each disappearing message we received started its timer (read here or on another
+/// device), by message id, in ms.
+pub struct Expiry;
+
+impl Expiry {
+    fn file() -> std::path::PathBuf {
+        path().with_file_name("expiry.json")
+    }
+
+    pub fn load() -> std::collections::HashMap<String, u64> {
+        std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn save(map: &std::collections::HashMap<String, u64>) {
+        if let Ok(json) = serde_json::to_vec(map) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+}

@@ -1,0 +1,430 @@
+//! The composer's picker, as Signal Desktop draws it: a floating panel above the emoji button
+//! with "表情符号", "贴纸" and "GIF" tabs, a search field, sections that scroll, and a category bar.
+
+use std::sync::OnceLock;
+
+use rune::{Color, Drag, El, GrowthSpec, Phase, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{Kit, Placement, TextInput, popover};
+
+use super::icons;
+use crate::model::StickerRef;
+use crate::{PickerTab, State};
+
+pub const ANCHOR: &str = "emoji-btn";
+/// Press a sticker this long to see it large; a shorter click sends it.
+pub const STICKER_HOLD: std::time::Duration = std::time::Duration::from_millis(350);
+const W: f32 = 352.0;
+const H: f32 = 500.0;
+const CELL: f32 = 40.0;
+const PER_ROW: usize = 8;
+const STK: f32 = 78.0;
+const STK_PER_ROW: usize = 4;
+const HEADER: f32 = 30.0;
+
+/// The picker's layer entries (outside-press scrim, then the panel), empty while closed.
+pub fn layer(s: &State, k: &Kit) -> Vec<El> {
+    if !s.emoji_open {
+        return Vec::new();
+    }
+    let scrim = rune_kit::scrim("picker-scrim", |s: &mut State| s.emoji_open = false);
+    let surface = popover::raised(k, panel(s, k), 16.0);
+    vec![scrim, popover::anchored(k, surface, ANCHOR, Placement::TopStart, 8.0)]
+}
+
+fn panel(s: &State, k: &Kit) -> El {
+    let tab = |label: &'static str, t: PickerTab| {
+        let on = s.picker_tab == t;
+        el().grow(1.0).h(30.0).radius(15.0).center().role("tab").label(label).focusable(true)
+            .fill(if on { k.c.pressed } else { Color::TRANSPARENT })
+            .hover(k.c.hover)
+            .on_press(move |s: &mut State| s.picker_tab(t))
+            .child(text(label).font(if on { k.ty.small_medium } else { k.ty.small }).color(k.c.text_base))
+    };
+    let tabs = row().gap(4.0).px(10.0).pt(10.0).child(tab("表情符号", PickerTab::Emoji)).child(tab("贴纸", PickerTab::Sticker)).child(tab("GIF", PickerTab::Gif));
+    let search = TextInput::new(&s.emoji_query)
+        .placeholder(match s.picker_tab {
+            PickerTab::Emoji => "搜索表情符号",
+            PickerTab::Sticker => "搜索贴纸",
+            PickerTab::Gif => "搜索 GIPHY",
+        })
+        .leading_icon(&rune_kit::glyphs::SEARCH)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.emoji_query)
+        .on_change(|s: &mut State, _: &mut Tx| s.picker_query_changed())
+        .build(k)
+        .key("picker-search");
+    let (body, bar) = match s.picker_tab {
+        PickerTab::Emoji => (emoji_body(s), emoji_bar(s, k)),
+        PickerTab::Sticker => (sticker_body(s, k), sticker_bar(s, k)),
+        PickerTab::Gif => (gif_body(s, k), gif_bar(s, k)),
+    };
+    let mut panel = col().key("picker").w(W).h(H)
+        .child(tabs)
+        .child(row().px(10.0).py(8.0).child(search))
+        .child(col().key("picker-scroll").scroll(ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).child(body))
+        .child(el().h(1.0).w_full().fill(k.c.border_base))
+        .child(bar);
+    if let Some(st) = &s.sticker_preview {
+        // Held: the sticker large over the panel until the press lets go.
+        let big = match s.images.get(&st.key()).filter(|i| i.is_ready()) {
+            Some(img) => el().size(240.0, 240.0).pixels(img.pixels()),
+            None => el().size(240.0, 240.0).radius(24.0).fill(k.c.text_base.alpha(0.06)),
+        };
+        let mut col_ = col().gap(10.0).items_center().child(big);
+        if !st.emoji.is_empty() {
+            col_ = col_.child(text(st.emoji.clone()).font(crate::ui::ts(26.0, 400.0)));
+        }
+        panel = panel.child(el().key("sticker-preview").absolute(0.0, 0.0).w_full().h_full().radius(16.0).fill(k.c.surface_raised.alpha(0.92)).center().child(col_));
+    }
+    panel
+}
+
+fn header(k: &Kit, title: &str) -> El {
+    row().h(HEADER).px(12.0).items_end().pb(6.0).child(text(title.to_string()).font(k.ty.text_xsmall_medium).color(k.c.text_muted))
+}
+
+// ---------- emoji ----------
+
+/// Signal's sections: smileys and people together, then the rest of Unicode's groups.
+const SECTIONS: [(&str, &[emojis::Group]); 8] = [
+    ("笑脸和人物", &[emojis::Group::SmileysAndEmotion, emojis::Group::PeopleAndBody]),
+    ("动物和自然", &[emojis::Group::AnimalsAndNature]),
+    ("食物和饮料", &[emojis::Group::FoodAndDrink]),
+    ("活动", &[emojis::Group::Activities]),
+    ("旅行和地点", &[emojis::Group::TravelAndPlaces]),
+    ("物品", &[emojis::Group::Objects]),
+    ("符号", &[emojis::Group::Symbols]),
+    ("旗帜", &[emojis::Group::Flags]),
+];
+
+fn section_icon(i: usize) -> &'static rune::Icon {
+    [&icons::CAT_SMILEY, &icons::CAT_ANIMAL, &icons::CAT_FOOD, &icons::CAT_ACTIVITY, &icons::CAT_TRAVEL, &icons::CAT_OBJECT, &icons::CAT_SYMBOL, &icons::CAT_FLAG][i]
+}
+
+#[derive(Clone)]
+enum Line {
+    /// Section title; the key is what the category bar scrolls to.
+    Header(String, String),
+    Emoji(Vec<&'static str>),
+    Sticker(Vec<StickerRef>),
+    Note(String),
+}
+
+/// Drawn by the system's emoji font (newer code points show as empty boxes).
+pub(crate) fn shown(e: &&'static emojis::Emoji) -> bool {
+    e.unicode_version() <= emojis::UnicodeVersion::new(16, 0)
+}
+
+/// The sections as lines of eight, built once.
+fn emoji_lines() -> &'static Vec<(String, Line)> {
+    static LINES: OnceLock<Vec<(String, Line)>> = OnceLock::new();
+    LINES.get_or_init(|| {
+        let mut out = Vec::new();
+        for (i, (title, groups)) in SECTIONS.iter().enumerate() {
+            out.push((format!("eh-{i}"), Line::Header((*title).into(), format!("eh-{i}"))));
+            let all: Vec<&'static str> = groups.iter().flat_map(|g| g.emojis()).filter(shown).map(|e| e.as_str()).collect();
+            for (n, chunk) in all.chunks(PER_ROW).enumerate() {
+                out.push((format!("er-{i}-{n}"), Line::Emoji(chunk.to_vec())));
+            }
+        }
+        out
+    })
+}
+
+/// Lines to show: search hits, or recent ones then every section.
+fn emoji_view(s: &State) -> Vec<(String, Line)> {
+    let q = s.emoji_query.text.trim().to_lowercase();
+    if !q.is_empty() {
+        let hits: Vec<&'static str> = emojis::iter()
+            .filter(shown)
+            .filter(|e| e.name().contains(q.as_str()) || e.shortcodes().any(|c| c.contains(q.as_str())) || e.as_str() == q)
+            .map(|e| e.as_str())
+            .collect();
+        if hits.is_empty() {
+            return vec![("none".into(), Line::Note("没有找到表情符号（可用英文名搜索，如 smile、heart）".into()))];
+        }
+        return hits.chunks(PER_ROW).enumerate().map(|(n, c)| (format!("hit-{n}"), Line::Emoji(c.to_vec()))).collect();
+    }
+    let mut out = Vec::new();
+    let recent: Vec<&'static str> = s.prefs.recent_emoji.iter().filter_map(|e| emojis::get(e)).map(|e| e.as_str()).collect();
+    if !recent.is_empty() {
+        out.push(("eh-recent".into(), Line::Header("最近使用".into(), "eh-recent".into())));
+        for (n, c) in recent.chunks(PER_ROW).enumerate() {
+            out.push((format!("er-recent-{n}"), Line::Emoji(c.to_vec())));
+        }
+    }
+    out.extend(emoji_lines().iter().cloned());
+    out
+}
+
+fn line_el(s: &State, index: usize, line: &Line) -> El {
+    let k = crate::ui::kit(s.dark.get());
+    match line {
+        Line::Header(title, key) => header(&k, title).key(key.clone()),
+        Line::Note(t) => row().px(14.0).py(16.0).child(text(t.clone()).font(k.ty.small).color(k.c.text_muted).wrap()),
+        Line::Emoji(list) => {
+            let mut r = row().px(8.0);
+            for e in list {
+                // In the chosen skin tone, where the emoji takes one.
+                let e: &'static str = emojis::get(e).map_or(e, |x| crate::toned(x, s.prefs.skin_tone));
+                r = r.child(
+                    el().size(CELL, CELL).radius(8.0).center().hover(k.c.hover).role("button").label(e.to_string()).focusable(true)
+                        .on_press(move |s: &mut State| s.insert_emoji(e))
+                        .child(text(e).font(crate::ui::ts(27.0, 400.0))),
+                );
+            }
+            r
+        }
+        Line::Sticker(list) => {
+            let mut r = row().px(8.0).gap(4.0);
+            for (col_i, st) in list.iter().enumerate() {
+                let st2 = st.clone();
+                // Signal's sticker gesture: a click sends; holding shows it large until release.
+                let mut cell = el().size(STK, STK).radius(10.0).center().hover(k.c.hover).role("button")
+                    .label(if st.emoji.is_empty() { "贴纸".to_string() } else { format!("贴纸 {}", st.emoji) })
+                    .on_drag(move |s: &mut State, d: &mut Drag, tx: &mut Tx| match d.phase {
+                        Phase::Down => {
+                            s.sticker_press = Some((st2.clone(), std::time::Instant::now()));
+                            tx.wake_after(STICKER_HOLD);
+                        }
+                        Phase::Move => {
+                            // Sliding while held previews whichever sticker is under the pointer.
+                            let moved = d.dx.abs() >= 6.0 || d.dy.abs() >= 6.0;
+                            if s.sticker_press.is_some()
+                                && (s.sticker_preview.is_some() || moved)
+                                && let Some(under) = sticker_under(s, index, col_i, d.x, d.y)
+                            {
+                                s.sticker_preview = Some(under);
+                            }
+                        }
+                        Phase::Up => {
+                            let previewed = s.sticker_preview.take().is_some();
+                            let pressed = s.sticker_press.take().is_some();
+                            let still = d.dx.abs() < 6.0 && d.dy.abs() < 6.0;
+                            if pressed && !previewed && still && !d.cancelled() {
+                                s.send_sticker(st2.clone());
+                            }
+                        }
+                    });
+                cell = match s.images.get(&st.key()).filter(|i| i.is_ready()) {
+                    Some(img) => cell.child(el().size(STK - 10.0, STK - 10.0).pixels(img.pixels())),
+                    None => cell.child(el().size(STK - 24.0, STK - 24.0).radius(10.0).fill(k.c.text_base.alpha(0.06))),
+                };
+                r = r.child(cell);
+            }
+            r
+        }
+    }
+}
+
+fn lines_list(s: &State, lines: Vec<(String, Line)>, version: impl std::hash::Hash + 'static) -> El {
+    let count = lines.len();
+    let tab = s.picker_tab;
+    col().key("picker-lines").growth(GrowthSpec::default()).pb(6.0)
+        .virtual_rows(
+            count,
+            CELL,
+            move |s: &State, i| view_for(s, tab).get(i).map(|(k, _)| k.clone()).unwrap_or_default().into(),
+            move |s: &State, i| view_for(s, tab).get(i).map(|(_, l)| line_el(s, i, l)).unwrap_or_else(el),
+        )
+        .virtual_rows_version(version)
+}
+
+fn view_for(s: &State, tab: PickerTab) -> Vec<(String, Line)> {
+    match tab {
+        PickerTab::Emoji => emoji_view(s),
+        PickerTab::Sticker => sticker_view(s),
+        PickerTab::Gif => Vec::new(),
+    }
+}
+
+fn emoji_body(s: &State) -> El {
+    let lines = emoji_view(s);
+    lines_list(s, lines, ("emoji", s.emoji_query.text.clone(), s.prefs.recent_emoji.clone(), s.prefs.skin_tone))
+}
+
+fn bar_button(k: &Kit, label: &str, child: El, target: String) -> El {
+    el().size(34.0, 34.0).radius(9.0).center().hover(k.c.hover).role("button").label(label.to_string()).help(label.to_string()).focusable(true)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+            s.emoji_query.clear();
+            tx.scroll_key_to(target.clone(), 0.0);
+        })
+        .child(child)
+}
+
+/// Signal's skin tone choice: a hand in the current tone; a click opens the six.
+const TONES: [&str; 6] = ["✋", "✋🏻", "✋🏼", "✋🏽", "✋🏾", "✋🏿"];
+
+fn emoji_bar(s: &State, k: &Kit) -> El {
+    let tone = s.prefs.skin_tone.min(5) as usize;
+    let tones = el().key("skin-tone").size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label("肤色").help("肤色").focusable(true)
+        .on_press_tx(|_: &mut State, tx: &mut Tx| {
+            let mut menu = rune::PopupMenu::new();
+            for (i, t) in TONES.iter().enumerate() {
+                menu = menu.item(rune::PopupItem::new(i.to_string(), t.to_string()));
+            }
+            tx.popup_menu(menu, "skin-tone", |s: &mut State, picked, _| {
+                if let Some(i) = picked.and_then(|p| p.parse::<u8>().ok()) {
+                    s.prefs.skin_tone = i;
+                    s.prefs.save();
+                }
+            });
+        })
+        .child(text(TONES[tone]).font(crate::ui::ts(19.0, 400.0)));
+    let mut bar = row().h(48.0).px(8.0).center_y().justify_between().child(tones);
+    if !s.prefs.recent_emoji.is_empty() {
+        bar = bar.child(bar_button(k, "最近使用", icon(&icons::CAT_RECENT, 21.0).color(k.c.text_muted), "eh-recent".into()));
+    }
+    for (i, (title, _)) in SECTIONS.iter().enumerate() {
+        bar = bar.child(bar_button(k, title, icon(section_icon(i), 21.0).color(k.c.text_muted), format!("eh-{i}")));
+    }
+    bar
+}
+
+// ---------- stickers ----------
+
+fn sticker_view(s: &State) -> Vec<(String, Line)> {
+    let q = s.emoji_query.text.trim().to_lowercase();
+    let mut out = Vec::new();
+    if s.sticker_packs.is_empty() && s.sticker_recent.is_empty() {
+        let note = if s.stickers_loading() { "正在载入贴纸…" } else { "还没有贴纸包。在手机上安装或在聊天里收到贴纸后，这里会显示。" };
+        return vec![("none".into(), Line::Note(note.into()))];
+    }
+    if q.is_empty() && !s.sticker_recent.is_empty() {
+        out.push(("sh-recent".into(), Line::Header("最近使用".into(), "sh-recent".into())));
+        for (n, c) in s.sticker_recent.chunks(STK_PER_ROW).enumerate() {
+            out.push((format!("sr-recent-{n}"), Line::Sticker(c.to_vec())));
+        }
+    }
+    for p in &s.sticker_packs {
+        let stickers: Vec<StickerRef> = if q.is_empty() || p.title.to_lowercase().contains(&q) {
+            p.stickers.clone()
+        } else {
+            p.stickers.iter().filter(|st| st.emoji.contains(q.as_str())).cloned().collect()
+        };
+        if stickers.is_empty() {
+            continue;
+        }
+        let hk = format!("sh-{}", p.id);
+        out.push((hk.clone(), Line::Header(if p.title.is_empty() { "贴纸包".into() } else { p.title.clone() }, hk)));
+        for (n, c) in stickers.chunks(STK_PER_ROW).enumerate() {
+            out.push((format!("sr-{}-{n}", p.id), Line::Sticker(c.to_vec())));
+        }
+    }
+    if out.is_empty() {
+        out.push(("none".into(), Line::Note("没有找到贴纸".into())));
+    }
+    out
+}
+
+fn sticker_body(s: &State, _k: &Kit) -> El {
+    let lines = sticker_view(s);
+    let ready = s.images.keys().filter(|k| k.starts_with("stk:")).count();
+    lines_list(s, lines, ("sticker", s.emoji_query.text.clone(), s.sticker_recent.len(), s.sticker_packs.len(), ready))
+}
+
+/// The sticker under a point given relative to the cell at (`line`, `col`), from the shelf's
+/// fixed geometry: rows of `STK` cells 4 apart after 8 of padding, headers `HEADER` tall.
+fn sticker_under(s: &State, line: usize, col: usize, x: f32, y: f32) -> Option<StickerRef> {
+    let lines = sticker_view(s);
+    let height = |l: &Line| match l {
+        Line::Header(..) => HEADER,
+        _ => STK,
+    };
+    let top_of = |n: usize| lines.iter().take(n).map(|(_, l)| height(l)).sum::<f32>();
+    let px = col as f32 * (STK + 4.0) + x;
+    let py = top_of(line) + y;
+    if px < 0.0 || py < 0.0 {
+        return None;
+    }
+    let mut top = 0.0;
+    for (_, l) in &lines {
+        let h = height(l);
+        if py < top + h {
+            let Line::Sticker(list) = l else { return None };
+            let c = (px / (STK + 4.0)).floor() as usize;
+            let inside = px - c as f32 * (STK + 4.0) < STK;
+            return list.get(c).filter(|_| inside).cloned();
+        }
+        top += h;
+    }
+    None
+}
+
+fn sticker_bar(s: &State, k: &Kit) -> El {
+    let mut bar = row().h(48.0).px(8.0).gap(4.0).center_y();
+    if !s.sticker_recent.is_empty() {
+        bar = bar.child(bar_button(k, "最近使用", icon(&icons::CAT_RECENT, 21.0).color(k.c.text_muted), "sh-recent".into()));
+    }
+    for p in &s.sticker_packs {
+        let face = p.cover.as_ref().or(p.stickers.first()).and_then(|c| s.images.get(&c.key())).filter(|i| i.is_ready());
+        let child = match face {
+            Some(img) => el().size(26.0, 26.0).pixels(img.pixels()),
+            None => el().size(22.0, 22.0).radius(6.0).fill(k.c.text_base.alpha(0.08)),
+        };
+        bar = bar.child(bar_button(k, &p.title, child, format!("sh-{}", p.id)));
+    }
+    row().w_full().child(col().scroll_x().grow(1.0).min_w(0.0).child(bar))
+}
+
+// ---------- GIFs ----------
+
+const GIF_GAP: f32 = 6.0;
+const GIF_W: f32 = (W - 20.0 - GIF_GAP) / 2.0;
+
+/// Two columns, each GIF into the shorter one (as Signal lays them out); a still until the
+/// pointer is over it, then its preview plays; a click sends it.
+fn gif_body(s: &State, k: &Kit) -> El {
+    let mut cols = [col().gap(GIF_GAP).w(GIF_W), col().gap(GIF_GAP).w(GIF_W)];
+    let mut heights = [0.0f32; 2];
+    for g in &s.gif_results {
+        let (pw, ph) = (g.preview_size.0.max(1) as f32, g.preview_size.1.max(1) as f32);
+        let h = (GIF_W * ph / pw).clamp(60.0, 320.0);
+        let (id, id2, gif) = (g.id.clone(), g.id.clone(), g.clone());
+        let mut cell = el().w(GIF_W).h(h).radius(8.0).clip_rounded(8.0).fill(k.c.text_base.alpha(0.06)).role("button").label(if g.title.is_empty() { "GIF".to_string() } else { g.title.clone() }).focusable(true)
+            .on_hover_change(move |s: &mut State, inside, _: &mut Tx| s.gif_hovered(&id, inside))
+            .on_press(move |s: &mut State| s.send_gif(&gif));
+        let playing = s.gif_hover.as_deref() == Some(id2.as_str());
+        if let Some(p) = s.gif_previews.get(&g.id).filter(|_| playing) {
+            cell = cell.video(p, rune::SurfaceFit::Fill);
+        } else if let Some(img) = s.images.get(&format!("gifstill:{}", g.id)).filter(|i| i.is_ready()) {
+            cell = cell.pixels_fit(img.pixels(), rune::SurfaceFit::Fill);
+        }
+        let i = if heights[0] <= heights[1] { 0 } else { 1 };
+        heights[i] += h + GIF_GAP;
+        cols[i] = std::mem::replace(&mut cols[i], col()).child(cell);
+    }
+    let [left, right] = cols;
+    let mut body = col().px(10.0).pb(10.0).gap(10.0).child(row().gap(GIF_GAP).items_start().child(left).child(right));
+    let note = |t: String| row().w_full().justify_center().py(16.0).child(text(t).font(k.ty.small).color(k.c.text_muted).wrap());
+    if let Some(e) = &s.gifs_error {
+        body = body.child(note(format!("载入失败：{e}"))).child(
+            row().w_full().justify_center().child(rune_kit::Button::new("重试").variant(rune_kit::ButtonVariant::Neutral).on_press(|s: &mut State| s.load_gifs(0)).build(k)),
+        );
+    } else if s.gifs_loading {
+        body = body.child(note("正在载入…".into()));
+    } else if s.gif_results.is_empty() {
+        body = body.child(note("没有找到 GIF".into()));
+    } else if s.gifs_more {
+        body = body.child(row().w_full().justify_center().child(rune_kit::Button::new("加载更多").variant(rune_kit::ButtonVariant::Ghost).on_press(|s: &mut State| s.more_gifs()).build(k)));
+    }
+    // Giphy asks for its name beside its results.
+    body.child(row().w_full().justify_center().child(text("由 GIPHY 提供").font(k.ty.text_xsmall).color(k.c.text_muted)))
+}
+
+/// Signal's quick picks: trending, then moods.
+fn gif_bar(s: &State, k: &Kit) -> El {
+    let mut bar = row().h(44.0).px(8.0).gap(2.0).center_y();
+    let typed = !s.emoji_query.text.trim().is_empty();
+    for (i, (label, _)) in crate::gif::CATEGORIES.iter().enumerate() {
+        let on = !typed && s.gif_cat == i;
+        bar = bar.child(
+            el().h(28.0).px(7.0).radius(14.0).center().role("tab").label(label.to_string()).focusable(true)
+                .fill(if on { k.c.pressed } else { Color::TRANSPARENT })
+                .hover(k.c.hover)
+                .on_press(move |s: &mut State| s.set_gif_cat(i))
+                .child(text(label.to_string()).font(if on { k.ty.text_xsmall_medium } else { k.ty.text_xsmall }).color(k.c.text_base)),
+        );
+    }
+    bar
+}

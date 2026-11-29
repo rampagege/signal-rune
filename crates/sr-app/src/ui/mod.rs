@@ -1,0 +1,574 @@
+//! Screens: unlock, link (QR), main (nav rail | thread list | conversation) and settings.
+
+mod avatar;
+mod chat;
+mod details;
+mod picker;
+pub use picker::STICKER_HOLD;
+pub(crate) use picker::shown as picker_shown;
+pub use avatar::Badge;
+mod icons;
+mod settings;
+mod sidebar;
+
+use rune::{Color, Cx, El, Tx, col, el, icon, oklch, row, text};
+use rune_kit::{Button, ButtonVariant, Kit, Switch, TextInput};
+
+use crate::{Screen, State};
+
+pub const TITLEBAR: f32 = 52.0;
+/// Wide enough to hold the macOS traffic lights above it.
+const RAIL: f32 = 76.0;
+
+/// The first search result: (key, title, is_contact).
+/// The chats in list order, as shown (for ⌘1–9 and stepping through them).
+pub fn list_keys(s: &State) -> Vec<String> {
+    sidebar::items(s).into_iter().filter_map(|it| match it {
+        sidebar::Item::Thread(i) => Some(s.threads[i].key.clone()),
+        _ => None,
+    }).collect()
+}
+
+pub fn first_search_hit(s: &State) -> Option<(String, String, bool)> {
+    sidebar::items(s).into_iter().find_map(|it| match it {
+        sidebar::Item::Thread(i) => Some((s.threads[i].key.clone(), s.threads[i].title.clone(), false)),
+        sidebar::Item::Contact(i) => Some((s.contacts[i].key.clone(), s.contacts[i].title.clone(), true)),
+        sidebar::Item::Header(_) => None,
+        sidebar::Item::Hit(_) | sidebar::Item::Archived(_) => None,
+    })
+}
+
+pub fn signal_blue() -> Color {
+    oklch(0.56, 0.19, 263.0)
+}
+
+/// The app icon, for `scripts/install-app.sh` (snap at 512 pt × 2 → 1024 px).
+fn app_icon() -> El {
+    // macOS icon grid: an 824/1024 rounded square, centred.
+    let tile = el().size(412.0, 412.0).radius(92.0).center()
+        .fill(signal_blue())
+        .child(icon(&icons::CHATS, 300.0).color(Color::WHITE));
+    col().w_full().h_full().center().child(tile)
+}
+
+pub fn view(s: &State, cx: &mut Cx<State>) -> El {
+    if s.icon_mode {
+        return app_icon();
+    }
+    if s.icons_preview {
+        return sidebar::status_preview(s);
+    }
+    if let Some([w, h]) = cx.layout_size("root") {
+        s.window_size.set((w, h));
+    }
+    s.dark.set(match s.prefs.theme {
+        crate::prefs::Theme::System => cx.system_dark(),
+        crate::prefs::Theme::Light => false,
+        crate::prefs::Theme::Dark => true,
+    });
+    let k = kit(s.dark.get());
+    let body = match s.screen {
+        Screen::Starting => center(&k, text("正在打开本地库…").font(k.ty.body).color(k.c.text_muted)),
+        Screen::Unlock => unlock(s, &k),
+        Screen::Link => link(s, &k),
+        Screen::Main if s.locked => locked(s, &k),
+        Screen::Main => {
+            let main = if s.settings_open { settings::page(s, &k) } else { row().grow(1.0).h_full().min_w(0.0).child(sidebar::sidebar(s, &k)).child(chat::conversation(s, &k)) };
+            let leading = cx.chrome_insets().leading;
+            row().w_full().h_full().child(rail(s, &k, leading)).child(main)
+        }
+    };
+    let layer = if s.screen == Screen::Main && !s.locked && s.video.is_some() {
+        video_viewer(s, &k)
+    } else if s.screen == Screen::Main && !s.locked && s.viewer.is_some() {
+        viewer(s, &k, cx.is_reduced_motion())
+    } else if s.screen == Screen::Main && !s.locked && s.forwarding.is_some() {
+        forward_dialog(s, &k)
+    } else if s.screen == Screen::Main && !s.locked && s.info.is_some() {
+        info_dialog(s, &k)
+    } else if s.screen == Screen::Main && !s.locked && s.confirm_delete_chat.is_some() {
+        confirm_delete(s, &k)
+    } else if s.screen == Screen::Main && !s.locked && s.group_edit.is_some() {
+        group_edit_dialog(s, &k)
+    } else if s.screen == Screen::Main && !s.locked && s.people_pick.is_some() {
+        people_dialog(s, &k)
+    } else if s.screen == Screen::Main && !s.locked && !s.settings_open {
+        picker::layer(s, &k)
+    } else {
+        Vec::new()
+    };
+    rune_kit::root(col().key("root").w_full().h_full().fill(k.c.page).child(body), layer)
+}
+
+/// The nav rail sits under the traffic lights: as wide as they need, plus room.
+fn rail(s: &State, k: &Kit, leading: f32) -> El {
+    let item = |glyph: &'static rune::Icon, label: &str, active: bool| {
+        el().size(44.0, 40.0).radius(10.0).center().role("button").label(label.to_string()).focusable(true)
+            .fill(if active { k.c.pressed } else { Color::TRANSPARENT })
+            .hover(k.c.hover)
+            .child(icon(glyph, 22.0).color(if active { k.c.text_base } else { k.c.text_muted }))
+    };
+    col().w(RAIL.max(leading + 18.0)).h_full().items_center().pt(TITLEBAR).pb(14.0).gap(6.0).fill(k.c.bg_deep).window_drag()
+        .child(item(&icons::CHATS, "聊天", !s.settings_open).on_press(|s: &mut State| s.settings_open = false))
+        .child(el().grow(1.0))
+        .child(item(&icons::SETTINGS, "设置", s.settings_open).on_press(|s: &mut State| s.settings_open = !s.settings_open))
+}
+
+fn locked(s: &State, k: &Kit) -> El {
+    let field = TextInput::new(&s.lock_edit)
+        .placeholder("本地库口令")
+        .width(Some(300.0))
+        .secure()
+        .on_edit(|s: &mut State| &mut s.lock_edit)
+        .on_submit(|s: &mut State, _: &mut Tx| s.try_unlock_screen())
+        .build(k)
+        .key("lock");
+    let mut card = col().gap(14.0).w(360.0).padding(24.0).radius(14.0).fill(k.c.bg_base).items_center()
+        .child(icon(&icons::NOTE, 36.0).color(k.c.text_muted))
+        .child(text("sr 已锁定").font(k.ty.body_medium).color(k.c.text_base))
+        .child(field)
+        .child(Button::new("解锁").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.try_unlock_screen()).build(k));
+    if let Some(e) = &s.lock_error {
+        card = card.child(text(e.clone()).font(k.ty.small).color(k.c.danger.fg));
+    }
+    center(k, card)
+}
+
+fn center(k: &Kit, inner: El) -> El {
+    // The whole page drags the window: there is no other titlebar on these screens.
+    col().w_full().h_full().center().fill(k.c.page).window_drag().child(inner)
+}
+
+fn unlock(s: &State, k: &Kit) -> El {
+    let field = TextInput::new(&s.passphrase)
+        .placeholder(if s.new_store { "设一个口令（至少 8 位）" } else { "本地库口令" })
+        .width(Some(320.0))
+        .secure()
+        .revealed(s.show_passphrase)
+        .on_edit(|s: &mut State| &mut s.passphrase)
+        .on_submit(|s: &mut State, _: &mut Tx| {
+            if s.new_store { s.confirm.focused = true } else { s.unlock() }
+        })
+        .build(k)
+        .key("passphrase");
+    let (title, hint, action) = if s.new_store {
+        ("设置本地库口令", "首次使用：消息和密钥会存在本机的加密数据库里。口令用来加密它，丢了就只能重新关联。", "创建并继续")
+    } else {
+        ("解锁本地加密库", "消息和密钥存在本机的加密数据库里。输入创建时设的口令。", "解锁")
+    };
+    let mut card = col().gap(14.0).w(380.0).padding(24.0).radius(14.0).fill(k.c.bg_base)
+        .child(text(title).font(k.ty.body_medium).color(k.c.text_base))
+        .child(text(hint).font(k.ty.small).color(k.c.text_muted).wrap())
+        .child(field);
+    if s.new_store {
+        card = card.child(
+            TextInput::new(&s.confirm)
+                .placeholder("再输一遍")
+                .width(Some(320.0))
+                .secure()
+                .revealed(s.show_passphrase)
+                .on_edit(|s: &mut State| &mut s.confirm)
+                .on_submit(|s: &mut State, _: &mut Tx| s.unlock())
+                .build(k)
+                .key("confirm"),
+        );
+    }
+    card = card
+        .child(Switch::new(s.show_passphrase).label("显示口令").on_toggle(|s: &mut State| s.show_passphrase = !s.show_passphrase).build(k))
+        .child(Switch::new(s.remember).label("记在钥匙串里，下次自动解锁").on_toggle(|s: &mut State| s.remember = !s.remember).build(k))
+        .child(
+            Button::new(if s.unlocking { "处理中…" } else { action })
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut State| s.unlock())
+                .build(k),
+        );
+    if let Some(e) = &s.unlock_error {
+        card = card.child(text(e.clone()).font(k.ty.small).color(k.c.danger.fg).wrap());
+    }
+    center(k, card)
+}
+
+fn link(s: &State, k: &Kit) -> El {
+    let mut card = col().gap(14.0).padding(24.0).radius(14.0).fill(k.c.bg_base).items_center()
+        .child(text("关联到你的 Signal 账号").font(k.ty.body_medium).color(k.c.text_base))
+        .child(text("手机 Signal → 设置 → 已关联设备 → 关联新设备，扫下面的码。想带上历史消息，扫码后在手机上选「转移消息记录」。").font(k.ty.small).color(k.c.text_muted).wrap().max_w(380.0));
+    card = match &s.qr {
+        Some(modules) => card.child(qr(modules)),
+        None if s.linking => card.child(text(s.status.clone()).font(k.ty.small).color(k.c.text_muted).wrap().max_w(360.0)),
+        None => card.child(Button::new("生成关联二维码").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.start_link()).build(k)),
+    };
+    center(k, card)
+}
+
+/// QR modules as black runs on white, one element per run.
+fn qr(modules: &[Vec<bool>]) -> El {
+    const M: f32 = 5.0;
+    const QUIET: f32 = 4.0 * M;
+    let mut grid = col().padding(QUIET).fill(Color::WHITE).radius(8.0);
+    for line in modules {
+        let mut r = row().h(M);
+        let mut x = 0;
+        while x < line.len() {
+            let dark = line[x];
+            let start = x;
+            while x < line.len() && line[x] == dark {
+                x += 1;
+            }
+            r = r.child(el().w((x - start) as f32 * M).h(M).fill(if dark { Color::BLACK } else { Color::WHITE }));
+        }
+        grid = grid.child(r);
+    }
+    grid
+}
+
+/// The colour of Signal's "official chat" badge.
+pub fn official_blue() -> rune::Color {
+    rune::oklch(0.62, 0.2, 272.0)
+}
+
+/// A title with the official badge after it (Note to Self, as Signal marks it).
+pub fn official_title(title: El, size: f32) -> El {
+    // Icons take one tint, so the white tick is a second layer over the blue seal.
+    let badge = el().size(size, size)
+        .child(rune::icon(&icons::OFFICIAL, size).color(official_blue()).absolute(0.0, 0.0))
+        .child(rune::icon(&icons::OFFICIAL_TICK, size).color(Color::WHITE).absolute(0.0, 0.0));
+    row().gap(5.0).center_y().min_w(0.0).child(title).child(badge)
+}
+
+/// Chinese in Heiti SC, Latin in Inter. Rune can't draw PingFang (Signal Desktop's Chinese
+/// font: Apple's `hvgl` outlines), and its stand-in, Hiragino Sans GB, centres full-width
+/// ？ and ！ small; Heiti SC is PingFang's predecessor and sets them as PingFang does.
+pub const UI_FAMILY: rune::Family = rune::Family::Named("Inter, Heiti SC");
+
+/// A text style in the app's families. Heiti SC comes in Light and Medium only, and a regular
+/// weight would match Medium: regular text asks for 300, which takes Heiti Light and (Inter
+/// having no Light) Inter Regular.
+pub const fn ts(size: f32, weight: f32) -> rune::TextStyle {
+    rune::TextStyle::new(size, if weight < 450.0 { 300.0 } else { weight }).family(UI_FAMILY)
+}
+
+fn cjk(t: rune::TextStyle) -> rune::TextStyle {
+    if !matches!(t.family, rune::Family::Sans) {
+        return t;
+    }
+    rune::TextStyle { weight: if t.weight < 450.0 { 300.0 } else { t.weight }, family: UI_FAMILY, ..t }
+}
+
+/// The kit with the app's families in every text style (mono stays mono).
+pub fn kit(dark: bool) -> Kit {
+    let mut k = Kit::neutral(dark);
+    let ty = &mut k.ty;
+    for t in [
+        &mut ty.ui, &mut ty.ui_medium, &mut ty.ui_compact, &mut ty.small, &mut ty.small_medium, &mut ty.body,
+        &mut ty.body_medium, &mut ty.text_small, &mut ty.text_small_medium, &mut ty.text_xsmall, &mut ty.text_xsmall_medium,
+    ] {
+        *t = cjk(*t);
+    }
+    k
+}
+
+/// The photo viewer over everything: dark backdrop, the zoomable image with its zoom bar, and
+/// turn / open-elsewhere buttons at the top right. ← and → step through the chat's photos.
+fn viewer(s: &State, k: &Kit, reduced_motion: bool) -> Vec<El> {
+    let Some(v) = &s.viewer else { return Vec::new() };
+    let Some(img) = s.images.get(&v.key).filter(|i| i.is_ready()) else { return Vec::new() };
+    let px = v.turned.clone().unwrap_or_else(|| img.pixels().clone());
+    let (w, h) = px.size();
+    let (ww, wh) = s.window_size.get();
+    let image = el().key(format!("viewer-{}-{}", v.key, v.quarter)).pixels(&px);
+    let preview = rune_kit::Preview::new(|s: &mut State| &mut s.zoom, [w as f32, h as f32], image)
+        .icons(&icons::ZOOM_OUT, &icons::ZOOM_IN)
+        .labels("缩小", "适合窗口", "放大", "关闭")
+        .on_close(|s: &mut State, _| s.close_viewer())
+        .on_key(|s: &mut State, key: &rune::KeyEvent, _| match key.key {
+            rune::Key::Left => {
+                s.step_view(-1);
+                true
+            }
+            rune::Key::Right => {
+                s.step_view(1);
+                true
+            }
+            _ => false,
+        })
+        .build(&s.zoom, k, [ww, wh], reduced_motion);
+    let tool = |glyph: &'static rune::Icon, label: &str| {
+        el().size(36.0, 36.0).radius(10.0).center().fill(k.c.layer_01).hover(k.c.hover).role("button").label(label.to_string()).help(label.to_string()).focusable(true)
+            .child(icon(glyph, 20.0).color(k.c.text_base))
+    };
+    let key = v.key.clone();
+    let tools = row().pin(None, Some(10.0), Some(14.0), None).gap(8.0)
+        .child(tool(&icons::TURN_LEFT, "向左旋转").on_press(|s: &mut State| s.turn_view(-1)))
+        .child(tool(&icons::TURN_RIGHT, "向右旋转").on_press(|s: &mut State| s.turn_view(1)))
+        .child(tool(&icons::EXTERNAL, "用其他应用打开").on_press(move |s: &mut State| {
+            let att = s.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key).cloned();
+            if let Some(a) = att {
+                s.open_att(&a);
+            }
+        }));
+    let backdrop = el().key("viewer-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.88));
+    vec![backdrop, preview, tools]
+}
+
+/// A video playing large: the picture (click pauses), then play/pause, time, a scrubber to
+/// drag, sound on/off and open elsewhere; Space pauses, ← → skip 5 s, Esc closes.
+fn video_viewer(s: &State, k: &Kit) -> Vec<El> {
+    let Some(v) = &s.video else { return Vec::new() };
+    let p = &v.player;
+    let (ww, wh) = s.window_size.get();
+    // Its size from the player once open; until then from the message, or its first frame.
+    let (nw, nh) = p
+        .natural_size()
+        .or_else(|| s.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == v.key).and_then(|a| a.dims))
+        .or_else(|| s.thumbs.get(&v.key).and_then(|t| t.frame(0)).and_then(|f| f.size()))
+        .map_or((1280.0, 720.0), |(w, h)| (w.max(1) as f32, h.max(1) as f32));
+    let scale = ((ww - 80.0) / nw).min((wh - 150.0) / nh).clamp(0.05, 2.0);
+    let (w, h) = (nw * scale, nh * scale);
+    let duration = p.duration().unwrap_or(0.0);
+    let time = p.time().min(duration.max(p.time()));
+    let frac = if duration > 0.0 { (time / duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let playing = p.is_playing();
+    let white = Color::WHITE;
+    let button = |glyph: &'static rune::Icon, label: &str| {
+        el().size(34.0, 34.0).radius(17.0).center().hover(white.alpha(0.15)).role("button").label(label.to_string()).help(label.to_string()).focusable(true)
+            .child(icon(glyph, 20.0).color(white))
+    };
+    let picture = el().key(format!("video-{}", v.key)).size(w, h).video(p, rune::SurfaceFit::Fit)
+        .on_press(|s: &mut State| s.toggle_video());
+    // The scrubber: drag (or click) anywhere along it to seek.
+    let seek = move |s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
+        let Some(v) = &s.video else { return };
+        let Some(total) = v.player.duration() else { return };
+        let at = (d.x / d.w.max(1.0)).clamp(0.0, 1.0) as f64 * total;
+        match d.phase {
+            rune::Phase::Up => v.player.seek(at),
+            _ => v.player.seek_fast(at),
+        }
+    };
+    let track = row().h(4.0).w_full().radius(2.0).fill(white.alpha(0.28))
+        .child(el().h(4.0).grow(frac.max(0.0001)).radius(2.0).fill(white))
+        .child(el().h(4.0).grow((1.0 - frac).max(0.0001)));
+    let scrubber = col().grow(1.0).min_w(0.0).h(24.0).justify_center().role("slider").label("播放进度").on_drag(seek).child(track);
+    let muted = p.muted();
+    let key = v.key.clone();
+    let controls = row().w(w.clamp(420.0, 720.0)).px(10.0).py(6.0).gap(8.0).radius(14.0).fill(Color::BLACK.alpha(0.55)).center_y()
+        .child(button(if playing { &icons::PAUSE } else { &icons::PLAY }, if playing { "暂停" } else { "播放" }).autofocus().on_press(|s: &mut State| s.toggle_video()))
+        .child(text(format!("{} / {}", crate::voice::clock(time as f32), crate::voice::clock(duration as f32))).font(k.ty.text_xsmall).color(white))
+        .child(scrubber)
+        .child(button(if muted { &icons::MUTED } else { &icons::VOLUME }, if muted { "打开声音" } else { "静音" }).on_press(|s: &mut State| {
+            if let Some(v) = &s.video {
+                v.player.set_muted(!v.player.muted());
+            }
+        }))
+        .child(button(&icons::EXTERNAL, "用其他应用打开").on_press(move |s: &mut State| {
+            let att = s.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key).cloned();
+            if let Some(a) = att {
+                s.close_video();
+                s.open_att(&a);
+            }
+        }));
+    let close = el().size(36.0, 36.0).radius(10.0).center().fill(k.c.layer_01).hover(k.c.hover).role("button").label("关闭").help("关闭").focusable(true)
+        .on_press(|s: &mut State| s.close_video())
+        .child(icon(&icons::CLOSE, 20.0).color(k.c.text_base))
+        .pin(None, Some(10.0), Some(14.0), None);
+    let backdrop = el().key("video-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.92))
+        .on_press(|s: &mut State| s.close_video());
+    let stage = col().key("video-stage").absolute(0.0, 0.0).w_full().h_full().center().gap(14.0)
+        .modal(false, |s: &mut State| s.close_video())
+        .on_key(|s: &mut State, key: &rune::KeyEvent, _| {
+            let Some(v) = &s.video else { return false };
+            match &key.key {
+                rune::Key::Text(t) if t == " " => s.toggle_video(),
+                rune::Key::Left => v.player.seek((v.player.time() - 5.0).max(0.0)),
+                rune::Key::Right => v.player.seek(v.player.time() + 5.0),
+                _ => return false,
+            }
+            true
+        })
+        .child(picture)
+        .child(controls);
+    vec![backdrop, stage, close]
+}
+
+fn dialog(k: &Kit, key: &str, panel: El, close: fn(&mut State)) -> Vec<El> {
+    let backdrop = el().key(format!("{key}-backdrop")).absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.45)).on_press(move |s: &mut State| close(s));
+    vec![backdrop, row().key(format!("{key}-center")).absolute(0.0, 0.0).w_full().h_full().center().child(panel.radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base).modal(false, close))]
+}
+
+/// A group's name and description.
+fn group_edit_dialog(s: &State, k: &Kit) -> Vec<El> {
+    let Some((_, title, desc)) = &s.group_edit else { return Vec::new() };
+    let panel = col().key("group-edit").w(400.0).padding(20.0).gap(12.0)
+        .child(text("编辑群组").font(ts(16.0, 650.0)).color(k.c.text_base))
+        .child(col().gap(4.0).child(text("群名").font(k.ty.text_xsmall_medium).color(k.c.text_muted))
+            .child(TextInput::new(title).width(None).on_edit(|s: &mut State| &mut s.group_edit.as_mut().expect("editing").1).build(k)))
+        .child(col().gap(4.0).child(text("群简介").font(k.ty.text_xsmall_medium).color(k.c.text_muted))
+            .child(rune_kit::TextArea::new(desc).auto_grow(2, 6).width(None).on_edit(|s: &mut State| &mut s.group_edit.as_mut().expect("editing").2).build(k)))
+        .child(row().gap(8.0).justify_end().pt(6.0)
+            .child(Button::new("取消").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.group_edit = None).build(k))
+            .child(Button::new("保存").variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.save_group_edit()).build(k)));
+    dialog(k, "group-edit", panel, |s| s.group_edit = None)
+}
+
+/// Choosing people: a new group (its name, then who), or who to add to one.
+fn people_dialog(s: &State, k: &Kit) -> Vec<El> {
+    let Some(p) = &s.people_pick else { return Vec::new() };
+    let q = p.query.text.trim().to_lowercase();
+    let members: Vec<String> = p.add_to.as_ref().and_then(|g| s.members.get(g)).map(|l| l.iter().map(|(a, _)| format!("c:{a}")).collect()).unwrap_or_default();
+    let mut list = col().gap(2.0);
+    let mut n = 0;
+    for c in &s.contacts {
+        let name = s.title_of(&c.key, &c.title);
+        if members.contains(&c.key) || c.key == format!("c:{}", s.account.aci) || (!q.is_empty() && !name.to_lowercase().contains(&q)) {
+            continue;
+        }
+        n += 1;
+        if n > 200 {
+            break;
+        }
+        let on = p.chosen.contains(&c.key);
+        let key = c.key.clone();
+        let tick = if on {
+            el().size(20.0, 20.0).radius(10.0).fill(signal_blue()).center().child(icon(&icons::OFFICIAL_TICK, 18.0).color(Color::WHITE))
+        } else {
+            el().size(20.0, 20.0).radius(10.0).border(1.5, k.c.text_muted)
+        };
+        list = list.child(
+            row().px(10.0).py(6.0).gap(12.0).center_y().radius(10.0).hover(k.c.hover).role("checkbox").label(name.clone()).focusable(true)
+                .on_press(move |s: &mut State| s.toggle_pick(&key))
+                .child(avatar::avatar(k, &c.key, &name, false, 34.0, s.avatars.get(&c.key)))
+                .child(text(name).font(k.ty.ui).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
+                .child(tick),
+        );
+    }
+    let creating = p.add_to.is_none();
+    let mut panel = col().key("people").w(420.0).h(560.0).padding(16.0).gap(10.0)
+        .child(text(if creating { "新建群组" } else { "添加成员" }).font(ts(16.0, 650.0)).color(k.c.text_base));
+    if creating {
+        panel = panel.child(TextInput::new(&p.title).placeholder("群名（必填）").width(None).on_edit(|s: &mut State| &mut s.people_pick.as_mut().expect("picking").title).build(k));
+    }
+    let done = if creating { format!("创建（{} 人）", p.chosen.len()) } else { format!("添加（{} 人）", p.chosen.len()) };
+    panel = panel
+        .child(TextInput::new(&p.query).placeholder("搜索联系人").leading_icon(&rune_kit::glyphs::SEARCH).width(None).on_edit(|s: &mut State| &mut s.people_pick.as_mut().expect("picking").query).build(k))
+        .child(col().scroll(rune::ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).child(list))
+        .child(row().gap(8.0).justify_end()
+            .child(Button::new("取消").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.people_pick = None).build(k))
+            .child(Button::new(done).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.finish_pick()).build(k)));
+    dialog(k, "people", panel, |s| s.people_pick = None)
+}
+
+/// "删除聊天？": deleting is for this device only and can't be undone.
+fn confirm_delete(s: &State, k: &Kit) -> Vec<El> {
+    let Some(key) = s.confirm_delete_chat.clone() else { return Vec::new() };
+    let title = s.threads.iter().find(|t| t.key == key).map(|t| s.title_of(&t.key, &t.title)).unwrap_or_default();
+    let panel = col().key("confirm").w(360.0).padding(20.0).gap(12.0).radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base)
+        .child(text(format!("删除与「{title}」的聊天？")).font(ts(16.0, 650.0)).color(k.c.text_base).wrap())
+        .child(text("这会从此设备上删除这个聊天里的全部消息和附件，无法恢复。手机上的消息不受影响。").font(k.ty.small).color(k.c.text_muted).wrap())
+        .child(row().gap(8.0).justify_end().pt(6.0)
+            .child(Button::new("取消").variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.confirm_delete_chat = None).build(k))
+            .child(Button::new("删除").variant(ButtonVariant::Danger).on_press(move |s: &mut State| {
+                s.confirm_delete_chat = None;
+                s.delete_chat(&key);
+            }).build(k)));
+    let backdrop = el().key("confirm-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.45))
+        .on_press(|s: &mut State| s.confirm_delete_chat = None);
+    vec![backdrop, row().key("confirm-center").absolute(0.0, 0.0).w_full().h_full().center().child(panel.modal(false, |s: &mut State| s.confirm_delete_chat = None))]
+}
+
+/// "信息": when the message was sent, and (ours) who has it and who has read it.
+fn info_dialog(s: &State, k: &Kit) -> Vec<El> {
+    let Some((id, by)) = &s.info else { return Vec::new() };
+    let Some(m) = s.msgs.iter().find(|m| m.id == *id) else { return Vec::new() };
+    let when = chrono::DateTime::from_timestamp_millis(m.ts as i64).map(|d| d.with_timezone(&chrono::Local).format("%Y年%m月%d日 %H:%M:%S").to_string()).unwrap_or_default();
+    let field = |label: &str, value: String| {
+        row().gap(12.0).py(4.0).child(text(label.to_string()).font(k.ty.small).color(k.c.text_muted).w(72.0)).child(text(value).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0))
+    };
+    let mut body = col().gap(4.0).child(field(if m.mine { "发送时间" } else { "收到的消息" }, when));
+    if !m.mine {
+        body = body.child(field("发送者", m.sender.clone()));
+    }
+    if m.expire_secs > 0 {
+        body = body.child(field("限时消息", crate::model::timer_label(m.expire_secs)));
+    }
+    if m.mine {
+        // Each recipient's best state: a 1:1 chat's from the message itself too.
+        let key = s.selected.clone().unwrap_or_default();
+        let people: Vec<(String, String)> = if let Some(aci) = key.strip_prefix("c:") {
+            let name = s.threads.iter().find(|t| t.key == key).map(|t| s.title_of(&t.key, &t.title)).unwrap_or_default();
+            vec![(aci.to_string(), name)]
+        } else {
+            s.members.get(&key).map(|l| l.iter().filter(|(a, _)| *a != s.account.aci).cloned().collect()).unwrap_or_default()
+        };
+        let own = m.status.rank();
+        let rank_of = |aci: &str| {
+            let r = by.get(aci).copied().unwrap_or(0).max(1);
+            if key.starts_with("c:") { r.max(own) } else { r }
+        };
+        for (rank, title) in [(3u8, "已读"), (2, "已送达"), (1, "已发送")] {
+            let list: Vec<&(String, String)> = people.iter().filter(|(a, _)| rank_of(a) == rank).collect();
+            if list.is_empty() {
+                continue;
+            }
+            body = body.child(text(format!("{title} · {}", list.len())).font(k.ty.text_xsmall_medium).color(k.c.text_muted).pt(12.0).pb(4.0));
+            for (aci, name) in list {
+                let face = format!("c:{aci}");
+                body = body.child(row().gap(10.0).py(3.0).center_y().child(avatar::avatar(k, &face, name, false, 28.0, s.avatars.get(&face))).child(text(name.clone()).font(k.ty.small).color(k.c.text_base)));
+            }
+        }
+        if let crate::model::Status::Failed(e) = &m.status {
+            body = body.child(field("发送失败", e.clone()));
+        }
+    }
+    let panel = col().key("info").w(380.0).max_h(560.0).padding(16.0).gap(10.0).radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base)
+        .child(row().center_y()
+            .child(text("消息详情").font(ts(16.0, 650.0)).color(k.c.text_base).grow(1.0))
+            .child(el().size(28.0, 28.0).radius(14.0).center().hover(k.c.hover).role("button").label("关闭").focusable(true)
+                .on_press(|s: &mut State| s.info = None)
+                .child(icon(&icons::CLOSE, 16.0).color(k.c.text_muted))))
+        .child(col().scroll(rune::ScrollSpec { stick_bottom: false }).min_h(0.0).child(body));
+    let backdrop = el().key("info-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.45))
+        .on_press(|s: &mut State| s.info = None);
+    vec![backdrop, row().key("info-center").absolute(0.0, 0.0).w_full().h_full().center().child(panel.modal(false, |s: &mut State| s.info = None))]
+}
+
+/// "转发到…": a centred chat picker with search; a click sends there.
+fn forward_dialog(s: &State, k: &Kit) -> Vec<El> {
+    let q = s.forward_query.text.trim().to_lowercase();
+    let mut list = col().gap(2.0);
+    let mut n = 0;
+    for t in s.threads.iter() {
+        let title = s.title_of(&t.key, &t.title);
+        if !q.is_empty() && !title.to_lowercase().contains(&q) {
+            continue;
+        }
+        n += 1;
+        if n > 60 {
+            break;
+        }
+        let key = t.key.clone();
+        list = list.child(
+            row().px(10.0).py(7.0).gap(12.0).center_y().radius(10.0).hover(k.c.hover).role("button").label(title.clone()).focusable(true)
+                .on_press(move |s: &mut State| s.forward_to(&key))
+                .child(avatar::avatar(k, &t.key, &title, t.is_self, 36.0, s.avatars.get(&t.key)))
+                .child(text(title).font(k.ty.ui).color(k.c.text_base).truncate()),
+        );
+    }
+    let search = TextInput::new(&s.forward_query)
+        .placeholder("搜索会话")
+        .leading_icon(&rune_kit::glyphs::SEARCH)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.forward_query)
+        .build(k)
+        .key("forward-search");
+    let panel = col().key("forward").w(400.0).h(520.0).padding(14.0).gap(10.0).radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base)
+        .child(row().center_y()
+            .child(text("转发到…").font(ts(16.0, 650.0)).color(k.c.text_base).grow(1.0))
+            .child(el().size(28.0, 28.0).radius(14.0).center().hover(k.c.hover).role("button").label("取消").focusable(true)
+                .on_press(|s: &mut State| s.forwarding = None)
+                .child(text("✕").font(k.ty.small).color(k.c.text_muted))))
+        .child(search)
+        .child(col().scroll(rune::ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).child(list));
+    let backdrop = el().key("forward-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.45))
+        .on_press(|s: &mut State| s.forwarding = None);
+    vec![backdrop, row().key("forward-center").absolute(0.0, 0.0).w_full().h_full().center().child(panel)]
+}

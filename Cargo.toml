@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Copiale's GPUI spike builds on its own (own lockfile, gpui-kit).
+exclude = ["bench/gpui-spike"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.dependencies]
+# Rune: pre-release, pin one `dev` rev everywhere (same rev as anomalyco/opencode-rune).
+rune = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9", features = ["tooling"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+rune-mac = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+
+# Signal protocol: presage (AGPL-3.0) on whisperfish/libsignal-service-rs. Not on crates.io.
+presage = { git = "https://github.com/whisperfish/presage", rev = "529da9b18d96e3b7880bf66db45fa460d546dde3" }
+presage-store-sqlite = { git = "https://github.com/whisperfish/presage", rev = "529da9b18d96e3b7880bf66db45fa460d546dde3" }
+
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+directories = "6"
+futures = "0.3"
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tokio = { version = "1.48", features = ["macros", "rt-multi-thread", "io-std", "io-util", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[patch.crates-io]
+# Rune: Cargo doesn't inherit a dependency's patches; keep every rev equal to `rune`'s.
+winit = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "15041b21d7f9728c9c9284be4871d6c0924f11b9" }
+# presage-store-sqlite: SQLCipher-enabled rusqlite fork, same rev presage uses.
+libsqlite3-sys = { version = "0.36.0", git = "https://github.com/whisperfish/rusqlite", rev = "2a42b3354c9194700d08aa070f70a131a470e7dc" }
+
+# Unoptimized ML-KEM can stack-overflow decrypting PQXDH pre-key messages (from presage).
+[profile.dev.package.libcrux-ml-kem]
+opt-level = 3

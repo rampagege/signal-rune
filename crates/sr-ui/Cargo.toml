@@ -1,0 +1,15 @@
+[package]
+name = "sr-ui"
+description = "Spike: Rune chat window (long virtualized timeline, CJK composer) on fixture data."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "sr-ui"
+path = "src/main.rs"
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true

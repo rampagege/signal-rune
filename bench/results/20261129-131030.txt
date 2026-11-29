@@ -1,0 +1,59 @@
+# signal-rune UI bench 2026-11-29 13:10:32
+# Apple M1 Ultra, macOS 27.0.1
+# display: UI Looks like: 5120 x 1440 @ 100.00Hz
+# display: UI Looks like: 1440 x 2560 @ 120.00Hz
+# display: UI Looks like: 1536 x 960 @ 90.00Hz
+## binary size (stripped)
+sr-bench-rune: 27 MiB
+spike-gpui: 18 MiB
+## startup (main -> first frame) and idle RSS at 10 s
+[rune] metrics: first frame 577.785209ms
+[rune] metrics: rss 127 MiB
+[gpui-plain] metrics: first frame 742.074ms
+[gpui-plain] metrics: rss 130 MiB
+[gpui-markdown] metrics: first frame 684.241792ms
+[gpui-markdown] metrics: rss 132 MiB
+[rune] metrics: first frame 426.161375ms
+[rune] metrics: rss 130 MiB
+[gpui-plain] metrics: first frame 714.016375ms
+[gpui-plain] metrics: rss 127 MiB
+[gpui-markdown] metrics: first frame 547.967875ms
+[gpui-markdown] metrics: rss 99 MiB
+[rune] metrics: first frame 428.315042ms
+[rune] metrics: rss 128 MiB
+[gpui-plain] metrics: first frame 592.36ms
+[gpui-plain] metrics: rss 101 MiB
+[gpui-markdown] metrics: first frame 544.634542ms
+[gpui-markdown] metrics: rss 101 MiB
+## scroll bench: newest -> oldest, 200 px per frame, paging 200 msgs / 30 ms
+[rune] bench: 1620 frames in 32.7s; frame ms p50 19.5 p95 30.1 p99 37.0 max 188.9; 437 frames > 25 ms
+[rune] bench: frames drawn 1621, unchanged 0, skipped 0; bench polls 1621
+[rune] bench: cpu 7219 ms total, 4.46 ms per frame
+[rune] bench: rss after full scroll 148 MiB
+[gpui-plain] bench: 2393 frames in 94.1s; frame ms p50 39.5 p95 43.7 p99 45.2 max 58.5; 2393 frames > 25 ms
+[gpui-plain] bench: cpu 25715 ms total, 10.75 ms per frame
+[gpui-plain] bench: rss after full scroll 96 MiB
+[gpui-markdown] bench: 2336 frames in 92.2s; frame ms p50 39.7 p95 43.6 p99 45.3 max 57.7; 2336 frames > 25 ms
+[gpui-markdown] bench: cpu 26970 ms total, 11.55 ms per frame
+[gpui-markdown] bench: rss after full scroll 143 MiB
+[rune] bench: 1620 frames in 32.3s; frame ms p50 19.1 p95 29.4 p99 34.2 max 221.9; 398 frames > 25 ms
+[rune] bench: frames drawn 1621, unchanged 0, skipped 0; bench polls 1621
+[rune] bench: cpu 7294 ms total, 4.50 ms per frame
+[rune] bench: rss after full scroll 154 MiB
+[gpui-plain] bench: 2393 frames in 94.0s; frame ms p50 39.6 p95 43.6 p99 45.0 max 48.8; 2393 frames > 25 ms
+[gpui-plain] bench: cpu 26482 ms total, 11.07 ms per frame
+[gpui-plain] bench: rss after full scroll 108 MiB
+[gpui-markdown] bench: 2336 frames in 92.1s; frame ms p50 39.6 p95 43.9 p99 45.3 max 51.4; 2336 frames > 25 ms
+[gpui-markdown] bench: cpu 27148 ms total, 11.62 ms per frame
+[gpui-markdown] bench: rss after full scroll 143 MiB
+[rune] bench: 1621 frames in 32.3s; frame ms p50 18.7 p95 30.4 p99 37.5 max 326.3; 385 frames > 25 ms
+[rune] bench: frames drawn 1622, unchanged 0, skipped 0; bench polls 1622
+[rune] bench: cpu 8089 ms total, 4.99 ms per frame
+[rune] bench: rss after full scroll 158 MiB
+[gpui-plain] bench: 2393 frames in 94.3s; frame ms p50 39.6 p95 43.7 p99 44.9 max 71.3; 2393 frames > 25 ms
+[gpui-plain] bench: cpu 26476 ms total, 11.06 ms per frame
+[gpui-plain] bench: rss after full scroll 90 MiB
+[gpui-markdown] bench: 2336 frames in 92.2s; frame ms p50 39.7 p95 43.5 p99 44.5 max 47.8; 2336 frames > 25 ms
+[gpui-markdown] bench: cpu 27563 ms total, 11.80 ms per frame
+[gpui-markdown] bench: rss after full scroll 121 MiB
+# done -> bench/results/20261129-131030.txt

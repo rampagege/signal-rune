@@ -1,0 +1,13 @@
+[package]
+name = "sr-bench-rune"
+description = "Copiale's chat prototype ported to Rune, for a like-for-like benchmark against its GPUI spike."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rune.workspace = true
+rune-kit.workspace = true
+fixtures = { path = "../../bench/fixtures" }
+libc = "0.2"
