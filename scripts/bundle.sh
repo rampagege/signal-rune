@@ -65,3 +65,10 @@ PLIST
     echo "signed ad hoc"
   fi
 }
+
+# macOS registers every sr.app it sees (all with one bundle id) and may show any of their icons,
+# in notifications too: a copy that isn't the installed app is unregistered once done with.
+LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+forget_bundle() {
+  "$LSREGISTER" -u "$1" >/dev/null 2>&1 || true
+}

@@ -55,7 +55,9 @@ impl Act {
 
 /// Signal lets you edit your text, and delete it for everyone, within a day.
 pub fn fresh(m: &Msg) -> bool {
-    m.mine && !m.deleted && model::now_millis().saturating_sub(m.ts) < 24 * 3600 * 1000 && m.status != Status::Sending
+    // One that never went out (still sending, or not sent) is only here: nothing to edit or
+    // delete for anyone else.
+    m.mine && !m.deleted && model::now_millis().saturating_sub(m.ts) < 24 * 3600 * 1000 && !matches!(m.status, Status::Sending | Status::Failed(_))
 }
 
 fn acts(s: &State, m: &Msg) -> Vec<Act> {
@@ -159,7 +161,7 @@ pub fn layer(s: &State, k: &Kit) -> Vec<El> {
             let on = e.clone();
             strip = strip.child(
                 el().size(EMOJI, EMOJI).radius(EMOJI / 2.0).center().role("button").label(label).focusable(true)
-                    .fill(if mine { super::signal_blue().alpha(0.35) } else { Color::TRANSPARENT })
+                    .fill(if mine { super::accent().alpha(0.35) } else { Color::TRANSPARENT })
                     .focus_highlight(k.c.hover)
                     .on_press(move |s: &mut State| {
                         s.msg_menu = None;
@@ -225,4 +227,39 @@ pub fn confirm_delete(s: &State, k: &Kit) -> Vec<El> {
         .child(text(body).font(k.ty.small).color(k.c.text_muted).wrap())
         .child(buttons);
     super::dialog(k, "confirm-msg", panel, |s| s.confirm_delete_msg = None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mine(status: Status) -> Msg {
+        Msg {
+            id: "m".into(),
+            ts: model::now_millis(),
+            sender: String::new(),
+            sender_aci: "me".into(),
+            mine: true,
+            body: "hi".into(),
+            atts: Vec::new(),
+            quote: None,
+            preview: None,
+            reactions: Vec::new(),
+            status,
+            expire_secs: 0,
+            notice: false,
+            ranges: Vec::new(),
+            edited: false,
+            deleted: false,
+            extra: model::Extra::None,
+        }
+    }
+
+    /// Only a message that went out can be edited or deleted for everyone.
+    #[test]
+    fn an_unsent_message_is_only_here() {
+        assert!(fresh(&mine(Status::Sent)));
+        assert!(!fresh(&mine(Status::Sending)));
+        assert!(!fresh(&mine(Status::Failed("no such file".into()))));
+    }
 }

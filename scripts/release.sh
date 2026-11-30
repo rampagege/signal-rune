@@ -44,10 +44,15 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 make_bundle "$BIN" "$OUT" "sr release"
 codesign --verify --deep --strict "$OUT/sr.app"
 # The bundle's own helper works: two of them call each other, driven by the bundle's sr.
+# The next build (the updater, install-app.sh) tells whether this one can hand the Keychain
+# secrets over by this text in it (see secrets.rs).
+LC_ALL=C grep -aq -e '--adopt-secrets' "$OUT/sr.app/Contents/MacOS/sr" || { echo "the build doesn't carry --adopt-secrets as text: the Keychain handover would stop"; exit 1; }
 "$OUT/sr.app/Contents/MacOS/sr" --call-selftest
 ZIP="$OUT/sr-$VERSION.zip"
 (cd "$OUT" && ditto -c -k --keepParent sr.app "$(basename "$ZIP")")
 "$BIN" --release-sign "$ZIP" >/dev/null
+# Zipped: the bundle here isn't an app to show (its icon, in notifications too).
+forget_bundle "$OUT/sr.app"
 
 git tag -a "$TAG" -m "sr $VERSION"
 git push origin HEAD "$TAG"

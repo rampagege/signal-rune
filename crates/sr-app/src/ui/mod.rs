@@ -13,8 +13,9 @@ mod icons;
 mod msg_menu;
 mod settings;
 mod sidebar;
+pub mod theme;
 
-use rune::{Color, Cx, El, Tx, col, el, icon, oklch, row, text};
+use rune::{Color, Cx, El, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, Switch, TextInput};
 
 use crate::{Screen, State};
@@ -41,8 +42,9 @@ pub fn first_search_hit(s: &State) -> Option<(String, String, bool)> {
     })
 }
 
-pub fn signal_blue() -> Color {
-    oklch(0.56, 0.19, 263.0)
+/// The theme's accent: buttons, links, unread counts, the send button.
+pub fn accent() -> Color {
+    theme::accent()
 }
 
 /// The app icon, for `scripts/install-app.sh` (snap at 512 pt × 2 → 1024 px).
@@ -69,6 +71,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         crate::prefs::Theme::Light => false,
         crate::prefs::Theme::Dark => true,
     });
+    theme::set(theme::Theme::from_prefs(&s.prefs), s.dark.get());
     let k = kit(s.dark.get());
     let body = match s.screen {
         Screen::Starting => center(&k, text(tr!("正在打开本地库…", "Opening the local store…")).font(k.ty.body).color(k.c.text_muted)),
@@ -149,11 +152,48 @@ fn rail(s: &State, k: &Kit, leading: f32) -> El {
             }
             s.settings_open = false;
         }))
-        .child(el().grow(1.0))
+        // The list is put away: its chats stay at hand here, as faces (in the list's order).
+        .child(if !s.settings_open && !s.list_shown() { rail_faces(s) } else { el().grow(1.0) })
         .child(item(&icons::SETTINGS, tr!("设置", "Settings"), s.settings_open).on_press(|s: &mut State| {
             s.settings_open = !s.settings_open;
             s.settings_menu = true;
         }))
+}
+
+/// The chats as faces down the rail, each with its unread count; a click opens the chat.
+fn rail_faces(s: &State) -> El {
+    let order = sidebar::chats(s);
+    let keys: Vec<String> = order.iter().map(|i| s.threads[*i].key.clone()).collect();
+    let faces = col().key("rail-faces").growth(rune::GrowthSpec::default())
+        .virtual_rows(
+            order.len(),
+            54.0,
+            |s: &State, i| sidebar::chats(s).get(i).map(|t| s.threads[*t].key.clone()).unwrap_or_default().into(),
+            |s: &State, i| match sidebar::chats(s).get(i) {
+                Some(t) => rail_face(s, &s.threads[*t]),
+                None => el(),
+            },
+        )
+        .virtual_rows_version(keys);
+    col().key("rail-chats").scroll(rune::ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).w_full().child(faces)
+}
+
+fn rail_face(s: &State, t: &crate::model::ThreadRow) -> El {
+    let k = kit(s.dark.get());
+    let title = s.title_of(&t.key, &t.title);
+    let on = s.selected.as_deref() == Some(t.key.as_str());
+    let key = t.key.clone();
+    let mut cell = el().size(58.0, 52.0).radius(12.0).center().role("button").label(title.clone()).help(title.clone()).focusable(true)
+        .fill(if on { k.c.pressed } else { Color::TRANSPARENT })
+        .hover(k.c.hover)
+        .on_press(move |s: &mut State| s.select(&key))
+        .child(avatar::badged(avatar::avatar(&k, &t.key, &title, t.is_self, 42.0, s.avatars.get(&t.key)), 42.0, s.badges.get(&t.key), s.dark.get()));
+    if t.unread > 0 {
+        let fill = if s.is_muted(&t.key) { k.c.text_muted } else { accent() };
+        cell = cell.child(el().px(5.0).h(17.0).min_w(17.0).radius(8.5).fill(fill).center().border(2.0, k.c.bg_deep).pin(None, Some(0.0), Some(2.0), None)
+            .child(text(if t.unread > 99 { "99+".to_string() } else { t.unread.to_string() }).font(k.ty.text_xsmall_medium).color(theme::ink_on(fill))));
+    }
+    row().w_full().justify_center().py(1.0).child(cell)
 }
 
 fn locked(s: &State, k: &Kit) -> El {
@@ -298,7 +338,7 @@ fn cjk(t: rune::TextStyle) -> rune::TextStyle {
 
 /// The kit with the app's families in every text style (mono stays mono).
 pub fn kit(dark: bool) -> Kit {
-    let mut k = Kit::neutral(dark);
+    let mut k = theme::kit(dark);
     let ty = &mut k.ty;
     for t in [
         &mut ty.ui, &mut ty.ui_medium, &mut ty.ui_compact, &mut ty.small, &mut ty.small_medium, &mut ty.body,
@@ -533,7 +573,7 @@ fn people_dialog(s: &State, k: &Kit) -> Vec<El> {
         let on = p.chosen.contains(&c.key);
         let key = c.key.clone();
         let tick = if on {
-            el().size(20.0, 20.0).radius(10.0).fill(signal_blue()).center().child(icon(&icons::OFFICIAL_TICK, 18.0).color(Color::WHITE))
+            el().size(20.0, 20.0).radius(10.0).fill(accent()).center().child(icon(&icons::OFFICIAL_TICK, 18.0).color(theme::ink_on(accent())))
         } else {
             el().size(20.0, 20.0).radius(10.0).border(1.5, k.c.text_muted)
         };

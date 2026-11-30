@@ -6,7 +6,8 @@ use rune_kit::{Kit, TextArea};
 
 use super::avatar::{avatar, badged, name_color};
 use super::sidebar::status_glyph;
-use super::{TITLEBAR, icons, signal_blue};
+use super::theme::ink_on;
+use super::{TITLEBAR, accent, icons};
 use crate::State;
 use crate::model::{self, Att, AttKind, Msg, Status, ThreadRow};
 
@@ -22,7 +23,7 @@ pub fn conversation(s: &State, k: &Kit) -> El {
     let mut titles = col().gap(1.0).min_w(0.0).child(if t.is_self { super::official_title(title, 15.0) } else { title });
     if let Some((name, _)) = s.typing_in.get(&t.key) {
         let who = if t.is_group { trf!("{name} 正在输入…", "{name} is typing…") } else { tr!("正在输入…", "typing…").to_string() };
-        titles = titles.child(text(who).font(k.ty.text_xsmall).color(signal_blue()).truncate());
+        titles = titles.child(text(who).font(k.ty.text_xsmall).color(accent()).truncate());
     } else if !t.subtitle.is_empty() {
         titles = titles.child(text(t.subtitle.clone()).font(k.ty.text_xsmall).color(k.c.text_muted).truncate());
     }
@@ -93,13 +94,13 @@ pub fn conversation(s: &State, k: &Kit) -> El {
                 };
                 memo(&m.id, (dark, tag(&m.status), new_day, first_of_run, last_of_run, face, ready, busy, scale, reacts, voice, (text_state, flashed, unread, extra_sig, chosen, crate::i18n::en(), s.name_place(&m.sender_aci))), || {
                     let row = message(s, m, is_group, dark, new_day, first_of_run, last_of_run, unread);
-                    let row = if flashed { row.fill(signal_blue().alpha(0.16)) } else { row };
+                    let row = if flashed { row.fill(accent().alpha(0.16)) } else { row };
                     match chosen {
                         Some(on) => {
                             let k = crate::ui::kit(dark);
                             let id = m.id.clone();
                             let tick = if on {
-                                el().size(20.0, 20.0).radius(10.0).fill(signal_blue()).center().child(icon(&icons::OFFICIAL_TICK, 18.0).color(Color::WHITE))
+                                el().size(20.0, 20.0).radius(10.0).fill(accent()).center().child(icon(&icons::OFFICIAL_TICK, 18.0).color(ink_on(accent())))
                             } else {
                                 el().size(20.0, 20.0).radius(10.0).border(1.5, k.c.text_muted)
                             };
@@ -151,8 +152,8 @@ pub fn conversation(s: &State, k: &Kit) -> El {
             .child(icon(&icons::CHEVRON_DOWN, 20.0).color(k.c.text_base));
         if s.unseen_below > 0 {
             jump = jump.child(
-                el().absolute(24.0, -6.0).px(5.0).h(18.0).min_w(18.0).radius(9.0).fill(signal_blue()).center()
-                    .child(text(s.unseen_below.to_string()).font(k.ty.text_xsmall_medium).color(Color::WHITE)),
+                el().absolute(24.0, -6.0).px(5.0).h(18.0).min_w(18.0).radius(9.0).fill(accent()).center()
+                    .child(text(s.unseen_below.to_string()).font(k.ty.text_xsmall_medium).color(ink_on(accent()))),
             );
         }
         pane = pane.child(jump.pin(None, None, Some(20.0), Some(14.0)));
@@ -198,7 +199,7 @@ fn poll_card(s: &State, k: &Kit, m: &Msg, p: &model::Poll, fg: Color) -> El {
         let frac = n as f32 / voters as f32;
         let chosen = mine.contains(&i);
         let tick = if chosen {
-            el().size(18.0, 18.0).radius(9.0).fill(fg).center().child(icon(&icons::OFFICIAL_TICK, 16.0).color(if fg == Color::WHITE { signal_blue() } else { k.c.bg_base }))
+            el().size(18.0, 18.0).radius(9.0).fill(fg).center().child(icon(&icons::OFFICIAL_TICK, 16.0).color(if fg == Color::WHITE { accent() } else { k.c.bg_base }))
         } else {
             el().size(18.0, 18.0).radius(9.0).border(1.5, fg.alpha(0.5))
         };
@@ -276,9 +277,9 @@ fn pin_bar(s: &State, k: &Kit) -> Option<El> {
             tx.scroll_center(target.clone());
             s.pin_index = (s.pin_index + 1) % count.max(1);
         })
-        .child(icon(&icons::PIN, 16.0).color(signal_blue()))
+        .child(icon(&icons::PIN, 16.0).color(accent()))
         .child(col().grow(1.0).min_w(0.0)
-            .child(text(if m.mine { tr!("你", "You").to_string() } else { m.sender.clone() }).font(k.ty.text_xsmall_medium).color(signal_blue()))
+            .child(text(if m.mine { tr!("你", "You").to_string() } else { m.sender.clone() }).font(k.ty.text_xsmall_medium).color(accent()))
             .child(text(preview).font(k.ty.small).color(k.c.text_base).truncate()));
     if count > 1 {
         bar = bar.child(text(format!("{}/{count}", i + 1)).font(k.ty.text_xsmall).color(k.c.text_muted));
@@ -337,8 +338,8 @@ fn intro(s: &State) -> El {
 #[allow(clippy::too_many_arguments)]
 fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_of_run: bool, last_of_run: bool, unread: Option<u32>) -> El {
     let k = crate::ui::kit(dark);
-    let mine_fill = s.selected.as_deref().map_or_else(signal_blue, |key| super::details::bubble(s, key));
-    let (fill, fg) = if m.mine { (mine_fill, Color::WHITE) } else { (k.c.bg_button_neutral, k.c.text_base) };
+    let mine_fill = s.selected.as_deref().map_or_else(super::theme::mine, |key| super::details::bubble(s, key));
+    let (fill, fg) = if m.mine { (mine_fill, super::theme::ink_on(mine_fill)) } else { (k.c.bg_button_neutral, k.c.text_base) };
     if m.notice {
         // Chat events (timer changes) sit centred in the timeline, as in Signal.
         let mut r = col().w_full().px(20.0).pt(8.0).items_center();
@@ -399,7 +400,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
     // The sender's name over the first of their run; a click opens their card, like their face.
     let sender_line = (is_group && !m.mine && first_of_run).then(|| {
         let (aci, name) = (m.sender_aci.clone(), m.sender.clone());
-        text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)).role("button").on_press(move |s: &mut State| s.open_member_card(&aci, &name))
+        sender_name(s, &k, m, dark).role("button").label(name.clone()).on_press(move |s: &mut State| s.open_member_card(&aci, &name))
     });
     let content = if let model::Extra::Poll(p) = &m.extra {
         let mut b = col().w(300.0).px(14.0).py(10.0).gap(8.0).radius(18.0).fill(fill);
@@ -453,20 +454,20 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
             c = col().gap(2.0).items_start();
         }
         if is_group && !m.mine && first_of_run {
-            c = c.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)));
+            c = c.child(sender_name(s, &k, m, dark));
         }
         c.child(text(m.body.trim().to_string()).font(crate::ui::ts(size, 400.0).lh(size * 1.1)).selectable(true)).child(meta_plain())
     } else if only_sticker {
         // Stickers float without a bubble, the time under them.
         let mut c = col().gap(2.0);
         if is_group && !m.mine && first_of_run {
-            c = c.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)));
+            c = c.child(sender_name(s, &k, m, dark));
         }
         c.child(visual(s, &k, &m.atts[0], 140.0, 140.0, None, None)).child(meta_plain())
     } else if m.body.is_empty() && m.atts.len() == 1 && m.atts[0].kind == AttKind::Voice && m.quote.is_none() {
         let mut b = col().w(280.0).px(10.0).py(8.0).gap(2.0).radius(18.0).fill(fill);
         if is_group && !m.mine && first_of_run {
-            b = b.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)).px(2.0));
+            b = b.child(sender_name(s, &k, m, dark).px(2.0));
         }
         b.child(voice_player(s, &k, &m.atts[0], fg, Some(meta)))
     } else if m.atts.iter().any(|a| matches!(a.kind, AttKind::Image | AttKind::Video)) {
@@ -477,7 +478,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         let mut bubble = col().max_w(520.0).min_w(0.0).px(if has_image { 4.0 } else { 12.0 }).py(if has_image { 4.0 } else { 7.0 }).gap(4.0).radius(18.0).fill(fill);
         let inner_px = if has_image { 8.0 } else { 0.0 };
         if is_group && !m.mine && first_of_run {
-            bubble = bubble.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)).px(inner_px));
+            bubble = bubble.child(sender_name(s, &k, m, dark).px(inner_px));
         }
         if let Some(q) = &m.quote {
             bubble = bubble.child(quote_block(s, &k, m, q, fg).mx(inner_px));
@@ -549,6 +550,23 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
 }
 
 /// Right-click a message: its menu (quick reactions over actions) at the pointer.
+/// The sender's name over their run in a group, in their colour, with the label they gave
+/// themselves in this group beside it (Signal's member label), as Signal shows it.
+fn sender_name(s: &State, k: &Kit, m: &Msg, dark: bool) -> El {
+    let color = name_color(s.name_place(&m.sender_aci), dark);
+    let mut line = row().gap(6.0).center_y().min_w(0.0).child(text(m.sender.clone()).font(k.ty.small_medium).color(color).truncate());
+    if let Some(label) = s.member_label(&m.sender_aci) {
+        line = line.child(label_pill(k, label, color));
+    }
+    line
+}
+
+/// A member label: its words in the member's colour on a wash of it.
+pub fn label_pill(k: &Kit, label: &str, color: Color) -> El {
+    row().px(6.0).py(1.0).radius(8.0).fill(color.alpha(0.16)).min_w(0.0)
+        .child(text(label.to_string()).font(k.ty.text_xsmall_medium).color(color).truncate().max_w(220.0))
+}
+
 fn with_menu(content: El, m: &Msg) -> El {
     let id = m.id.clone();
     content.on_secondary_press(move |s: &mut State, press, _: &mut Tx| s.open_msg_menu(&id, press.x, press.y))
@@ -580,7 +598,7 @@ fn reactions(s: &State, k: &Kit, m: &Msg) -> El {
             pill = pill.child(text(n.to_string()).font(k.ty.text_xsmall).color(k.c.text_muted));
         }
         if mine {
-            pill = pill.border(1.5, signal_blue());
+            pill = pill.border(1.5, accent());
         }
         row_ = row_.child(pill);
     }
@@ -598,7 +616,7 @@ fn image_bubble(s: &State, k: &Kit, m: &Msg, show_sender: bool, fill: Color, fg:
     let width = photos.iter().map(|a| visual_size(s, a, MAX_W, MAX_H).0).fold(0.0, f32::max).max(180.0);
     let mut b = col().w(width).radius(18.0).fill(fill).clip_rounded(18.0);
     if show_sender {
-        b = b.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), s.dark.get())).px(12.0).pt(7.0).pb(5.0));
+        b = b.child(sender_name(s, k, m, s.dark.get()).px(12.0).pt(7.0).pb(5.0));
     }
     if let Some(q) = &m.quote {
         b = b.child(quote_block(s, k, m, q, fg).mx(6.0).mt(6.0).mb(4.0));
@@ -645,15 +663,17 @@ fn image_bubble(s: &State, k: &Kit, m: &Msg, show_sender: bool, fill: Color, fg:
 fn quote_block(s: &State, k: &Kit, m: &Msg, q: &model::Quote, fg: Color) -> El {
     let target = format!("{}-{}", q.target_ts, q.target_aci);
     let quoting_me = q.target_aci == s.account.aci;
-    let deep_blue = signal_blue().mix(Color::BLACK, 0.35);
+    let deep = accent().mix(Color::BLACK, 0.35);
+    // On my bubble, `fg` is the ink that reads on it; on an accent fill, the ink for that.
+    let ink = if m.mine { fg } else { ink_on(accent()) };
     let (bar, bg) = match (quoting_me, m.mine) {
-        (true, true) => (Color::WHITE.alpha(0.85), deep_blue),
-        (true, false) => (Color::WHITE.alpha(0.85), signal_blue()),
-        (false, true) => (Color::WHITE.alpha(0.85), Color::BLACK.alpha(0.18)),
-        (false, false) => (signal_blue(), fg.alpha(0.12)),
+        (true, true) => (ink.alpha(0.85), deep),
+        (true, false) => (ink.alpha(0.85), accent()),
+        (false, true) => (ink.alpha(0.85), Color::BLACK.alpha(0.18)),
+        (false, false) => (accent(), fg.alpha(0.12)),
     };
     let words = if q.label { rune::TextStyle { italic: true, ..k.ty.small } } else { k.ty.small };
-    let text_color = if quoting_me || m.mine { Color::WHITE } else { fg };
+    let text_color = if quoting_me || m.mine { ink } else { fg };
     // The thumbnail the quote carries, else the original's photo if it is loaded here.
     let photo = q
         .thumb
@@ -820,7 +840,7 @@ fn voice_player(s: &State, k: &Kit, a: &Att, fg: Color, meta: Option<El>) -> El 
     let button = el().size(36.0, 36.0).radius(18.0).center().fill(fg.alpha(0.92)).role("button")
         .label(if playing { tr!("暂停", "Pause") } else { tr!("播放语音", "Play voice message") }).focusable(true)
         .on_press(move |s: &mut State| s.toggle_voice(&att))
-        .child(rune::icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 16.0).color(if fg == Color::WHITE { signal_blue() } else { k.c.bg_base }));
+        .child(rune::icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 16.0).color(if fg == Color::WHITE { accent() } else { k.c.bg_base }));
     let bars: Vec<f32> = info.map(|i| i.bars.clone()).unwrap_or_else(|| vec![0.15; crate::voice::BARS]);
     let mut wave = row().gap(2.0).items_center().h(30.0).grow(1.0).min_w(0.0);
     for (i, b) in bars.iter().enumerate() {
@@ -937,10 +957,48 @@ fn blocked_bar(k: &Kit, t: &ThreadRow) -> El {
         .child(rune_kit::Button::new(tr!("解除屏蔽", "Unblock")).variant(rune_kit::ButtonVariant::Neutral).on_press(move |s: &mut State| s.set_blocked(&key, false)).build(k))
 }
 
+/// The side of a staged file's square.
+const TILE: f32 = 84.0;
+
+/// Pick files to go with the next send.
+fn choose_files(tx: &mut Tx) {
+    let options = rune::FileDialogOptions { title: tr!("选择要发送的文件", "Choose files to send").into(), ..Default::default() };
+    tx.open_files(options, |s: &mut State, result, _tx| match result {
+        Ok(Some(paths)) => s.stage(&paths),
+        Ok(None) => {}
+        Err(e) => s.notice = Some(trf!("打开文件失败：{e}", "Couldn't open files: {e}")),
+    });
+}
+
+/// A staged file: its picture filling the square, or a file icon and its name; a ✕ in the
+/// corner takes it off.
+fn staged_tile(s: &State, k: &Kit, i: usize, p: &std::path::Path) -> El {
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let face = match s.images.get(&format!("local:{}", p.display())).filter(|i| i.is_ready()) {
+        Some(img) => el().size(TILE, TILE).radius(10.0).clip_rounded(10.0).pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
+        None => col().size(TILE, TILE).radius(10.0).fill(k.c.bg_button_neutral).border(1.0, k.c.border_base).center().gap(6.0).px(8.0)
+            .child(icon(&icons::NOTE, 24.0).color(k.c.text_muted))
+            .child(text(name.clone()).font(k.ty.text_xsmall).color(k.c.text_base).truncate().max_w(TILE - 16.0)),
+    };
+    let remove = trf!("移除 {name}", "Remove {name}");
+    el().size(TILE, TILE).label(name.clone()).help(name)
+        .child(face)
+        .child(
+            el().pin(None, Some(6.0), Some(6.0), None).size(20.0, 20.0).radius(10.0).fill(Color::BLACK.alpha(0.6)).center()
+                .role("button").label(remove.clone()).help(remove).focusable(true)
+                .on_press(move |s: &mut State| {
+                    if i < s.staged.len() {
+                        s.staged.remove(i);
+                    }
+                })
+                .child(icon(&icons::CLOSE, 12.0).color(Color::WHITE)),
+        )
+}
+
 fn send_button(press: fn(&mut State)) -> El {
-    el().size(34.0, 34.0).radius(17.0).fill(signal_blue()).center().role("button").label(tr!("发送", "Send")).focusable(true)
+    el().size(34.0, 34.0).radius(17.0).fill(accent()).center().role("button").label(tr!("发送", "Send")).focusable(true)
         .on_press(press)
-        .child(icon(&icons::SEND, 18.0).color(Color::WHITE))
+        .child(icon(&icons::SEND, 18.0).color(ink_on(accent())))
 }
 
 /// Recording a voice message: cancel, a blinking red dot with the time, the input level
@@ -1001,14 +1059,7 @@ fn composer(s: &State, k: &Kit) -> El {
         .key("composer");
     let pill = row().grow(1.0).min_w(0.0).px(14.0).py(6.0).radius(18.0).fill(k.c.bg_button_neutral).center_y().child(field);
     let emoji = round_button(k, &icons::SMILE, tr!("表情", "Emoji"), s.emoji_open).key(super::picker::ANCHOR).on_press(|s: &mut State| s.toggle_picker());
-    let attach = round_button(k, &icons::PLUS, tr!("发送附件", "Attach"), false).on_press_tx(|_: &mut State, tx: &mut Tx| {
-        let options = rune::FileDialogOptions { title: tr!("选择要发送的文件", "Choose files to send").into(), ..Default::default() };
-        tx.open_files(options, |s: &mut State, result, _tx| match result {
-            Ok(Some(paths)) => s.stage(&paths),
-            Ok(None) => {}
-            Err(e) => s.notice = Some(trf!("打开文件失败：{e}", "Couldn't open files: {e}")),
-        });
-    });
+    let attach = round_button(k, &icons::PLUS, tr!("发送附件", "Attach"), false).on_press_tx(|_: &mut State, tx: &mut Tx| choose_files(tx));
     let mut bar = row().px(12.0).py(12.0).gap(8.0).center_y().child(emoji).child(pill).child(attach);
     if !s.composer.text.trim().is_empty() || !s.staged.is_empty() {
         bar = bar.child(send_button(|s: &mut State| s.send()));
@@ -1028,31 +1079,29 @@ fn composer(s: &State, k: &Kit) -> El {
     }
     let mut out = col();
     if !s.staged.is_empty() {
-        let mut chips = row().mx(16.0).mt(8.0).gap(8.0).flex_wrap();
+        // Signal's staging row: a square per file (a picture fills it), each with its ✕, then
+        // a + to add more.
+        let mut tiles = row().gap(8.0).flex_wrap().grow(1.0).min_w(0.0);
         for (i, p) in s.staged.iter().enumerate() {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let thumb = s.images.get(&format!("local:{}", p.display())).filter(|i| i.is_ready());
-            let mut chip = row().gap(8.0).pl(if thumb.is_some() { 4.0 } else { 10.0 }).pr(4.0).py(4.0).radius(10.0).fill(k.c.bg_base).center_y();
-            if let Some(img) = thumb {
-                chip = chip.child(el().size(44.0, 44.0).radius(8.0).pixels_fit(img.pixels(), rune::SurfaceFit::Fill));
-            }
-            chip = chip
-                .child(text(name).font(k.ty.small).color(k.c.text_base).truncate().max_w(180.0))
-                .child(el().size(22.0, 22.0).radius(11.0).center().hover(k.c.hover).role("button").label(tr!("移除", "Remove")).focusable(true)
-                    .on_press(move |s: &mut State| {
-                        if i < s.staged.len() {
-                            s.staged.remove(i);
-                        }
-                    })
-                    .child(text("✕").font(k.ty.text_xsmall).color(k.c.text_muted)));
-            chips = chips.child(chip);
+            tiles = tiles.child(staged_tile(s, k, i, p));
         }
-        out = out.child(chips);
+        let add = tr!("添加更多文件", "Add more files");
+        tiles = tiles.child(
+            el().size(TILE, TILE).radius(10.0).center().border(1.0, k.c.border_strong).hover(k.c.hover).role("button").label(add).help(add).focusable(true)
+                .on_press_tx(|_: &mut State, tx: &mut Tx| choose_files(tx))
+                .child(icon(&icons::PLUS, 22.0).color(k.c.text_muted)),
+        );
+        // Signal's close button for the whole row: none of them goes.
+        let clear = tr!("全部移除", "Remove all");
+        let close_all = el().key("staged-clear").size(28.0, 28.0).radius(14.0).center().hover(k.c.hover).role("button").label(clear).help(clear).focusable(true)
+            .on_press(|s: &mut State| s.staged.clear())
+            .child(icon(&icons::CLOSE, 16.0).color(k.c.text_muted));
+        out = out.child(row().mx(16.0).mt(10.0).gap(8.0).child(tiles).child(close_all));
     }
     if let Some(e) = &s.editing {
         out = out.child(
             row().mx(16.0).mt(8.0).px(10.0).py(6.0).gap(10.0).radius(10.0).fill(k.c.bg_base).center_y()
-                .child(el().w(3.0).h(32.0).radius(1.5).fill(signal_blue()))
+                .child(el().w(3.0).h(32.0).radius(1.5).fill(accent()))
                 .child(col().grow(1.0).min_w(0.0)
                     .child(text(tr!("编辑消息", "Editing message")).font(k.ty.small_medium).color(k.c.text_base))
                     .child(text(e.body.clone()).font(k.ty.small).color(k.c.text_muted).truncate()))
@@ -1087,7 +1136,7 @@ fn composer(s: &State, k: &Kit) -> El {
         let what = if r.body.is_empty() { r.preview() } else { r.body.clone() };
         out = out.child(
             row().mx(16.0).mt(8.0).px(10.0).py(6.0).gap(10.0).radius(10.0).fill(k.c.bg_base).center_y()
-                .child(el().w(3.0).h(32.0).radius(1.5).fill(signal_blue()))
+                .child(el().w(3.0).h(32.0).radius(1.5).fill(accent()))
                 .child(col().grow(1.0).min_w(0.0)
                     .child(text(trf!("回复 {}", "Replying to {}", r.sender)).font(k.ty.small_medium).color(k.c.text_base))
                     .child(text(what).font(k.ty.small).color(k.c.text_muted).truncate()))
@@ -1110,11 +1159,12 @@ fn body_text(s: &State, m: &Msg, fg: Color, z: f32) -> El {
         return text(m.body.clone()).font(font.italic()).color(fg.alpha(0.7)).wrap_anywhere();
     }
     let mut t = text(m.body.clone()).font(font).color(fg).wrap_anywhere().selectable(true);
-    if m.ranges.is_empty() {
+    let links = model::find_links(&m.body);
+    if m.ranges.is_empty() && links.is_empty() {
         return t;
     }
     let revealed = s.revealed.contains(&m.id);
-    let spans: Vec<Span> = m
+    let mut spans: Vec<Span> = m
         .ranges
         .iter()
         .filter(|r| r.end <= m.body.len() && m.body.is_char_boundary(r.start) && m.body.is_char_boundary(r.end))
@@ -1140,5 +1190,18 @@ fn body_text(s: &State, m: &Msg, fg: Color, z: f32) -> El {
             }
         });
     }
+    // Web addresses: underlined, and opened in the browser when clicked, as in Signal. Not
+    // while a spoiler hides them.
+    let hidden = |r: &std::ops::Range<usize>| !revealed && m.ranges.iter().any(|x| x.kind == K::Spoiler && x.start < r.end && r.start < x.end);
+    let mut linked = false;
+    for (range, url) in links.into_iter().filter(|(r, _)| !hidden(r)) {
+        spans.push(Span::new(range.start, range.end).underline(fg));
+        t = t.link(rune::Link::new(range, url.clone()).href(url));
+        linked = true;
+    }
+    if linked {
+        t = t.on_link(|_: &mut State, url: &str, _: &mut Tx| crate::open_link(url));
+    }
+    spans.sort_by_key(|s| s.start);
     t.spans(spans)
 }

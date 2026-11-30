@@ -4,7 +4,7 @@ use rune::{Color, El, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, Switch, TextInput};
 
 use super::avatar::avatar;
-use super::{TITLEBAR, icons};
+use super::{TITLEBAR, icons, theme};
 use crate::prefs::{Preview, Theme};
 use crate::{SettingsPage, State};
 
@@ -256,22 +256,81 @@ fn notifications(s: &State, k: &Kit, body: El) -> El {
 }
 
 fn appearance(s: &State, k: &Kit, body: El) -> El {
-    let theme = match s.prefs.theme {
+    let mode = match s.prefs.theme {
         Theme::System => 0,
         Theme::Light => 1,
         Theme::Dark => 2,
     };
     const SCALES: [f32; 4] = [0.9, 1.0, 1.15, 1.3];
     let scale = SCALES.iter().position(|v| (*v - s.prefs.text_scale).abs() < 0.01).unwrap_or(1);
+    let dark = s.dark.get();
+    // The themes, four to a row, each as a small sr window in its colours.
+    let mut gallery = col().gap(14.0);
+    for chunk in theme::PRESETS.chunks(4) {
+        let mut line = row().gap(12.0);
+        for p in chunk {
+            line = line.child(theme_card(s, k, p, dark));
+        }
+        gallery = gallery.child(line);
+    }
+    // Accents: the theme's own, then a few picked over it.
+    let current = theme::Theme::from_prefs(&s.prefs);
+    let own = theme::Theme { accent: None, ..current }.accent(dark);
+    let mut swatches = row().gap(10.0).center_y().child(swatch(k, tr!("跟随主题", "The theme's own"), own, None, s.prefs.accent.is_none()));
+    for (zh, en, hex) in theme::ACCENTS {
+        let on = s.prefs.accent.as_deref() == Some(hex);
+        swatches = swatches.child(swatch(k, if crate::i18n::en() { en } else { zh }, rune::color::hex(hex).unwrap_or(own), Some(hex), on));
+    }
     body.child(
         card(k)
-            .child(setting(k, tr!("主题", "Theme"), "", SegmentedControl::new(&[tr!("跟随系统", "System"), tr!("浅色", "Light"), tr!("深色", "Dark")], Some(theme)).fit()
+            .child(setting(k, tr!("明暗", "Light or dark"), "", SegmentedControl::new(&[tr!("跟随系统", "System"), tr!("浅色", "Light"), tr!("深色", "Dark")], Some(mode)).fit()
                 .on_pick(|s: &mut State, i, _: &mut Tx| s.set_prefs(|p| p.theme = [Theme::System, Theme::Light, Theme::Dark][i]))
                 .build(k)))
+            .child(text(tr!("主题", "Theme")).font(k.ty.ui_medium).color(k.c.text_base))
+            .child(gallery)
+            .child(setting(k, tr!("强调色", "Accent colour"), tr!("按钮、链接、未读数和你发出的气泡。", "Buttons, links, unread counts and the bubbles you send."), swatches))
             .child(setting(k, tr!("聊天字号", "Text size"), tr!("消息和会话列表的文字大小。", "Size of messages and the chat list."), SegmentedControl::new(&[tr!("小", "Small"), tr!("标准", "Default"), tr!("大", "Large"), tr!("特大", "Larger")], Some(scale)).fit()
                 .on_pick(|s: &mut State, i, _: &mut Tx| s.set_prefs(|p| p.text_scale = SCALES[i]))
                 .build(k))),
     )
+}
+
+/// A theme as a small sr window in its colours (rail, list, chat with bubbles both ways), its
+/// name under it; a click picks it.
+fn theme_card(s: &State, k: &Kit, p: &'static theme::Preset, dark: bool) -> El {
+    let t = theme::Theme { preset: p.id, ..theme::Theme::from_prefs(&s.prefs) };
+    let pk = t.kit(dark);
+    let (other, mine) = (pk.c.bg_button_neutral, t.mine(dark));
+    let bar = |w: f32| el().w(w).h(4.0).radius(2.0).fill(pk.c.text_muted.alpha(0.6));
+    let bubble = |w: f32, fill: Color, end: bool| {
+        let b = el().w(w).h(9.0).radius(4.5).fill(fill);
+        if end { row().w_full().justify_end().child(b) } else { row().w_full().child(b) }
+    };
+    let window = row().size(136.0, 84.0).radius(10.0).clip_rounded(10.0)
+        .child(el().w(12.0).h_full().fill(pk.c.bg_deep))
+        .child(col().w(40.0).h_full().fill(pk.c.bg_base).px(6.0).pt(12.0).gap(7.0).child(bar(26.0)).child(bar(20.0)).child(bar(24.0)))
+        .child(
+            col().grow(1.0).h_full().fill(pk.c.page).px(7.0).py(9.0).gap(5.0).justify_end()
+                .child(bubble(38.0, other, false))
+                .child(bubble(30.0, mine, true))
+                .child(bubble(44.0, other, false))
+                .child(bubble(24.0, mine, true)),
+        );
+    let on = theme::Theme::from_prefs(&s.prefs).preset == p.id;
+    let name = if crate::i18n::en() { p.en } else { p.zh };
+    let id = p.id;
+    col().gap(6.0).items_center().role("button").label(name).focusable(true)
+        .on_press(move |s: &mut State| s.set_prefs(|prefs| prefs.look = id.into()))
+        .child(el().padding(2.0).radius(12.0).border(2.0, if on { super::accent() } else { Color::TRANSPARENT }).child(window.border(1.0, k.c.border_base)))
+        .child(text(name).font(if on { k.ty.small_medium } else { k.ty.small }).color(if on { k.c.text_base } else { k.c.text_muted }))
+}
+
+/// One accent to pick: a dot in it, ringed when picked. `None` follows the theme.
+fn swatch(k: &Kit, label: &str, color: Color, value: Option<&'static str>, on: bool) -> El {
+    el().size(30.0, 30.0).radius(15.0).center().border(2.0, if on { color } else { Color::TRANSPARENT })
+        .hover(k.c.hover).role("button").label(label.to_string()).help(label.to_string()).focusable(true)
+        .on_press(move |s: &mut State| s.set_prefs(|p| p.accent = value.map(str::to_string)))
+        .child(el().size(22.0, 22.0).radius(11.0).fill(color))
 }
 
 fn chats(s: &State, k: &Kit, body: El) -> El {

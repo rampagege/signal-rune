@@ -105,7 +105,7 @@ pub enum Cmd {
     SaveProfile { given: String, family: String, about: String, emoji: String },
     /// Delete a chat's messages and their cached attachments from this device.
     DeleteThread(String),
-    /// A group's members, for @mentions; answered with `Event::Members`.
+    /// A group's members, for @mentions and their labels; answered with `Event::Members`.
     Members(String),
     /// A chat's whole history (to reach an old search result).
     OpenThreadFull(String),
@@ -177,7 +177,8 @@ pub enum Event {
     GroupChanged(String),
     GroupCreated(String),
     /// A group's members (ACI, name): for @mentions, and their order colours their names.
-    Members { thread: String, members: Vec<(String, String)> },
+    /// (ACI, name) of each member; (ACI, label) of those with a member label.
+    Members { thread: String, members: Vec<(String, String)>, labels: Vec<(String, String)> },
     /// A vote, poll end or admin delete for a message in `thread`.
     Aimed { thread: String, aimed: model::Aimed },
     /// Our profile photo changed here (the new one, or none).
@@ -520,11 +521,16 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 if let Some(Thread::Group(master)) = parse_key(&key)
                     && let Ok(Some(g)) = manager.store().group(master).await
                 {
+                    let mut labels = Vec::new();
                     let members = g.members.iter().map(|m| {
                         let u = ServiceId::Aci(m.aci).raw_uuid();
+                        if let Some(label) = model::member_label(m.label.as_deref(), m.label_emoji.as_deref()) {
+                            labels.push((u.to_string(), label));
+                        }
                         (u.to_string(), names.name(&u))
                     }).collect();
-                    out.send(Event::Members { thread: key, members });
+                    crate::prefs::diag(&format!("members: {} in a group, {} with a label", g.members.len(), labels.len()));
+                    out.send(Event::Members { thread: key, members, labels });
                 }
             }
             Cmd::OpenThreadFull(key) => {
@@ -1395,7 +1401,7 @@ async fn details(manager: &mut Manager<SqliteStore, Registered>, key: &str, name
                         key: thread_key(&Thread::Contact(ServiceId::Aci(m.aci))),
                         name: if me { tr!("您", "You").into() } else { names.name(&uuid) },
                         admin: m.role == presage::libsignal_service::groups_v2::Role::Administrator,
-                        label: m.label.clone().unwrap_or_default(),
+                        label: model::member_label(m.label.as_deref(), m.label_emoji.as_deref()).unwrap_or_default(),
                         me,
                     });
                 }
@@ -1992,10 +1998,29 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: N
 async fn load_names(manager: &Manager<SqliteStore, Registered>) -> Names {
     let mut by_uuid = HashMap::new();
     if let Ok(contacts) = manager.store().contacts().await {
-        for c in contacts.flatten() {
+        let mut rejoined = 0;
+        for mut c in contacts.flatten() {
+            // presage joins a profile's name as "given family"; Signal writes Chinese, Japanese
+            // and Korean names family first, unspaced. A name from elsewhere (the phone's
+            // contacts, a nickname) is left as it is.
+            if let Ok(key) = <[u8; 32]>::try_from(c.profile_key.as_slice())
+                && let Ok(Some(p)) = manager.store().profile(c.uuid, presage::libsignal_service::prelude::ProfileKey::create(key)).await
+                && let Some(n) = p.name
+                && let Some(family) = n.family_name.as_deref().filter(|f| !f.is_empty())
+                && c.name == format!("{} {}", n.given_name, family)
+            {
+                let name = model::combine_names(&n.given_name, family);
+                if name != c.name {
+                    rejoined += 1;
+                    c.name = name;
+                }
+            }
             if !c.name.is_empty() {
                 by_uuid.insert(c.uuid, c.name);
             }
+        }
+        if rejoined > 0 {
+            crate::prefs::diag(&format!("names: {rejoined} profile name(s) written family name first, as Signal does"));
         }
     }
     let mut group_ids = HashMap::new();

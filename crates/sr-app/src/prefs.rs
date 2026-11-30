@@ -40,7 +40,12 @@ pub struct Prefs {
     /// Interface language.
     pub language: Language,
     pub menubar_icon: bool,
+    /// Light or dark (or as the system is).
     pub theme: Theme,
+    /// The theme's id (`ui::theme::PRESETS`).
+    pub look: String,
+    /// An accent picked over the theme's own, `#rrggbb`.
+    pub accent: Option<String>,
     /// Chat text scale: 0.9, 1.0, 1.15, 1.3.
     pub text_scale: f32,
     /// Return inserts a newline and ⌘Return sends.
@@ -102,6 +107,8 @@ impl Default for Prefs {
             language: Language::System,
             menubar_icon: true,
             theme: Theme::System,
+            look: "default".into(),
+            accent: None,
             text_scale: 1.0,
             cmd_enter_sends: false,
             spellcheck: false,
@@ -287,6 +294,10 @@ impl ReceiptsBy {
 /// One line of diagnostics (counts and states only, never content) to ~/Library/Logs/sr/diag.log.
 pub fn diag(line: &str) {
     use std::io::Write as _;
+    // Tests run the same code: they don't write in the person's log.
+    if cfg!(test) {
+        return;
+    }
     let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) else { return };
     let dir = home.join("Library/Logs/sr");
     let _ = std::fs::create_dir_all(&dir);

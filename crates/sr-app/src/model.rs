@@ -628,8 +628,87 @@ impl Msg {
 impl Msg {
     /// Inside a bubble: the clock time.
     pub fn time_label(&self) -> String {
-        local(self.ts).map(|t| t.format("%H:%M").to_string()).unwrap_or_default()
+        message_time(self.ts, now_millis())
     }
+}
+
+/// A message's time, as Signal writes it under the message (`formatTime`): "刚刚" in its first
+/// minute, "N分钟" within the hour, then the clock time.
+pub fn message_time(ts: u64, now: u64) -> String {
+    const MINUTE: u64 = 60_000;
+    match now.saturating_sub(ts) {
+        d if d < MINUTE => tr!("刚刚", "Now").into(),
+        d if d < 60 * MINUTE => trf!("{}分钟", "{}m", d / MINUTE),
+        _ => local(ts).map(|t| t.format("%H:%M").to_string()).unwrap_or_default(),
+    }
+}
+
+/// When the next of these times changes its words ("刚刚" → "1分钟" → … → the clock), if any
+/// of them is within the hour: the earliest next whole minute after one of them.
+pub fn next_time_change(now: u64, stamps: impl IntoIterator<Item = u64>) -> Option<u64> {
+    const MINUTE: u64 = 60_000;
+    stamps
+        .into_iter()
+        .filter(|ts| *ts <= now && now - ts < 60 * MINUTE)
+        .map(|ts| now + MINUTE - (now - ts) % MINUTE)
+        .min()
+}
+
+/// Web addresses in message text, as Signal makes them links: `http://`, `https://` and
+/// `www.` ones (byte range, and the address to open). One ends at a space or a character that
+/// isn't plain ASCII (Chinese text runs straight on), and leaves out the punctuation that
+/// closes a sentence around it.
+pub fn find_links(body: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let bytes = body.as_bytes();
+    let lower = body.to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Addresses start at a character, not inside one (Chinese is several bytes).
+        if !body.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let rest = &lower[i..];
+        let scheme = ["https://", "http://", "www."].into_iter().find(|p| rest.starts_with(p));
+        // A word boundary before it ("awww.x" isn't one).
+        let starts = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'.' || bytes[i - 1] == b'/');
+        let Some(scheme) = scheme.filter(|_| starts) else {
+            i += 1;
+            continue;
+        };
+        let mut end = i;
+        while end < bytes.len() && bytes[end].is_ascii_graphic() && !matches!(bytes[end], b'<' | b'>' | b'"') {
+            end += 1;
+        }
+        // Closing punctuation, and a bracket with no opening one inside.
+        loop {
+            let Some(&last) = bytes[i..end].last() else { break };
+            let open = |o: u8| bytes[i..end].iter().filter(|b| **b == o).count();
+            let unbalanced = match last {
+                b')' => open(b'(') < open(b')'),
+                b']' => open(b'[') < open(b']'),
+                _ => false,
+            };
+            if matches!(last, b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'*' | b'_') || unbalanced {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        let text = &body[i..end];
+        // Something after the scheme, and a dot in a www. host.
+        let host = &text[scheme.len().min(text.len())..];
+        let ok = !host.is_empty() && (scheme != "www." || host.split('/').next().is_some_and(|h| h.contains('.') && !h.ends_with('.')));
+        if ok {
+            let url = if scheme == "www." { format!("https://{text}") } else { text.to_string() };
+            out.push((i..end, url));
+            i = end;
+        } else {
+            i += scheme.len();
+        }
+    }
+    out
 }
 
 fn local(ts: u64) -> Option<chrono::DateTime<chrono::Local>> {
@@ -1273,6 +1352,59 @@ pub struct ChatSync {
     pub whitelisted: bool,
 }
 
+/// A person's name from its two halves, as Signal Desktop writes it (`combineNames`): family
+/// name first and no space when both are all Chinese, Japanese or Korean (閒人 + 老王 →
+/// 閒人老王), else "given family".
+pub fn combine_names(given: &str, family: &str) -> String {
+    let (given, family) = (given.trim(), family.trim());
+    match (given.is_empty(), family.is_empty()) {
+        (true, _) => family.to_string(),
+        (false, true) => given.to_string(),
+        _ if all_cjkv(family) && all_cjkv(given) => format!("{family}{given}"),
+        _ => format!("{given} {family}"),
+    }
+}
+
+/// Every character CJK, kana or hangul (or a space), by Signal Desktop's ranges.
+fn all_cjkv(name: &str) -> bool {
+    name.chars().all(|c| {
+        matches!(c as u32,
+            0x20
+            | 0x1100..=0x11FF // Hangul Jamo
+            | 0x2E80..=0x2EFF // CJK Radicals Supplement
+            | 0x2F00..=0x2FDF // Kangxi Radicals
+            | 0x2FF0..=0x2FFF // Ideographic Description Characters
+            | 0x3000..=0x303F // CJK Symbols and Punctuation
+            | 0x3040..=0x309F // Hiragana
+            | 0x30A0..=0x30FF // Katakana
+            | 0x3130..=0x318F // Hangul Compatibility Jamo
+            | 0x31C0..=0x31EF // CJK Strokes
+            | 0x31F0..=0x31FF // Katakana Phonetic Extensions
+            | 0x3200..=0x32FF // Enclosed CJK Letters and Months
+            | 0x3300..=0x33FF // CJK Compatibility
+            | 0x3400..=0x4DBF // Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xA960..=0xA97F // Hangul Jamo Extended-A
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xD7B0..=0xD7FF // Hangul Jamo Extended-B
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFE30..=0xFE4F // CJK Compatibility Forms
+            | 0x20000..=0x2EBEF // Extensions B to F
+            | 0x2F800..=0x2FA1F // Compatibility Ideographs Supplement
+            | 0x30000..=0x323AF) // Extensions G and H
+    })
+}
+
+/// A group member's label (Signal's per-group tag, set by the member), as Signal shows it:
+/// its emoji, then its words. `None` when it has no words.
+pub fn member_label(words: Option<&str>, emoji: Option<&str>) -> Option<String> {
+    let words = words.map(str::trim).filter(|w| !w.is_empty())?;
+    Some(match emoji.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(e) => format!("{e} {words}"),
+        None => words.to_string(),
+    })
+}
+
 /// One member row on a group's details page.
 #[derive(Clone, Debug)]
 pub struct MemberRow {
@@ -1536,5 +1668,75 @@ mod find_tests {
         assert_eq!(FindBy::username("al.42"), None);
         assert_eq!(FindBy::username("alice.4"), None);
         assert_eq!(FindBy::username("1alice.42"), None);
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn links_are_found_as_signal_finds_them() {
+        let urls = |body: &str| find_links(body).into_iter().map(|(r, u)| (body[r].to_string(), u)).collect::<Vec<_>>();
+        let x = "https://x.com/elonmusk/status/212710878195608791?a=n6stvtr2GBfmgDfRcac&s=46";
+        assert_eq!(urls(x), vec![(x.to_string(), x.to_string())]);
+        // Chinese runs straight on, either side.
+        assert_eq!(urls("路线发群里了：https://example.com/route看看"), vec![("https://example.com/route".into(), "https://example.com/route".into())]);
+        // A sentence's closing punctuation and an unopened bracket stay out; a balanced one stays in.
+        assert_eq!(urls("see https://example.com/a."), vec![("https://example.com/a".into(), "https://example.com/a".into())]);
+        assert_eq!(urls("(https://example.com/a)"), vec![("https://example.com/a".into(), "https://example.com/a".into())]);
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        assert_eq!(urls(wiki), vec![(wiki.into(), wiki.into())]);
+        assert_eq!(urls("go to www.example.com/x, now"), vec![("www.example.com/x".into(), "https://www.example.com/x".into())]);
+        assert_eq!(urls("HTTPS://EXAMPLE.COM"), vec![("HTTPS://EXAMPLE.COM".into(), "HTTPS://EXAMPLE.COM".into())]);
+        // Two in one message.
+        assert_eq!(find_links("a http://a.io b https://b.io").len(), 2);
+        // Not links: a bare scheme, "www." alone, inside a word, other schemes.
+        for none in ["https://", "www.", "awww.example.com", "ftp://example.com", "javascript:alert(1)", "no links here"] {
+            assert!(find_links(none).is_empty(), "{none}");
+        }
+    }
+
+    #[test]
+    fn message_times_read_as_signal_writes_them() {
+        let now = 1_800_000_000_000;
+        assert_eq!(message_time(now - 5_000, now), "刚刚");
+        assert_eq!(message_time(now - 60_000, now), "1分钟");
+        assert_eq!(message_time(now - 59 * 60_000 - 59_000, now), "59分钟");
+        assert!(message_time(now - 60 * 60_000, now).contains(':'));
+        // A clock that runs behind the sender's: still "just now".
+        assert_eq!(message_time(now + 3_000, now), "刚刚");
+    }
+
+    #[test]
+    fn times_change_on_the_minute() {
+        let now = 1_800_000_000_000;
+        // 20 s old: "刚刚" until it is a minute old.
+        assert_eq!(next_time_change(now, [now - 20_000]), Some(now + 40_000));
+        // The soonest of several (1 min 50 s old: "1分钟" for 10 s more); an hour-old one no
+        // longer changes.
+        assert_eq!(next_time_change(now, [now - 20_000, now - 110_000, now - 3_600_000]), Some(now + 10_000));
+        assert_eq!(next_time_change(now, [now - 3_600_000, 0]), None);
+    }
+
+    #[test]
+    fn names_join_as_signal_joins_them() {
+        assert_eq!(combine_names("老王", "閒人"), "閒人老王");
+        assert_eq!(combine_names("三", "张"), "张三");
+        assert_eq!(combine_names("太郎", "山田"), "山田太郎");
+        assert_eq!(combine_names("민준", "김"), "김민준");
+        assert_eq!(combine_names("Alice", "Wang"), "Alice Wang");
+        // Mixed scripts: as written, with a space.
+        assert_eq!(combine_names("Alice", "王"), "Alice 王");
+        assert_eq!(combine_names("老王", ""), "老王");
+        assert_eq!(combine_names("", "閒人"), "閒人");
+    }
+
+    #[test]
+    fn labels_read_as_signal_shows_them() {
+        assert_eq!(member_label(Some("每年長長一毫米"), Some("🥾")).as_deref(), Some("🥾 每年長長一毫米"));
+        assert_eq!(member_label(Some(" 领队 "), None).as_deref(), Some("领队"));
+        assert_eq!(member_label(Some(""), Some("🥾")), None);
+        assert_eq!(member_label(None, None), None);
     }
 }

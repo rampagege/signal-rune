@@ -7,6 +7,8 @@
 mod i18n;
 mod mem;
 #[cfg(test)]
+mod list_tests;
+#[cfg(test)]
 mod mem_tests;
 mod backend;
 mod cache;
@@ -295,6 +297,10 @@ pub struct State {
     pub info: Option<(String, HashMap<String, u8>)>,
     /// Group members (ACI, name) by thread key, for @mentions.
     pub members: HashMap<String, Vec<(String, String)>>,
+    /// Group → member ACI → the label they gave themselves there (Signal's member label).
+    pub labels: HashMap<String, HashMap<String, String>>,
+    /// When a time on screen next changes its words ("刚刚" → "1分钟"): redraw then.
+    pub clock_due: Option<u64>,
     /// The view-once message open in the viewer (closing it uses it up), or waiting to open.
     viewing_once: Option<String>,
     open_once_after: Option<String>,
@@ -539,6 +545,8 @@ impl Default for State {
             save_after: None,
             info: None,
             members: HashMap::new(),
+            labels: HashMap::new(),
+            clock_due: None,
             viewing_once: None,
             open_once_after: None,
             pin_index: 0,
@@ -631,7 +639,7 @@ impl Default for State {
             voice_tx,
             voice_rx,
             waker: None,
-            status: tr!("启动中…", "Starting…").into(),
+            status: starting_status().into(),
             notice: None,
             settings_menu: true,
             list_over_chat: false,
@@ -695,6 +703,9 @@ impl State {
     }
 
     pub fn select(&mut self, key: &str) {
+        // In a one-column window the chat takes the list's place: also when it is the chat
+        // that was open before the list came out (going back to it is a click on it).
+        self.list_over_chat = false;
         if self.selected.as_deref() == Some(key) {
             return;
         }
@@ -702,8 +713,6 @@ impl State {
         if let Some(old) = self.selected.clone() {
             self.stash_draft(&old);
         }
-        // In a one-column window the chat takes the list's place.
-        self.list_over_chat = false;
         // The group's name colours from the members last known; the list is asked for again below.
         self.name_places = self.members.get(key).map(|m| ui::member_colors(m.iter().map(|(aci, _)| aci))).unwrap_or_default();
         self.composer = composer_edit(self.drafts.get(key).cloned().unwrap_or_default());
@@ -832,6 +841,15 @@ impl State {
     }
 
     /// Whether the window is too narrow for the list beside the chat.
+    /// What shows beside the chat list's title: as in Signal, nothing while connected or still
+    /// starting up; the status while something is wrong (disconnected, can't connect), or a
+    /// first link's progress.
+    pub fn conn_warning(&self) -> Option<&str> {
+        let s = self.status.as_str();
+        let fine = s.is_empty() || s == starting_status() || s.starts_with("在线") || s.starts_with("Online");
+        (!fine).then_some(s)
+    }
+
     pub fn one_column(&self) -> bool {
         self.window_size.get().0 < ONE_COLUMN_UNDER
     }
@@ -922,6 +940,11 @@ impl State {
     /// A sender's place in the open group's name colours (the first for someone not in it).
     pub fn name_place(&self, aci: &str) -> usize {
         self.name_places.get(aci).copied().unwrap_or(0)
+    }
+
+    /// The label a member of the open group gave themselves there.
+    pub fn member_label(&self, aci: &str) -> Option<&str> {
+        self.labels.get(self.selected.as_deref()?)?.get(aci).map(String::as_str)
     }
 
     // ---------- calls ----------
@@ -2044,7 +2067,15 @@ impl State {
     pub fn restart_to_update(&mut self) {
         let UpdateState::Ready { app, .. } = &self.update else { return };
         match update::install_after_quit(app) {
-            Ok(()) => self.quit_requested = true,
+            Ok(()) => {
+                // The Keychain needn't ask the new version: this one hands it the secrets
+                // (the swap waits for this process to quit).
+                match secrets::hand_over(&app.join("Contents/MacOS/sr")) {
+                    Ok(()) => prefs::diag("secrets: handed to the new version"),
+                    Err(e) => prefs::diag(&format!("secrets: not handed to the new version ({e}): the Keychain asks once")),
+                }
+                self.quit_requested = true;
+            }
             Err(e) => self.update = UpdateState::Failed(format!("{e:#}")),
         }
     }
@@ -3357,10 +3388,11 @@ impl State {
                     }
                 }
             }
-            Event::Members { thread, members } => {
+            Event::Members { thread, members, labels } => {
                 if self.selected.as_deref() == Some(thread.as_str()) {
                     self.name_places = ui::member_colors(members.iter().map(|(aci, _)| aci));
                 }
+                self.labels.insert(thread.clone(), labels.into_iter().collect());
                 self.members.insert(thread, members);
             }
             Event::Aimed { thread, aimed } => {
@@ -3948,8 +3980,13 @@ fn setup(s: &mut State, waker: Waker) {
     // Headless snapshots (`--snap --scene demo`) use fixture data and never touch the store.
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
     s.waker = Some(waker.clone());
-    voice::clear_temp();
-    let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sr-paste"));
+    if rune::tooling::headless_run().is_none() {
+        // The app's own leftovers from its last run: decrypted media, pasted pictures. Only the
+        // app: a headless run (snapshots, the release checks) shares the temporary folder with
+        // a running sr, and would take a picture pasted there but not yet sent.
+        voice::clear_temp();
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("sr-paste"));
+    }
     if rune::tooling::headless_run().is_some() {
         // The app icon (scripts/bundle.sh snapshots the `icon` scene at 512 pt × 2).
         if s.icon_mode
@@ -3991,7 +4028,7 @@ fn setup(s: &mut State, waker: Waker) {
             let img = cache.load(include_bytes!("../assets/demo-badge.png").to_vec());
             let badge = ui::Badge { name: "示例徽章".into(), dark: img.clone(), light: img };
             s.badges.insert("c:a".into(), badge.clone());
-            s.badges.insert("c:aci-Alice 王".into(), badge);
+            s.badges.insert("c:aci-Alice Wang".into(), badge);
         }
         return;
     }
@@ -4047,8 +4084,9 @@ fn on_focus(s: &mut State, focused: bool, tx: &mut Tx) {
 /// Fictional data for headless layout checks.
 fn demo(s: &mut State) {
     // The demo group's six members; in ACI order Bob is the fourth (Signal's orange-red).
-    s.members.insert("g:1".into(), ["aci-A1", "aci-A2", "aci-Alice 王", "aci-Bob", "aci-Carol", "me"].iter().map(|aci| (aci.to_string(), aci.to_string())).collect());
+    s.members.insert("g:1".into(), ["aci-A1", "aci-A2", "aci-Alice Wang", "aci-Bob", "aci-Carol", "me"].iter().map(|aci| (aci.to_string(), aci.to_string())).collect());
     s.name_places = ui::member_colors(s.members["g:1"].iter().map(|(aci, _)| aci));
+    s.labels.insert("g:1".into(), [("aci-Bob".to_string(), "🥾 Trail lead".to_string())].into_iter().collect());
     let now = model::now_millis();
     let min = 60_000;
     let row = |key: &str, title: &str, is_group: bool, is_self: bool, ago: u64, preview: &str, mine: bool, status: Status, unread: u32| ThreadRow {
@@ -4056,7 +4094,7 @@ fn demo(s: &mut State) {
         title: title.into(),
         is_group,
         is_self,
-        subtitle: if is_self { "官方聊天号".into() } else if is_group { "6 位成员".into() } else { String::new() },
+        subtitle: if is_self { tr!("官方聊天号", "Official chat").into() } else if is_group { tr!("6 位成员", "6 members").into() } else { String::new() },
         last_ts: now - ago,
         preview: preview.into(),
         last_mine: mine,
@@ -4065,11 +4103,11 @@ fn demo(s: &mut State) {
         left: false,
     };
     s.screen = Screen::Main;
-    s.status = "在线 · 已同步".into();
+    s.status = tr!("在线 · 已同步", "Online · synced").into();
     s.threads = vec![
-        row("c:a", "Alice 王", false, false, 43 * min, "晚上一起吃饭吗", false, Status::Received, 2),
-        row("c:me", "备忘录", false, true, 90 * min, "你好 from Rune 🎉", true, Status::Read, 0),
-        row("g:1", "周末徒步群", true, false, 5 * 60 * min, "这太长了 上次看了 看不下去", true, Status::Delivered, 0),
+        row("c:a", "Alice Wang", false, false, 43 * min, "Dinner tonight?", false, Status::Received, 2),
+        row("c:me", tr!("备忘录", "Note to Self"), false, true, 90 * min, "Hello from Rune 🎉", true, Status::Read, 0),
+        row("g:1", "Weekend Hikers", true, false, 5 * 60 * min, "Too long, I gave up last time", true, Status::Delivered, 0),
         row("c:b", "Bob", false, false, 3 * 24 * 60 * min, "OK", false, Status::Received, 0),
     ];
     s.selected = Some("g:1".into());
@@ -4092,20 +4130,20 @@ fn demo(s: &mut State) {
         deleted: false, extra: model::Extra::None,
     };
     s.msgs = vec![
-        msg(1, 26 * 60 * min, "Alice 王", false, "周六去爬山吗？天气预报说是晴天 ☀️", Status::Received),
-        msg(2, 26 * 60 * min - min, "Alice 王", false, "早上八点地铁站集合", Status::Received),
-        msg(3, 25 * 60 * min, "我", true, "好啊，我带水和零食", Status::Read),
-        msg(4, 6 * 60 * min, "Bob", false, "我可能晚到半小时，你们先走。路线发群里了：https://example.com/route/very/long/link/that/should/wrap", Status::Received),
-        msg(5, 5 * 60 * min, "我", true, "这太长了 上次看了 看不下去", Status::Delivered),
-        msg(6, 2 * min, "我", true, "发送中的消息", Status::Sending),
-        msg(7, min, "我", true, "已发送", Status::Sent),
-        msg(8, min / 2, "我", true, "😅", Status::Read),
+        msg(1, 26 * 60 * min, "Alice Wang", false, "Hiking on Saturday? The forecast says sunny ☀️", Status::Received),
+        msg(2, 26 * 60 * min - min, "Alice Wang", false, "Meet at the subway station at 8", Status::Received),
+        msg(3, 25 * 60 * min, tr!("我", "Me"), true, "Sure, I'll bring water and snacks", Status::Read),
+        msg(4, 6 * 60 * min, "Bob", false, "I might be half an hour late, go ahead without me. The route is here: https://example.com/route/very/long/link/that/should/wrap", Status::Received),
+        msg(5, 5 * 60 * min, tr!("我", "Me"), true, "Too long, I gave up last time", Status::Delivered),
+        msg(6, 2 * min, tr!("我", "Me"), true, "On its way", Status::Sending),
+        msg(7, min, tr!("我", "Me"), true, "Sent", Status::Sent),
+        msg(8, min / 2, tr!("我", "Me"), true, "😅", Status::Read),
         msg(9, min / 3, "Bob", false, "😀👍", Status::Received),
     ];
     let mut sticker = Att::from_path(std::path::Path::new("/demo/sticker.webp"), 30_000);
     sticker.kind = model::AttKind::Sticker;
     let photo = Att { dims: Some((1600, 1200)), ..Att::from_path(std::path::Path::new("/demo/photo.jpg"), 820_000) };
-    let file = Att::from_path(std::path::Path::new("/demo/行程安排.pdf"), 245_000);
+    let file = Att::from_path(std::path::Path::new("/demo/Itinerary.pdf"), 245_000);
     let voice = Att { kind: model::AttKind::Voice, ..Att::from_path(std::path::Path::new("/demo/voice.m4a"), 48_000) };
     let with = |i: u32, mine: bool, sender: &str, body: &str, atts: Vec<Att>| Msg {
         id: format!("a{i}"),
@@ -4126,11 +4164,11 @@ fn demo(s: &mut State) {
         deleted: false, extra: model::Extra::None,
     };
     s.msgs.extend([
-        with(1, false, "Alice 王", "", vec![sticker]),
-        with(2, false, "Bob", "山顶的风景", vec![photo]),
-        with(3, true, "我", "", vec![file]),
-        with(4, false, "Alice 王", "", vec![voice]),
-        with(5, true, "我", "", vec![Att { kind: model::AttKind::Voice, ..Att::from_path(std::path::Path::new("/demo/voice.m4a"), 48_000) }]),
+        with(1, false, "Alice Wang", "", vec![sticker]),
+        with(2, false, "Bob", "View from the top", vec![photo]),
+        with(3, true, tr!("我", "Me"), "", vec![file]),
+        with(4, false, "Alice Wang", "", vec![voice]),
+        with(5, true, tr!("我", "Me"), "", vec![Att { kind: model::AttKind::Voice, ..Att::from_path(std::path::Path::new("/demo/voice.m4a"), 48_000) }]),
     ]);
     s.msgs.sort_by_key(|m| m.ts);
     s.voice.insert(
@@ -4140,28 +4178,40 @@ fn demo(s: &mut State) {
     s.account.aci = "me".into();
     if let Some(m) = s.msgs.iter_mut().find(|m| m.id == "m3") {
         m.reactions = vec![
-            model::Reaction { emoji: "👍".into(), reactor_aci: "a".into(), reactor: "Alice 王".into() },
+            model::Reaction { emoji: "👍".into(), reactor_aci: "a".into(), reactor: "Alice Wang".into() },
             model::Reaction { emoji: "👍".into(), reactor_aci: "b".into(), reactor: "Bob".into() },
-            model::Reaction { emoji: "❤️".into(), reactor_aci: "me".into(), reactor: "我".into() },
+            model::Reaction { emoji: "❤️".into(), reactor_aci: "me".into(), reactor: tr!("我", "Me").into() },
         ];
     }
     if let Some(m) = s.msgs.iter_mut().find(|m| m.id == "m5") {
-        m.quote = Some(model::Quote { target_ts: 0, target_aci: String::new(), author: "Bob".into(), text: "我可能晚到半小时，你们先走。路线发群里了".into(), label: false, thumb: None });
+        m.quote = Some(model::Quote { target_ts: 0, target_aci: String::new(), author: "Bob".into(), text: "I might be half an hour late, go ahead without me".into(), label: false, thumb: None });
     }
     if let Some(m) = s.msgs.iter_mut().find(|m| m.id == "m3") {
-        m.quote = Some(model::Quote { target_ts: 0, target_aci: "me".into(), author: "您".into(), text: "图片".into(), label: true, thumb: None });
+        m.quote = Some(model::Quote { target_ts: 0, target_aci: "me".into(), author: tr!("您", "You").into(), text: tr!("图片", "Photo").into(), label: true, thumb: None });
     }
     if let Some(m) = s.msgs.iter_mut().find(|m| m.id == "m4") {
         m.preview = Some(model::LinkPreview {
             url: "https://www.example.com/route/very/long/link".into(),
-            title: "周六徒步路线：东灵山北坡环线（约 14 公里）".into(),
-            description: "海拔爬升 900 米，全程约 6 小时。建议早上 8 点前出发，带足饮用水，山顶风大注意保暖。".into(),
+            title: "Saturday hike: the North Ridge loop (about 14 km)".into(),
+            description: "900 m of climbing, about 6 hours. Start before 8 am, bring plenty of water, and a warm layer for the windy top.".into(),
             image: None,
         });
     }
     s.replying = s.msgs.iter().find(|m| m.id == "m4").cloned();
     s.emoji_open = false;
-    s.composer = composer_edit("打字中…");
+    s.composer = composer_edit("See you at 8");
+    // Snapshots in a theme: SR_LOOK=<id>, SR_ACCENT=#rrggbb, SR_MODE=light|dark.
+    match std::env::var("SR_MODE").as_deref() {
+        Ok("light") => s.prefs.theme = prefs::Theme::Light,
+        Ok("dark") => s.prefs.theme = prefs::Theme::Dark,
+        _ => {}
+    }
+    if let Ok(look) = std::env::var("SR_LOOK") {
+        s.prefs.look = look;
+    }
+    if let Ok(accent) = std::env::var("SR_ACCENT") {
+        s.prefs.accent = Some(accent);
+    }
 }
 
 fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
@@ -4351,7 +4401,15 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(SETTLE - at.elapsed());
         }
     }
-    let mut changed = !ready.is_empty() || avatar_landed || preview_changed || zoom_moved || expired_now || recording || changed_view || call_moved;
+    // Times within the hour read "刚刚", "N分钟": redraw as they change.
+    let now_ms = model::now_millis();
+    let ticked = s.clock_due.is_some_and(|due| now_ms >= due);
+    let stamps = s.threads.iter().map(|t| t.last_ts).chain(s.msgs.iter().rev().map(|m| m.ts).take_while(|ts| now_ms.saturating_sub(*ts) < 3_600_000));
+    s.clock_due = model::next_time_change(now_ms, stamps);
+    if let Some(due) = s.clock_due {
+        tx.wake_after(std::time::Duration::from_millis(due - now_ms + 50));
+    }
+    let mut changed = !ready.is_empty() || avatar_landed || preview_changed || zoom_moved || expired_now || recording || changed_view || call_moved || ticked;
     for k in ready {
         s.awaiting_size.remove(&k);
     }
@@ -4380,6 +4438,19 @@ fn open_bytes(key: &str, name: Option<&str>, mime: &str, bytes: &[u8]) {
     }
 }
 
+/// The status before the backend's first word (shown in Settings, not as a warning).
+pub fn starting_status() -> &'static str {
+    tr!("启动中…", "Starting…")
+}
+
+/// Open a web address from a message in the browser: http and https only.
+pub fn open_link(url: &str) {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("https://") || lower.starts_with("http://") {
+        let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+    }
+}
+
 fn main() {
     // Release tooling (scripts/release.sh): `--release-keygen` makes the update signing key once,
     // `--release-sign <zip>` signs a release.
@@ -4389,6 +4460,14 @@ fn main() {
         (Some("--release-sign"), Some(file)) => Some(update::release::sign(std::path::Path::new(file))),
         // The call helper beside this program: two of them call each other (no Signal, no microphone).
         (Some("--call-selftest"), _) => Some(call::selftest().map(|line| println!("{line}")).map_err(|e| anyhow::anyhow!("call-selftest: {e}"))),
+        // An update the Keychain needn't ask about (see `secrets`): the build that is leaving
+        // gives the secrets to the one at this path, which is started to take them.
+        (Some(secrets::HAND_OVER), Some(exe)) => Some(secrets::hand_over(std::path::Path::new(exe)).map(|()| println!("secrets handed over")).map_err(|e| anyhow::anyhow!("secrets not handed over: {e}"))),
+        (Some(secrets::ADOPT), _) => Some(secrets::adopt().map(|()| println!("adopted")).map_err(|e| anyhow::anyhow!("secrets not taken: {e}"))),
+        #[cfg(debug_assertions)]
+        (Some("--secrets-seed"), _) => Some(secrets::seed().map(|()| println!("seeded")).map_err(|e| anyhow::anyhow!("secrets: {e}"))),
+        #[cfg(debug_assertions)]
+        (Some("--secrets-check"), _) => Some(secrets::check().map(|line| println!("secrets: {line}")).map_err(|e| anyhow::anyhow!("secrets: {e}"))),
         // Fetch, check and unpack the latest release (whatever its version), without installing.
         (Some("--update-selftest"), _) => Some((|| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -4435,6 +4514,25 @@ fn main() {
                 s.settings_open = true;
                 s.account = Account { device_id: 5, number: "+15550100123".into(), aci: "12345678-aaaa-bbbb-cccc-1234567890ab".into() };
             }),
+            ("staged", |s| {
+                // A pasted photo and a file waiting to go, with the + to add more.
+                demo(s);
+                s.replying = None;
+                let dir = std::env::temp_dir().join("sr-staged-scene");
+                let _ = std::fs::create_dir_all(&dir);
+                let photo = dir.join("Pasted image-171813193.png");
+                let img = image::RgbaImage::from_fn(240, 160, |x, y| image::Rgba([(x / 2) as u8 + 60, (y * 3 / 2) as u8, 140, 255]));
+                let _ = img.save(&photo);
+                let doc = dir.join("Itinerary.pdf");
+                let _ = std::fs::write(&doc, b"%PDF-1.4");
+                s.stage(&[photo, doc]);
+                s.composer = composer_edit("Guess the price");
+            }),
+            ("settings-appearance", |s| {
+                demo(s);
+                s.settings_open = true;
+                s.settings_page = SettingsPage::Appearance;
+            }),
             ("settings-privacy", |s| {
                 demo(s);
                 s.settings_open = true;
@@ -4476,11 +4574,11 @@ fn main() {
                 let member = |key: &str, name: &str, admin: bool, label: &str, me: bool| model::MemberRow { key: key.into(), name: name.into(), admin, label: label.into(), me };
                 s.details = Some(model::Details {
                     key: key.clone(),
-                    description: "周末一起爬山，路线和集合时间都发在这里".into(),
+                    description: "Weekend climbs. Routes and meeting times go here.".into(),
                     members: vec![
                         member("me", "您", false, "", true),
-                        member("c:a", "Alice 王", true, "", false),
-                        member("c:aci-Alice 王", "Bob", false, "每年長長一毫米", false),
+                        member("c:a", "Alice Wang", true, "", false),
+                        member("c:aci-Alice Wang", "Bob", false, "🥾 Trail lead", false),
                         member("c:x1", "Carol", false, "", false),
                         member("c:x2", "Dave", false, "", false),
                         member("c:x3", "Erin", false, "", false),
@@ -4559,7 +4657,7 @@ fn main() {
                     }
                     "people" => {
                         s.contacts = vec![
-                            model::ContactRow { key: "c:a".into(), title: "Alice 王".into(), about: String::new() },
+                            model::ContactRow { key: "c:a".into(), title: "Alice Wang".into(), about: String::new() },
                             model::ContactRow { key: "c:b".into(), title: "Bob".into(), about: String::new() },
                             model::ContactRow { key: "c:c".into(), title: "Carol".into(), about: String::new() },
                         ];
@@ -4577,7 +4675,7 @@ fn main() {
                     }
                     "newchat" | "newchat-q" | "newchat-phone" => {
                         s.contacts = vec![
-                            model::ContactRow { key: "c:a".into(), title: "Alice 王".into(), about: "🏸 周末打球".into() },
+                            model::ContactRow { key: "c:a".into(), title: "Alice Wang".into(), about: "🏸 周末打球".into() },
                             model::ContactRow { key: "c:b".into(), title: "Bob".into(), about: String::new() },
                             model::ContactRow { key: "c:c".into(), title: "Carol".into(), about: "在山里，回复慢".into() },
                         ];
@@ -4661,7 +4759,7 @@ fn main() {
                     key: "c:a".into(),
                     about: "🏔 周末在山里".into(),
                     safety: Some("05812 33490 18273 66410 92837 41029 38475 61023 88471 20394 57610 33829".into()),
-                    common_groups: vec![("g:demo".into(), "周末徒步群".into())],
+                    common_groups: vec![("g:demo".into(), "Weekend Hikers".into())],
                     ..Default::default()
                 });
                 if std::env::var("SR_DETAILS_PAGE").as_deref() == Ok("safety") {
@@ -4754,12 +4852,12 @@ fn main() {
                 s.hits_query = "路线".into();
                 s.hits = vec![
                     model::SearchHit { thread: t.clone(), id: "x1".into(), ts: model::now_millis() - 3_600_000, sender: "Bob".into(), sender_aci: "b".into(), mine: false, body: "我可能晚到半小时，你们先走。路线发群里了：https://example.com/route".into() },
-                    model::SearchHit { thread: a, id: "x2".into(), ts: model::now_millis() - 86_400_000 * 3, sender: "Alice 王".into(), sender_aci: String::new(), mine: true, body: "上次那条徒步路线挺好的，周末再走一次？".into() },
+                    model::SearchHit { thread: a, id: "x2".into(), ts: model::now_millis() - 86_400_000 * 3, sender: "Alice Wang".into(), sender_aci: String::new(), mine: true, body: "上次那条徒步路线挺好的，周末再走一次？".into() },
                 ];
                 if std::env::var("SR_SEARCH_IN").is_ok() {
                     s.search_in = Some(t);
                     s.hits.truncate(1);
-                    if let Some(m) = s.msgs.iter().find(|m| m.body.contains("路线发群里")) {
+                    if let Some(m) = s.msgs.iter().find(|m| m.id == "m4") {
                         s.flash = Some((m.id.clone(), std::time::Instant::now()));
                         s.hits[0].id = m.id.clone();
                     }
@@ -4790,7 +4888,7 @@ fn main() {
                 if std::env::var("SR_ARCHIVED").is_ok() {
                     s.show_archived = true;
                 }
-                if let Some(m) = s.msgs.iter().find(|m| m.body.contains("路线发群里")) {
+                if let Some(m) = s.msgs.iter().find(|m| m.id == "m4") {
                     s.unread_from = Some((m.id.clone(), 3));
                 }
             }),
@@ -4834,13 +4932,13 @@ fn main() {
                 let now = model::now_millis();
                 let base = |id: &str, mine: bool, sender: &str, aci: &str, body: &str, extra: model::Extra, notice: bool| Msg { id: id.into(), ts: now, sender: sender.into(), sender_aci: aci.into(), mine, body: body.into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Read, expire_secs: 0, notice, ranges: Vec::new(), edited: false, deleted: false, extra };
                 use model::{Extra, NoticeKind as N};
-                s.msgs.retain(|m| m.body.contains("路线发群里"));
+                s.msgs.retain(|m| m.id == "m4");
                 if let Some(m) = s.msgs.first_mut() {
                     m.sender_aci = "b".into();
                     m.id = format!("{}-b", m.ts);
                 }
                 let pinned_id = s.msgs.first().map(|m| (m.ts, m.sender_aci.clone()));
-                s.msgs.push(base("n-g", false, "Bob", "b", "Bob添加了Carol；Bob将群名改为“周末徒步群”", Extra::Notice(N::Group), true));
+                s.msgs.push(base("n-g", false, "Bob", "b", "Bob添加了Carol；Bob将群名改为“Weekend Hikers”", Extra::Notice(N::Group), true));
                 s.msgs.push(base("n-c", false, "Bob", "b", "未接语音来电", Extra::Notice(N::MissedCall), true));
                 s.msgs.push(model::key_change_line("Bob", "b", model::now_millis()));
                 if let Some((ts, aci)) = pinned_id {

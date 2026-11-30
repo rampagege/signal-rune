@@ -4,7 +4,7 @@ use rune::{Color, El, GrowthSpec, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Kit, TextInput};
 
 use super::avatar::{avatar, badged};
-use super::{TITLEBAR, icons, signal_blue};
+use super::{TITLEBAR, accent, icons};
 use crate::model::{self, FindBy, Status};
 use crate::{NewChat, NewChatPage, State};
 
@@ -19,6 +19,21 @@ pub enum Item {
     Archived(usize),
 }
 
+/// The chats as the list has them with nothing searched (indices into `State::threads`): the
+/// phone's pinned ones first, in its order, then everything by time; none archived; a folder
+/// tab narrowing them by its rules.
+pub fn chats(s: &State) -> Vec<usize> {
+    let pinned = s.pinned_keys();
+    let folder = s.folder.and_then(|i| s.folders.get(i));
+    let fits = |i: &usize| {
+        let t = &s.threads[*i];
+        !s.is_archived(t) && folder.is_none_or(|f| f.holds(&t.key, t.is_group, t.unread > 0, s.is_muted(&t.key)))
+    };
+    let mut out: Vec<usize> = pinned.iter().filter_map(|k| s.threads.iter().position(|t| t.key == *k)).filter(fits).collect();
+    out.extend((0..s.threads.len()).filter(|i| !pinned.contains(&s.threads[*i].key) && fits(i)));
+    out
+}
+
 pub fn items(s: &State) -> Vec<Item> {
     let q = s.search.text.trim().to_lowercase();
     if s.search_in.is_some() {
@@ -29,19 +44,10 @@ pub fn items(s: &State) -> Vec<Item> {
         if s.show_archived {
             return (0..s.threads.len()).filter(|i| s.is_archived(&s.threads[*i])).map(Item::Thread).collect();
         }
-        // The phone's pinned chats first, in its order, then everything by time; the archive
-        // at the foot, as in Signal.
-        let pinned = s.pinned_keys();
-        // A folder tab narrows the list by its rules.
-        let folder = s.folder.and_then(|i| s.folders.get(i));
-        let fits = |i: &usize| {
-            let t = &s.threads[*i];
-            !s.is_archived(t) && folder.is_none_or(|f| f.holds(&t.key, t.is_group, t.unread > 0, s.is_muted(&t.key)))
-        };
-        let mut out: Vec<Item> = pinned.iter().filter_map(|k| s.threads.iter().position(|t| t.key == *k)).filter(fits).map(Item::Thread).collect();
-        out.extend((0..s.threads.len()).filter(|i| !pinned.contains(&s.threads[*i].key) && fits(i)).map(Item::Thread));
+        // The chats, and the archive at the foot, as in Signal.
+        let mut out: Vec<Item> = chats(s).into_iter().map(Item::Thread).collect();
         let archived = s.threads.iter().filter(|t| s.is_archived(t)).count();
-        if archived > 0 && folder.is_none() {
+        if archived > 0 && s.folder.and_then(|i| s.folders.get(i)).is_none() {
             out.push(Item::Archived(archived));
         }
         return out;
@@ -104,8 +110,8 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
     if let Some(n) = &s.new_chat {
         return new_chat(s, n, k);
     }
-    // Like Signal: nothing next to the title while connected; a warning while not.
-    let offline = !s.status.is_empty() && !(s.status.starts_with("在线") || s.status.starts_with("Online"));
+    // Like Signal: nothing next to the title while connected or starting; a warning while not.
+    let warning = s.conn_warning();
     let header = row().h(TITLEBAR).px(20.0).gap(8.0).center_y().window_drag();
     let header = if s.show_archived {
         header.pl(10.0)
@@ -117,10 +123,9 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         header.child(text(tr!("聊天", "Chats")).font(crate::ui::ts(17.0, 700.0)).color(k.c.text_base))
     };
     let header = header
-        .child(if offline {
-            text(s.status.clone()).font(k.ty.text_xsmall).color(k.c.warning.fg).truncate().grow(1.0).min_w(0.0)
-        } else {
-            el().grow(1.0)
+        .child(match warning {
+            Some(w) => text(w.to_string()).font(k.ty.text_xsmall).color(k.c.warning.fg).truncate().grow(1.0).min_w(0.0),
+            None => el().grow(1.0),
         })
         .child(hide_button(s, k))
         .child(
@@ -206,11 +211,11 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
     // A downloaded update waits for a restart, as Signal Desktop's banner says.
     if let crate::UpdateState::Ready { version, .. } = &s.update {
         side = side.child(
-            row().mx(10.0).mb(10.0).px(12.0).py(8.0).gap(8.0).radius(10.0).fill(signal_blue()).center_y()
-                .child(text(trf!("新版本 {version} 已就绪", "Version {version} is ready")).font(k.ty.small_medium).color(Color::WHITE).grow(1.0).min_w(0.0))
-                .child(row().px(10.0).py(4.0).radius(8.0).fill(Color::WHITE.alpha(0.2)).hover(Color::WHITE.alpha(0.3)).role("button").label(tr!("重启并更新", "Restart to update")).focusable(true)
+            row().mx(10.0).mb(10.0).px(12.0).py(8.0).gap(8.0).radius(10.0).fill(accent()).center_y()
+                .child(text(trf!("新版本 {version} 已就绪", "Version {version} is ready")).font(k.ty.small_medium).color(super::theme::ink_on(accent())).grow(1.0).min_w(0.0))
+                .child(row().px(10.0).py(4.0).radius(8.0).fill(super::theme::ink_on(accent()).alpha(0.2)).hover(super::theme::ink_on(accent()).alpha(0.3)).role("button").label(tr!("重启并更新", "Restart to update")).focusable(true)
                     .on_press(|s: &mut State| s.restart_to_update())
-                    .child(text(tr!("重启更新", "Restart")).font(k.ty.small_medium).color(Color::WHITE))),
+                    .child(text(tr!("重启更新", "Restart")).font(k.ty.small_medium).color(super::theme::ink_on(accent())))),
         );
     }
     if let Some(note) = &s.notice {
@@ -277,7 +282,7 @@ fn thread_row(s: &State, i: usize) -> El {
     let draft = s.drafts.get(&t.key).filter(|_| !selected).map(|d| d.lines().next().unwrap_or_default().to_string());
     let mut preview = row().gap(6.0).center_y()
         .child(match (typing, draft) {
-            (Some(tx), _) => text(tx).font(PREVIEW).color(signal_blue()).truncate().grow(1.0).min_w(0.0),
+            (Some(tx), _) => text(tx).font(PREVIEW).color(accent()).truncate().grow(1.0).min_w(0.0),
             (None, Some(d)) => {
                 let label = trf!("草稿：{d}", "Draft: {d}");
                 let cut = tr!("草稿：", "Draft: ").len();
@@ -287,10 +292,10 @@ fn thread_row(s: &State, i: usize) -> El {
             (None, None) => text(preview_text).font(PREVIEW).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0),
         });
     if t.unread > 0 {
-        let badge_fill = if s.is_muted(&t.key) { k.c.text_muted } else { signal_blue() };
+        let badge_fill = if s.is_muted(&t.key) { k.c.text_muted } else { accent() };
         preview = preview.child(
             el().px(6.0).h(18.0).min_w(18.0).radius(9.0).fill(badge_fill).center()
-                .child(text(t.unread.to_string()).font(k.ty.text_xsmall_medium).color(Color::WHITE)),
+                .child(text(t.unread.to_string()).font(k.ty.text_xsmall_medium).color(super::theme::ink_on(badge_fill))),
         );
     } else if t.last_mine && let Some(g) = status_icon(&k, &t.last_status, k.c.text_muted, if selected { k.c.pressed } else { k.c.bg_base }) {
         preview = preview.child(g);
@@ -420,9 +425,9 @@ pub fn status_preview(_s: &State) -> El {
         r
     };
     col().w_full().h_full().gap(16.0).padding(24.0).fill(k.c.page)
-        .child(line(signal_blue(), Color::WHITE.alpha(0.85), false))
+        .child(line(accent(), Color::WHITE.alpha(0.85), false))
         .child(line(k.c.bg_base, k.c.text_muted, false))
-        .child(line(signal_blue(), Color::WHITE.alpha(0.85), true))
+        .child(line(accent(), Color::WHITE.alpha(0.85), true))
         .child(line(k.c.bg_base, k.c.text_muted, true))
 }
 

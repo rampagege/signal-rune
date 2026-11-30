@@ -21,11 +21,13 @@ primary device.
   delete for everyone, forwarding, multi-select, pinned messages, polls, message info (delivered / read by whom)
 - **Media**: photos and videos viewed in the app, files, stickers, GIFs, voice messages (review before sending,
   1×/1.5×/2× playback)
-- **Groups**: create, rename, change the photo, members and admins, group links, leave
+- **Groups**: create, rename, change the photo, members and admins, member labels, group links, leave
 - **Privacy**: disappearing and view-once messages, message requests, blocking, an encrypted local store, an optional
   app lock
 - **Calls** (experimental): one-to-one voice calls
 - Search across chats or within one, archive, the phone's chat folders, per-chat drafts, keyboard shortcuts
+- **Appearance**: eight themes, each light and dark (or as the system is), and an accent colour; the chat list
+  folds away, and a narrow window shows one column
 - Chinese and English interface, following the system language (Settings → General → Language)
 - Updates itself from signed GitHub releases
 
@@ -59,6 +61,12 @@ Later versions install themselves (Settings → About → Software update), with
 No telemetry. Messages, keys and downloaded attachments stay on your Mac, encrypted; videos and voice messages are
 decrypted to a temporary folder while they play, emptied at the next launch. The diagnostics log
 (`~/Library/Logs/sr/diag.log`) records counts and states, never message content.
+
+The attachment cache's key, and the store passphrase when you keep it there, are in one item of your login
+Keychain. macOS knows an app without an Apple developer team only by its code hash, so it would ask for your login
+password after every update. Instead the version that is leaving hands the item's contents to the version replacing
+it: only to a program signed with the same certificate, and that one keeps them in a Keychain item of its own. The
+Keychain still asks once when a version wasn't there to hand them over (the app replaced by hand, say).
 
 ## Build from source
 

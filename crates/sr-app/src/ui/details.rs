@@ -7,7 +7,7 @@ use rune::{Color, El, ScrollSpec, Tx, col, el, icon, oklch, row, text};
 use rune_kit::{Kit, TextInput};
 
 use super::avatar::{avatar, badged};
-use super::{TITLEBAR, icons, official_title, signal_blue};
+use super::{TITLEBAR, accent, icons, official_title};
 use crate::model::{self, AttKind, ThreadRow};
 use crate::{DetailsPage, State};
 
@@ -31,7 +31,7 @@ pub fn color(i: usize) -> Color {
 
 /// The bubble colour for what we send in `key`.
 pub fn bubble(s: &State, key: &str) -> Color {
-    s.prefs.chats.get(key).and_then(|c| c.color).map_or_else(signal_blue, color)
+    s.prefs.chats.get(key).and_then(|c| c.color).map_or_else(super::theme::mine, color)
 }
 
 const W: f32 = 680.0;
@@ -437,9 +437,9 @@ fn members(s: &State, k: &Kit, d: &model::Details) -> El {
         let face_key = if m.me { "me".to_string() } else { m.key.clone() };
         let mut words = col().gap(3.0).grow(1.0).min_w(0.0).child(text(name.clone()).font(k.ty.ui).color(k.c.text_base).truncate());
         if !m.label.is_empty() {
-            words = words.child(
-                row().child(row().px(6.0).py(1.0).radius(6.0).fill(oklch(0.38, 0.09, 350.0)).child(text(m.label.clone()).font(k.ty.text_xsmall).color(oklch(0.9, 0.04, 350.0)))),
-            );
+            // In the member's colour, as their name and label show in the chat.
+            let aci = m.key.strip_prefix("c:").unwrap_or(&m.key);
+            words = words.child(row().child(super::chat::label_pill(k, &m.label, super::avatar::name_color(s.name_place(aci), dark))));
         }
         let mut r = row().px(14.0).py(7.0).mx(4.0).gap(12.0).center_y().radius(10.0)
             .child(badged(avatar(k, &face_key, &name, false, 36.0, s.avatars.get(&face_key)), 36.0, s.badges.get(&m.key), dark))
@@ -545,7 +545,7 @@ fn media(s: &State, k: &Kit, t: &ThreadRow) -> El {
                         let _ = std::process::Command::new("open").arg(&u).spawn();
                     })
                     .child(col().grow(1.0).min_w(0.0).gap(2.0)
-                        .child(text(url).font(k.ty.small).color(signal_blue()).truncate())
+                        .child(text(url).font(k.ty.small).color(accent()).truncate())
                         .child(text(format!("{} · {}", m.sender, model::day_label(m.ts))).font(k.ty.text_xsmall).color(k.c.text_muted))),
             );
         }
