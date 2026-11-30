@@ -1,6 +1,6 @@
 //! Downloaded attachments kept on disk, encrypted (XChaCha20-Poly1305), so images and stickers
-//! don't download again after a restart. The 32-byte key lives in the Keychain, apart from the
-//! store passphrase; file names are SHA-256 of the attachment key, so they say nothing.
+//! don't download again after a restart. The 32-byte key lives in the Keychain (`secrets`);
+//! file names are SHA-256 of the attachment key, so they say nothing.
 
 use std::path::PathBuf;
 
@@ -8,7 +8,6 @@ use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use sha2::{Digest, Sha256};
 
-const KEYCHAIN_SERVICE: &str = "dev.signal-rune.sr.cache-key";
 const NONCE: usize = 24;
 
 pub struct Cache {
@@ -23,15 +22,7 @@ pub fn dir() -> PathBuf {
 impl Cache {
     /// `None` when the Keychain can't hold the key: attachments then stay in memory only.
     pub fn open() -> Option<Cache> {
-        let store = rune::credentials::Credentials::system();
-        let key: Vec<u8> = match store.read(KEYCHAIN_SERVICE).ok()? {
-            Some(c) if c.secret().len() == 32 => c.secret().to_vec(),
-            _ => {
-                let fresh = XChaCha20Poly1305::generate_key(&mut OsRng);
-                store.write(KEYCHAIN_SERVICE, "sr", fresh.as_slice()).ok()?;
-                fresh.to_vec()
-            }
-        };
+        let key = crate::secrets::cache_key()?;
         let dir = dir();
         std::fs::create_dir_all(&dir).ok()?;
         Some(Cache { dir, cipher: XChaCha20Poly1305::new(Key::from_slice(&key)) })

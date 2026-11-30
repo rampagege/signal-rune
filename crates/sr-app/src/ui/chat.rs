@@ -35,6 +35,8 @@ pub fn conversation(s: &State, k: &Kit) -> El {
 
     let is_group = t.is_group;
     let timeline = col().key("timeline").growth(GrowthSpec::default())
+        // Pictures decode for the rows on screen and near it, and go when they scroll away.
+        .on_visible_rows(|s: &mut State, rows| s.rows_visible(rows))
         .virtual_rows(
             s.msgs.len() + 1,
             48.0,
@@ -500,78 +502,10 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
     r.child(line.child(block))
 }
 
-const QUICK: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
-
-/// Right-click a message: reply, react, copy, open.
+/// Right-click a message: its menu (quick reactions over actions) at the pointer.
 fn with_menu(content: El, m: &Msg) -> El {
-    let (id, body, att) = (m.id.clone(), m.body.clone(), m.atts.first().cloned());
-    // Signal lets you edit your text within 24 hours and delete for everyone within a day too.
-    let fresh = m.mine && !m.deleted && model::now_millis().saturating_sub(m.ts) < 24 * 3600 * 1000 && m.status != Status::Sending;
-    let editable = fresh && m.atts.is_empty() && !m.body.is_empty();
-    let deleted = m.deleted;
-    content.on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
-        let pinned = s.pinned_msgs().contains(&id);
-        let mut menu = rune::PopupMenu::new().item(rune::PopupItem::new("reply", tr!("回复", "Reply")).symbol("arrowshape.turn.up.left")).separator();
-        for e in QUICK {
-            menu = menu.item(rune::PopupItem::new(format!("react:{e}"), trf!("{e}  表情回应", "{e}  React")));
-        }
-        menu = menu.separator();
-        if !body.is_empty() {
-            menu = menu.item(rune::PopupItem::new("copy", tr!("复制文字", "Copy text")).symbol("doc.on.doc"));
-        }
-        if att.is_some() {
-            menu = menu.item(rune::PopupItem::new("open", tr!("打开附件", "Open attachment")).symbol("arrow.up.forward.app"));
-            menu = menu.item(rune::PopupItem::new("save", tr!("另存为…", "Save As…")).symbol("square.and.arrow.down"));
-        }
-        if editable {
-            menu = menu.item(rune::PopupItem::new("edit", tr!("编辑", "Edit")).symbol("pencil"));
-        }
-        if !deleted {
-            menu = menu.item(rune::PopupItem::new("forward", tr!("转发", "Forward")).symbol("arrowshape.turn.up.right"));
-            menu = menu.item(if pinned {
-                rune::PopupItem::new("unpin", tr!("取消置顶", "Unpin")).symbol("pin.slash")
-            } else {
-                rune::PopupItem::new("pin", tr!("置顶消息", "Pin message")).symbol("pin")
-            });
-        }
-        menu = menu.separator();
-        if fresh {
-            menu = menu.item(rune::PopupItem::new("delete-all", tr!("为所有人删除", "Delete for everyone")).symbol("trash"));
-        }
-        menu = menu.item(rune::PopupItem::new("delete", tr!("在此设备上删除", "Delete on this device")).symbol("trash.slash"));
-        menu = menu.separator()
-            .item(rune::PopupItem::new("select", tr!("选择", "Select")).symbol("checkmark.circle"))
-            .item(rune::PopupItem::new("info", tr!("信息", "Info")).symbol("info.circle"));
-        let (id, body, att) = (id.clone(), body.clone(), att.clone());
-        tx.popup_menu(menu, press, move |s: &mut State, picked, tx: &mut Tx| match picked.as_deref() {
-            Some("reply") if !deleted => s.start_reply(&id),
-            Some("edit") => s.start_edit(&id),
-            Some("forward") => {
-                s.forwarding = s.msgs.iter().find(|m| m.id == id).cloned();
-                s.forward_query = rune::TextEdit::new("");
-                s.forward_query.focused = true;
-            }
-            Some("delete-all") => s.delete_for_everyone(&id),
-            Some("delete") => s.delete_local(&id),
-            Some("pin") => s.set_pinned(&id, true),
-            Some("select") => s.start_selecting(&id),
-            Some("info") => s.show_info(&id),
-            Some("save") => {
-                if let Some(a) = &att {
-                    s.save_att(a, tx);
-                }
-            }
-            Some("unpin") => s.set_pinned(&id, false),
-            Some("copy") => tx.copy(body.clone()),
-            Some("open") => {
-                if let Some(a) = &att {
-                    s.open_att(a);
-                }
-            }
-            Some(p) if p.starts_with("react:") => s.react(&id, &p["react:".len()..]),
-            _ => {}
-        });
-    })
+    let id = m.id.clone();
+    content.on_secondary_press(move |s: &mut State, press, _: &mut Tx| s.open_msg_menu(&id, press.x, press.y))
 }
 
 /// Reaction pills under a bubble: emoji and count, mine outlined; click toggles mine.

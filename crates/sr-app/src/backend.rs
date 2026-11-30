@@ -23,7 +23,6 @@ use tokio::sync::mpsc as tmpsc;
 
 use crate::model::{self, ContactRow, Msg, Names, Status, ThreadRow, thread_key};
 
-const KEYCHAIN_SERVICE: &str = "dev.signal-rune.sr.store-passphrase";
 /// Stored contents to read per thread (receipts and reactions are stored too).
 const HISTORY: u64 = 1500;
 
@@ -271,11 +270,11 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
 
     // 1. Unlock the store: the Keychain first, else ask.
     let new = !path.exists();
-    let saved = rune::credentials::Credentials::system().read(KEYCHAIN_SERVICE).ok().flatten();
-    let in_keychain = saved.is_some();
+    let saved = crate::secrets::take_passphrase();
+    let in_keychain = crate::secrets::passphrase_saved();
     // App lock: always ask, even when the Keychain could unlock.
     let saved = if app_lock { None } else { saved };
-    let mut store = match saved.and_then(|c| String::from_utf8(c.secret().to_vec()).ok()) {
+    let mut store = match saved {
         Some(p) => match open(&path, &p).await {
             Ok(s) => Some(s),
             Err(_) => None,
@@ -291,7 +290,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
             match open(&path, &passphrase).await {
                 Ok(s) => {
                     if remember && !in_keychain {
-                        let _ = rune::credentials::Credentials::system().write(KEYCHAIN_SERVICE, "sr", passphrase.as_bytes());
+                        let _ = crate::secrets::set_passphrase(Some(&passphrase));
                     }
                     store = Some(s);
                 }
@@ -351,7 +350,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
         number: reg.phone_number.to_string(),
         aci: reg.service_ids.aci.to_string(),
     });
-    out.send(Event::Keychain { saved: rune::credentials::Credentials::system().read(KEYCHAIN_SERVICE).ok().flatten().is_some(), error: None, quiet: true });
+    out.send(Event::Keychain { saved: crate::secrets::passphrase_saved(), error: None, quiet: true });
     let st = manager.settings();
     out.send(Event::Privacy { read_receipts: st.read_receipts, typing: st.typing_indicators });
     out.send(Event::Contacts(contacts(&manager, &names).await));
@@ -754,8 +753,8 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 out.send(Event::Privacy { read_receipts: st.read_receipts, typing: st.typing_indicators });
             }
             Cmd::ForgetPassphrase => {
-                let r = rune::credentials::Credentials::system().delete(KEYCHAIN_SERVICE);
-                out.send(Event::Keychain { saved: r.is_err(), error: r.err().map(|e| e.to_string()), quiet: false });
+                let r = crate::secrets::set_passphrase(None);
+                out.send(Event::Keychain { saved: crate::secrets::passphrase_saved(), error: r.err(), quiet: false });
             }
             Cmd::Verify(passphrase) => {
                 out.send(Event::Verified(open(&path, &passphrase).await.is_ok()));
@@ -764,15 +763,15 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 if open(&path, &passphrase).await.is_err() {
                     out.send(Event::Keychain { saved: false, error: Some(tr!("口令不对", "Wrong passphrase").into()), quiet: false });
                 } else {
-                    let r = rune::credentials::Credentials::system().write(KEYCHAIN_SERVICE, "sr", passphrase.as_bytes());
-                    out.send(Event::Keychain { saved: r.is_ok(), error: r.err().map(|e| e.to_string()), quiet: false });
+                    let r = crate::secrets::set_passphrase(Some(&passphrase));
+                    out.send(Event::Keychain { saved: crate::secrets::passphrase_saved(), error: r.err(), quiet: false });
                 }
             }
             Cmd::UnlinkAndRelink => {
                 let r = manager.clone().unlink_self().await.map_err(|e| e.to_string());
                 if r.is_ok() {
                     let _ = std::fs::write(archive_marker(), b"");
-                    let _ = rune::credentials::Credentials::system().delete(KEYCHAIN_SERVICE);
+                    let _ = crate::secrets::set_passphrase(None);
                     out.send(Event::Relaunch);
                 } else {
                     out.send(Event::Unlinked(r));
@@ -782,7 +781,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 let r = manager.clone().unlink_self().await.map_err(|e| e.to_string());
                 if r.is_ok() {
                     let _ = std::fs::write(archive_marker(), b"");
-                    let _ = rune::credentials::Credentials::system().delete(KEYCHAIN_SERVICE);
+                    let _ = crate::secrets::set_passphrase(None);
                 }
                 out.send(Event::Unlinked(r));
             }

@@ -47,6 +47,8 @@ pub struct Prefs {
     pub lock_after_min: u32,
     /// Most recent first, for the picker's "最近使用".
     pub recent_emoji: Vec<String>,
+    /// Reactions, most recent first, for the message menu's strip.
+    pub recent_reactions: Vec<String>,
     /// Default skin tone for emoji that take one (0: none, 1–5: light to dark).
     pub skin_tone: u8,
     /// Chats pinned here (after the phone's pins), phone pins taken down here, and chats
@@ -100,6 +102,7 @@ impl Default for Prefs {
             app_lock: false,
             lock_after_min: 5,
             recent_emoji: Vec::new(),
+            recent_reactions: Vec::new(),
             skin_tone: 0,
             pins: Vec::new(),
             unpins: Vec::new(),

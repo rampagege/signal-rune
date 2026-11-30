@@ -9,6 +9,7 @@ mod backend;
 mod cache;
 mod model;
 mod prefs;
+mod secrets;
 mod shell;
 mod transfer;
 mod ui;
@@ -29,7 +30,21 @@ pub struct Viewer {
     pub key: String,
     pub quarter: u8,
     pub turned: Option<rune::Pixels>,
+    /// The whole picture, decoded while the viewer shows it (rows hold a smaller one).
+    pub full: Option<rune::Image>,
+    /// Whether `turned` was made from `full`.
+    pub turned_full: bool,
 }
+
+/// Pictures in messages decode no larger than a bubble draws them (360 pt), at 2×; the viewer
+/// decodes the whole picture while it shows it.
+const PHOTO_PT: f32 = 400.0;
+/// The details page's media grid draws 132 pt cells.
+const GRID_PT: f32 = 132.0;
+/// Faces decode for the largest place they show (80 pt), at 2×.
+const AVATAR_PT: f32 = 96.0;
+/// Sticker picker cells, and the held preview (240 pt) a little soft.
+const STICKER_PT: f32 = 160.0;
 
 /// A voice message being recorded in the composer: the recorder, and the input level sampled
 /// about twelve times a second (drawn as a waveform that scrolls in from the right).
@@ -72,6 +87,12 @@ pub struct PeoplePick {
 
 /// Signal's New chat panel, in place of the chat list: search contacts and groups, or find
 /// someone by username or phone number.
+pub struct MsgMenu {
+    pub id: String,
+    pub x: f32,
+    pub y: f32,
+}
+
 pub struct NewChat {
     pub page: NewChatPage,
     /// The panel's search box.
@@ -317,6 +338,12 @@ pub struct State {
     /// Pinned chats in the phone's order.
     pub pinned: Vec<String>,
     pub emoji_open: bool,
+    /// A message's right-click menu (reactions over actions), open at a window point.
+    pub msg_menu: Option<MsgMenu>,
+    /// "删除消息？" for this message.
+    pub confirm_delete_msg: Option<String>,
+    /// The picker opened from the menu's "more" to react to this message, at this point.
+    pub react_to: Option<(String, f32, f32)>,
     pub viewer: Option<Viewer>,
     pub zoom: rune_kit::ImageZoom,
     /// The conversation's details page instead of its messages.
@@ -347,6 +374,10 @@ pub struct State {
     avatars_pending: HashSet<String>,
     /// Downloaded attachment bytes by key, for opening in another app.
     pub blobs: HashMap<String, Arc<[u8]>>,
+    /// Media grid cells built this frame (`mount_images`), decoded by the next `poll`.
+    mounted: std::cell::RefCell<HashSet<String>>,
+    /// Pictures of the message rows on screen or kept built near it (`rows_visible`).
+    visible: HashSet<String>,
     pub fetching: HashSet<String>,
     pub failed: HashSet<String>,
     /// Gone from the server (history-transfer attachments older than its retention).
@@ -498,6 +529,9 @@ impl Default for State {
             forward_query: TextEdit::new(""),
             pinned: Vec::new(),
             emoji_open: false,
+            msg_menu: None,
+            confirm_delete_msg: None,
+            react_to: None,
             viewer: None,
             zoom: rune_kit::ImageZoom::new(),
             details_open: false,
@@ -519,6 +553,8 @@ impl Default for State {
             badges: HashMap::new(),
             avatars_pending: HashSet::new(),
             blobs: HashMap::new(),
+            mounted: Default::default(),
+            visible: HashSet::new(),
             fetching: HashSet::new(),
             failed: HashSet::new(),
             expired: HashSet::new(),
@@ -713,12 +749,89 @@ impl State {
         }
     }
 
+    /// Keep downloaded bytes; a picture decodes now if a row shows it (else when one does).
     fn store_bytes(&mut self, key: String, bytes: Arc<[u8]>, visual: bool) {
-        if visual && let Some(cache) = &self.image_cache {
-            self.images.insert(key.clone(), cache.load(bytes.clone()));
-            self.awaiting_size.insert(key.clone());
+        let now = visual && (self.visible.contains(&key) || key.starts_with("local:"));
+        self.blobs.insert(key.clone(), bytes);
+        if now {
+            self.images.remove(&key);
+            self.decode(&key);
         }
-        self.blobs.insert(key, bytes);
+    }
+
+    /// The media grid built these cells (`grid:` and the key): the next frame decodes them.
+    pub fn mount_images<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
+        let mut wake = false;
+        let mut mounted = self.mounted.borrow_mut();
+        for k in keys {
+            if !self.images.contains_key(k) && self.blobs.contains_key(k.strip_prefix("grid:").unwrap_or(k)) {
+                wake = true;
+            }
+            mounted.insert(k.to_string());
+        }
+        // Built after this frame's poll: wake for the next one, which decodes them.
+        if wake && let Some(w) = &self.waker {
+            w();
+        }
+    }
+
+    /// The message list shows rows `range` (row `i` is message `i - 1`): decode the pictures
+    /// of those and of the rows kept built around them (about two screens either side), and
+    /// drop the others (their bytes stay, to decode again).
+    pub fn rows_visible(&mut self, range: std::ops::Range<usize>) -> bool {
+        let n = range.len().max(1);
+        let (lo, hi) = (range.start.saturating_sub(2 * n + 2), range.end + 2 * n + 2);
+        let wanted: HashSet<String> = self
+            .msgs
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| (lo..hi).contains(&(j + 1)))
+            .flat_map(|(_, m)| m.atts.iter().chain(m.quote.as_ref().and_then(|q| q.thumb.as_ref())).chain(m.preview.as_ref().and_then(|p| p.image.as_ref())))
+            .filter(|a| a.is_visual())
+            .map(|a| a.key.clone())
+            .collect();
+        if wanted == self.visible {
+            return false;
+        }
+        self.visible = wanted;
+        self.sync_images();
+        true
+    }
+
+    fn sync_images(&mut self) {
+        let viewing = self.viewer.as_ref().map(|v| v.key.as_str());
+        let staged: HashSet<String> = self.staged.iter().map(|p| format!("local:{}", p.display())).collect();
+        let grid = self.details_open;
+        let (blobs, visible) = (&self.blobs, &self.visible);
+        self.images.retain(|k, _| {
+            let cell = k.starts_with("grid:");
+            let decodable = blobs.contains_key(k.strip_prefix("grid:").unwrap_or(k));
+            !decodable || visible.contains(k) || (cell && grid) || viewing == Some(k.as_str()) || staged.contains(k)
+        });
+        let wanted: Vec<String> = self.visible.iter().filter(|k| !self.images.contains_key(*k)).cloned().collect();
+        for k in wanted {
+            self.decode(&k);
+        }
+    }
+
+    /// Decode a downloaded picture for the rows: no larger than they draw it, except stickers
+    /// and GIF or WebP images, which keep every frame.
+    fn decode(&mut self, key: &str) {
+        let Some(cache) = &self.image_cache else { return };
+        let (base, size) = match key.strip_prefix("grid:") {
+            Some(base) => (base, GRID_PT),
+            None => (key, PHOTO_PT),
+        };
+        let Some(bytes) = self.blobs.get(base).cloned() else { return };
+        let animated = self
+            .msgs
+            .iter()
+            .flat_map(|m| m.atts.iter())
+            .find(|a| a.key == base)
+            .is_some_and(|a| a.kind == model::AttKind::Sticker || matches!(a.mime.as_str(), "image/gif" | "image/webp"));
+        let img = if animated && size == PHOTO_PT { cache.load(bytes) } else { cache.load_scaled(bytes, size, 2.0) };
+        self.images.insert(key.to_string(), img);
+        self.awaiting_size.insert(key.to_string());
     }
 
     /// Click on an attachment: open it with the default app (downloading first if needed).
@@ -779,7 +892,7 @@ impl State {
                 self.viewing_once = Some(id.to_string());
                 self.play_video(&a);
             }
-            _ if self.images.get(&a.key).is_some_and(|i| i.is_ready()) => {
+            _ if self.blobs.contains_key(&a.key) || self.images.get(&a.key).is_some_and(|i| i.is_ready()) => {
                 self.viewing_once = Some(id.to_string());
                 self.view_image(&a.key);
             }
@@ -1033,7 +1146,63 @@ impl State {
         self.prefs.save();
     }
 
+    /// An emoji picked: my reaction when the picker opened to react, else into the composer.
+    pub fn pick_emoji(&mut self, e: &str) {
+        match self.react_to.take() {
+            Some((id, _, _)) => {
+                self.emoji_open = false;
+                self.react(&id, e);
+            }
+            None => self.insert_emoji(e),
+        }
+    }
+
+    pub fn close_picker(&mut self) {
+        self.emoji_open = false;
+        self.react_to = None;
+    }
+
+    /// Right-click on a message: its menu at the pointer.
+    pub fn open_msg_menu(&mut self, id: &str, x: f32, y: f32) {
+        self.close_picker();
+        self.msg_menu = Some(MsgMenu { id: id.to_string(), x, y });
+    }
+
+    /// The menu's "more": the emoji picker, there, reacting to the message.
+    pub fn react_more(&mut self, id: &str, x: f32, y: f32) {
+        self.msg_menu = None;
+        self.react_to = Some((id.to_string(), x, y));
+        self.picker_tab = PickerTab::Emoji;
+        self.emoji_query.clear();
+        self.emoji_open = true;
+    }
+
+    /// The menu's six quick reactions: recent ones first, then Signal's defaults, with mine
+    /// among them; each with whether it is mine.
+    pub fn quick_reactions(&self, id: &str) -> Vec<(String, bool)> {
+        const SIGNAL: [&str; 6] = ["❤️", "👍", "👎", "😂", "😮", "😢"];
+        let me = &self.account.aci;
+        let mine = self.msgs.iter().find(|m| m.id == id).and_then(|m| m.reactions.iter().find(|r| &r.reactor_aci == me)).map(|r| r.emoji.clone());
+        let mut list: Vec<String> = Vec::new();
+        for e in self.prefs.recent_reactions.iter().map(String::as_str).chain(SIGNAL) {
+            if list.len() < SIGNAL.len() && !list.iter().any(|x| x == e) {
+                list.push(e.to_string());
+            }
+        }
+        if let Some(m) = &mine
+            && !list.contains(m)
+            && let Some(last) = list.last_mut()
+        {
+            *last = m.clone();
+        }
+        list.into_iter().map(|e| {
+            let on = mine.as_ref() == Some(&e);
+            (e, on)
+        }).collect()
+    }
+
     pub fn toggle_picker(&mut self) {
+        self.react_to = None;
         self.emoji_open = !self.emoji_open;
         if self.emoji_open {
             self.emoji_query.clear();
@@ -1169,18 +1338,19 @@ impl State {
     // ---------- photo viewer ----------
 
     pub fn view_image(&mut self, key: &str) {
-        self.viewer = Some(Viewer { key: key.to_string(), quarter: 0, turned: None });
+        let full = self.blobs.get(key).zip(self.image_cache.as_ref()).map(|(b, cache)| cache.load(b.clone()));
+        self.viewer = Some(Viewer { key: key.to_string(), quarter: 0, turned: None, full, turned_full: false });
         self.zoom.reset();
         self.emoji_open = false;
     }
 
-    /// Photos of this conversation in order (decoded ones), for ← and →.
+    /// Photos of this conversation in order (downloaded ones), for ← and →.
     fn viewable(&self) -> Vec<String> {
         self.msgs
             .iter()
             .filter(|m| !matches!(m.extra, model::Extra::ViewOnce { .. }))
             .flat_map(|m| m.atts.iter())
-            .filter(|a| a.kind == model::AttKind::Image && self.images.get(&a.key).is_some_and(|i| i.is_ready()))
+            .filter(|a| a.kind == model::AttKind::Image && (self.blobs.contains_key(&a.key) || self.images.get(&a.key).is_some_and(|i| i.is_ready())))
             .map(|a| a.key.clone())
             .collect()
     }
@@ -1199,9 +1369,11 @@ impl State {
     /// Turn the photo a quarter turn (`by` = 1 clockwise, -1 counter-clockwise).
     pub fn turn_view(&mut self, by: i8) {
         let Some(v) = &mut self.viewer else { return };
-        let Some(img) = self.images.get(&v.key).filter(|i| i.is_ready()) else { return };
+        let full = v.full.as_ref().filter(|i| i.is_ready());
+        let Some(img) = full.or_else(|| self.images.get(&v.key).filter(|i| i.is_ready())) else { return };
         v.quarter = ((v.quarter as i8 + by).rem_euclid(4)) as u8;
         v.turned = if v.quarter == 0 { None } else { turned(img.pixels(), v.quarter) };
+        v.turned_full = full.is_some();
         self.zoom.reset();
     }
 
@@ -2268,6 +2440,13 @@ impl State {
             return;
         }
         let remove = m.reactions.iter().any(|r| r.reactor_aci == me && r.emoji == emoji);
+        if !remove {
+            let recent = &mut self.prefs.recent_reactions;
+            recent.retain(|x| x != emoji);
+            recent.insert(0, emoji.to_string());
+            recent.truncate(12);
+            self.prefs.save();
+        }
         let r = model::React {
             emoji: emoji.to_string(),
             remove,
@@ -2858,6 +3037,20 @@ impl State {
             }
             Event::History { thread, msgs } => {
                 if self.selected.as_deref() == Some(thread.as_str()) {
+                    // The chat we left: its downloads go (they're cached on disk) unless this one has them too.
+                    let keys = |msgs: &[Msg]| -> HashSet<String> {
+                        msgs.iter().flat_map(|m| m.atts.iter().chain(m.quote.as_ref().and_then(|q| q.thumb.as_ref())).chain(m.preview.as_ref().and_then(|p| p.image.as_ref()))).map(|a| a.key.clone()).collect()
+                    };
+                    let mut keep = keys(&msgs);
+                    keep.extend(keys(&self.msgs.iter().filter(|m| m.status == Status::Sending).cloned().collect::<Vec<_>>()));
+                    for k in keys(&self.msgs).difference(&keep) {
+                        self.blobs.remove(k);
+                        self.images.remove(k);
+                        self.images.remove(&format!("grid:{k}"));
+                        // Its GIFs stop looping (and free their slots) and its video frames go.
+                        self.gifs.remove(k);
+                        self.thumbs.remove(k);
+                    }
                     // Keep sends still in flight.
                     let pending: Vec<Msg> = self.msgs.drain(..).filter(|m| m.status == Status::Sending).collect();
                     self.request_atts(&msgs);
@@ -3073,7 +3266,7 @@ impl State {
             }
             Event::MyAvatar(jpeg) => match (jpeg, &self.image_cache) {
                 (Some(bytes), Some(cache)) => {
-                    self.avatars.insert("me".into(), cache.load(bytes));
+                    self.avatars.insert("me".into(), cache.load_scaled(bytes, AVATAR_PT, 2.0));
                     self.avatars_pending.insert("me".into());
                 }
                 (None, _) => {
@@ -3136,7 +3329,7 @@ impl State {
                 if let Some(cache) = &self.image_cache
                     && !self.images.contains_key(&key)
                 {
-                    self.images.insert(key.clone(), cache.load(bytes));
+                    self.images.insert(key.clone(), cache.load_scaled(bytes, STICKER_PT, 2.0));
                     // Redraw the picker once it decodes.
                     self.awaiting_size.insert(key);
                 }
@@ -3154,7 +3347,7 @@ impl State {
             }
             Event::Avatar { key, bytes } => {
                 if let Some(cache) = &self.image_cache {
-                    self.avatars.insert(key.clone(), cache.load(bytes));
+                    self.avatars.insert(key.clone(), cache.load_scaled(bytes, AVATAR_PT, 2.0));
                     self.avatars_pending.insert(key);
                 }
             }
@@ -3256,7 +3449,11 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if key.key == rune::Key::Escape {
-        if s.selecting.take().is_some() || s.info.take().is_some() || s.confirm_delete_chat.take().is_some() {
+        if s.react_to.is_some() {
+            s.close_picker();
+            return true;
+        }
+        if s.msg_menu.take().is_some() || s.confirm_delete_msg.take().is_some() || s.selecting.take().is_some() || s.info.take().is_some() || s.confirm_delete_chat.take().is_some() {
             return true;
         }
         if s.new_chat.is_some() {
@@ -3618,6 +3815,14 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         s.lock_now();
         return true;
     }
+    // Media grid cells built last frame decode now (the message list asks in `rows_visible`).
+    let mounted = std::mem::take(&mut *s.mounted.borrow_mut());
+    for k in mounted {
+        if !s.images.contains_key(&k) {
+            s.decode(&k);
+        }
+    }
+    let mut changed_view = false;
     // An image that finished decoding gives its row a real size.
     // Avatars draw once decoded: rebuild the view when one lands.
     let decoded: Vec<String> = s.avatars_pending.iter().filter(|k| s.avatars.get(*k).is_some_and(|i| i.is_ready())).cloned().collect();
@@ -3646,12 +3851,22 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(std::time::Duration::from_millis(100));
     }
     // A turn asked for before the photo decoded (snapshot scenes) lands once it has.
+    // The whole picture replaces the row's smaller one once it decodes, turned too.
     if let Some(v) = &mut s.viewer
         && v.quarter != 0
-        && v.turned.is_none()
-        && let Some(img) = s.images.get(&v.key).filter(|i| i.is_ready())
+        && !v.turned_full
     {
-        v.turned = turned(img.pixels(), v.quarter);
+        let full = v.full.as_ref().filter(|i| i.is_ready());
+        if let Some(img) = full.or_else(|| s.images.get(&v.key).filter(|i| i.is_ready()))
+            && (v.turned.is_none() || full.is_some())
+        {
+            v.turned = turned(img.pixels(), v.quarter);
+            v.turned_full = full.is_some();
+            changed_view = true;
+        }
+    }
+    if s.viewer.as_ref().is_some_and(|v| v.full.as_ref().is_some_and(|i| !i.is_ready() && i.error().is_none())) {
+        tx.wake_after(std::time::Duration::from_millis(50));
     }
     // "另存为" asked for before the file downloaded: the dialog, once it has.
     if let Some(key) = s.save_after.clone() {
@@ -3669,7 +3884,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     if let Some(id) = s.open_once_after.clone() {
         let key = s.msgs.iter().find(|m| m.id == id).and_then(|m| m.atts.first()).map(|a| a.key.clone());
         match key {
-            Some(k) if s.images.get(&k).is_some_and(|i| i.is_ready()) => {
+            Some(k) if s.blobs.contains_key(&k) || s.images.get(&k).is_some_and(|i| i.is_ready()) => {
                 s.open_once_after = None;
                 s.open_view_once(&id);
             }
@@ -3688,7 +3903,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(SETTLE - at.elapsed());
         }
     }
-    let mut changed = !ready.is_empty() || avatar_landed || preview_changed || zoom_moved || expired_now || recording;
+    let mut changed = !ready.is_empty() || avatar_landed || preview_changed || zoom_moved || expired_now || recording || changed_view;
     for k in ready {
         s.awaiting_size.remove(&k);
     }
@@ -3982,12 +4197,40 @@ fn main() {
                 demo(s);
                 s.replying = None;
                 let quarter = std::env::var("SR_VIEW_TURN").ok().and_then(|q| q.parse().ok()).unwrap_or(0);
-                s.viewer = Some(Viewer { key: "demo-photo".into(), quarter, turned: None });
+                s.viewer = Some(Viewer { key: "demo-photo".into(), quarter, turned: None, full: None, turned_full: false });
             }),
             ("forward", |s| {
                 demo(s);
                 s.replying = None;
                 s.forwarding = s.msgs.first().cloned();
+            }),
+            // Photos that arrive as bytes only: rows on screen decode them (`mount_images`).
+            ("photos", |s| {
+                demo(s);
+                s.replying = None;
+                // SR_PHOTOS: a folder of pictures to use instead, one message each (to measure memory).
+                let mut files: Vec<Arc<[u8]>> = std::env::var("SR_PHOTOS")
+                    .ok()
+                    .and_then(|dir| std::fs::read_dir(dir).ok())
+                    .map(|d| {
+                        let mut paths: Vec<_> = d.flatten().map(|e| e.path()).collect();
+                        paths.sort();
+                        paths.iter().filter_map(|p| std::fs::read(p).ok()).map(Arc::from).collect()
+                    })
+                    .unwrap_or_default();
+                if files.is_empty() {
+                    files = vec![include_bytes!("../assets/demo-photo.png").to_vec().into(); 3];
+                }
+                let now = model::now_millis();
+                for (i, bytes) in files.into_iter().enumerate() {
+                    let i = i as u64;
+                    let mut a = Att::from_path(std::path::Path::new("/demo/photo.png"), bytes.len());
+                    a.key = format!("photo-{i}");
+                    a.local = None;
+                    a.dims = Some((640, 400));
+                    s.blobs.insert(a.key.clone(), bytes);
+                    s.msgs.push(Msg { id: format!("p{i}"), ts: now + i, sender: "Bob".into(), sender_aci: "b".into(), mine: false, body: String::new(), atts: vec![a], quote: None, preview: None, reactions: Vec::new(), status: Status::Read, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None });
+                }
             }),
             ("staged", |s| {
                 demo(s);

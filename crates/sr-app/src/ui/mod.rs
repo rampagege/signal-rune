@@ -8,6 +8,7 @@ pub use picker::STICKER_HOLD;
 pub(crate) use picker::shown as picker_shown;
 pub use avatar::Badge;
 mod icons;
+mod msg_menu;
 mod settings;
 mod sidebar;
 
@@ -82,6 +83,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         video_viewer(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.viewer.is_some() {
         viewer(s, &k, cx.is_reduced_motion())
+    } else if s.screen == Screen::Main && !s.locked && s.msg_menu.is_some() {
+        msg_menu::layer(s, &k)
+    } else if s.screen == Screen::Main && !s.locked && s.confirm_delete_msg.is_some() {
+        msg_menu::confirm_delete(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.forwarding.is_some() {
         forward_dialog(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.info.is_some() {
@@ -273,7 +278,9 @@ pub fn kit(dark: bool) -> Kit {
 /// turn / open-elsewhere buttons at the top right. ← and → step through the chat's photos.
 fn viewer(s: &State, k: &Kit, reduced_motion: bool) -> Vec<El> {
     let Some(v) = &s.viewer else { return Vec::new() };
-    let Some(img) = s.images.get(&v.key).filter(|i| i.is_ready()) else { return Vec::new() };
+    // The whole picture once it decodes; the row's smaller one until then.
+    let full = v.full.as_ref().filter(|i| i.is_ready());
+    let Some(img) = full.or_else(|| s.images.get(&v.key).filter(|i| i.is_ready())) else { return Vec::new() };
     let px = v.turned.clone().unwrap_or_else(|| img.pixels().clone());
     let (w, h) = px.size();
     let (ww, wh) = s.window_size.get();

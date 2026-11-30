@@ -26,8 +26,14 @@ pub fn layer(s: &State, k: &Kit) -> Vec<El> {
     if !s.emoji_open {
         return Vec::new();
     }
-    let scrim = rune_kit::scrim("picker-scrim", |s: &mut State| s.emoji_open = false);
+    let scrim = rune_kit::scrim("picker-scrim", |s: &mut State| s.close_picker());
     let surface = popover::raised(k, panel(s, k), 16.0);
+    // Reacting from a message's menu: where the menu was, kept inside the window.
+    if let Some((_, x, y)) = &s.react_to {
+        let (ww, wh) = s.window_size.get();
+        let (x, y) = (x.min(ww - W - 8.0).max(8.0), y.min(wh - H - 8.0).max(8.0));
+        return vec![scrim, surface.absolute(x, y)];
+    }
     vec![scrim, popover::anchored(k, surface, ANCHOR, Placement::TopStart, 8.0)]
 }
 
@@ -58,8 +64,9 @@ fn panel(s: &State, k: &Kit) -> El {
         PickerTab::Sticker => (sticker_body(s, k), sticker_bar(s, k)),
         PickerTab::Gif => (gif_body(s, k), gif_bar(s, k)),
     };
+    // Reacting takes an emoji only: no sticker or GIF tabs.
     let mut panel = col().key("picker").w(W).h(H)
-        .child(tabs)
+        .child(if s.react_to.is_some() { el().h(2.0) } else { tabs })
         .child(row().px(10.0).py(8.0).child(search))
         .child(col().key("picker-scroll").scroll(ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).child(body))
         .child(el().h(1.0).w_full().fill(k.c.border_base))
@@ -172,7 +179,7 @@ fn line_el(s: &State, index: usize, line: &Line) -> El {
                 let e: &'static str = emojis::get(e).map_or(e, |x| crate::toned(x, s.prefs.skin_tone));
                 r = r.child(
                     el().size(CELL, CELL).radius(8.0).center().hover(k.c.hover).role("button").label(e.to_string()).focusable(true)
-                        .on_press(move |s: &mut State| s.insert_emoji(e))
+                        .on_press(move |s: &mut State| s.pick_emoji(e))
                         .child(text(e).font(crate::ui::ts(27.0, 400.0))),
                 );
             }

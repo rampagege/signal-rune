@@ -507,7 +507,10 @@ fn media(s: &State, k: &Kit, t: &ThreadRow) -> El {
             let a2 = a.clone();
             let mut cell = el().size(132.0, 132.0).radius(8.0).fill(k.c.bg_base).center().role("button").label(a.label()).focusable(true)
                 .on_press(move |s: &mut State| s.open_att(&a2));
-            cell = match s.images.get(&a.key).filter(|i| i.is_ready()) {
+            // Its own small decode, as the grid draws it.
+            let grid_key = format!("grid:{}", a.key);
+            s.mount_images([grid_key.as_str()]);
+            cell = match s.images.get(&grid_key).filter(|i| i.is_ready()) {
                 Some(img) => cell.child(el().size(132.0, 132.0).radius(8.0).pixels_fit(&img.pixels(), rune::SurfaceFit::Fill)),
                 None => cell.child(text(if a.kind == AttKind::Video { tr!("视频", "Video") } else { tr!("图片", "Photo") }).font(k.ty.text_xsmall).color(k.c.text_muted)),
             };
