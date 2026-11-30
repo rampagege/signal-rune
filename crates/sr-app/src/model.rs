@@ -1017,7 +1017,8 @@ pub fn reaction(content: &Content, names: &Names) -> Option<(Thread, React)> {
 }
 
 /// Someone started or stopped typing: (thread key, their name, started).
-pub fn typing(content: &Content, names: &Names) -> Option<(String, String, bool)> {
+/// Someone started or stopped typing: the thread, their name and ACI, and which.
+pub fn typing(content: &Content, names: &Names) -> Option<(String, String, String, bool)> {
     let ContentBody::TypingMessage(t) = &content.body else { return None };
     let sender = content.metadata.sender.raw_uuid();
     if names.me.as_ref() == Some(&sender) {
@@ -1028,7 +1029,7 @@ pub fn typing(content: &Content, names: &Names) -> Option<(String, String, bool)
         None => Thread::Contact(content.metadata.sender),
     };
     let started = t.action.unwrap_or(0) == presage::proto::typing_message::Action::Started as i32;
-    Some((thread_key(&thread), names.name(&sender), started))
+    Some((thread_key(&thread), names.name(&sender), sender.to_string(), started))
 }
 
 /// Our other device read these messages: (sender ACI, sent timestamp).

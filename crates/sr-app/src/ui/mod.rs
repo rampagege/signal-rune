@@ -7,7 +7,7 @@ mod details;
 mod picker;
 pub use picker::STICKER_HOLD;
 pub(crate) use picker::shown as picker_shown;
-pub use avatar::Badge;
+pub use avatar::{Badge, member_colors};
 mod icons;
 mod msg_menu;
 mod settings;

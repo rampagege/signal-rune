@@ -5,9 +5,35 @@ use rune_kit::Kit;
 
 use super::icons;
 
-/// A person's name colour in group chats, stable per ACI (as Signal colours senders).
-pub fn name_color(aci: &str, dark: bool) -> Color {
-    oklch(if dark { 0.74 } else { 0.55 }, 0.14, hue(aci))
+/// The colours of names in a group chat, as Signal Desktop assigns them (nothing the server
+/// sends: each client works them out the same way). The group's members, sorted by ACI, take
+/// these hues in turn, round again after 36.
+const NAME_HUES: [u16; 36] = [200, 120, 300, 10, 210, 330, 230, 180, 30, 340, 270, 90, 0, 150, 240, 40, 160, 280, 80, 320, 20, 140, 260, 60, 350, 100, 290, 130, 220, 50, 170, 250, 70, 190, 310, 110];
+
+/// Signal's contact colours by hue (000, 010, … 350): for a light and a dark background.
+const NAME_COLORS: [(u32, u32); 36] = [
+    (0xd00b0b, 0xff7070), (0xc13215, 0xff6f52), (0xb34209, 0xf57a3d), (0x9c5711, 0xd5920b), (0x866118, 0xd68f00), (0x76681e, 0xb89b0a),
+    (0x6b6b24, 0xa4a437), (0x5e6e0c, 0x8faa09), (0x4b7000, 0x74ad00), (0x3d7406, 0x5eb309), (0x2d7906, 0x42b309), (0x2d761e, 0x43b42d),
+    (0x067906, 0x0ab80a), (0x32763e, 0x4baf5c), (0x06792d, 0x0ab844), (0x007a3d, 0x00b85c), (0x067953, 0x00b87a), (0x067462, 0x09b397),
+    (0x007575, 0x00b2b2), (0x077288, 0x00aed1), (0x006da3, 0x00a7fa), (0x5b6976, 0x8ba1b6), (0x2662d9, 0x7da1e8), (0x2e51ff, 0x8599ff),
+    (0x5151f6, 0x9494ff), (0x6447f5, 0xa18ff9), (0x7a3df5, 0xaf8af9), (0x8f2af4, 0xbf80ff), (0xa20ced, 0xcf7cf8), (0xaf0bd0, 0xe06ef7),
+    (0xb814b8, 0xf65af6), (0xc20aa3, 0xf75fdd), (0xc70a88, 0xf76ec9), (0xcc0066, 0xf76eb2), (0xd00b4d, 0xff6b9c), (0xd00b2c, 0xf77389),
+];
+
+/// Each member's place in the group's name colours: by ACI, in order. (Signal Desktop
+/// compares the ACIs as strings; they are lower-case hex, so bytes compare the same.)
+pub fn member_colors<'a>(acis: impl IntoIterator<Item = &'a String>) -> std::collections::HashMap<String, usize> {
+    let mut sorted: Vec<&String> = acis.into_iter().collect();
+    sorted.sort();
+    sorted.dedup();
+    sorted.into_iter().enumerate().map(|(i, aci)| (aci.clone(), i)).collect()
+}
+
+/// The name colour of the member at `place` (someone who isn't a member has the first, as
+/// in Signal Desktop).
+pub fn name_color(place: usize, dark: bool) -> Color {
+    let (light, on_dark) = NAME_COLORS[usize::from(NAME_HUES[place % NAME_HUES.len()] / 10)];
+    rune::color::hex(&format!("#{:06x}", if dark { on_dark } else { light })).unwrap_or(Color::WHITE)
 }
 
 /// A stable hue per thread key, so a person keeps their colour.
@@ -81,4 +107,30 @@ pub fn badged(avatar: El, size: f32, badge: Option<&Badge>, dark: bool) -> El {
     el().size(size, size)
         .child(avatar)
         .child(el().size(d, d).pixels(img.pixels()).absolute(at, at).help(b.name.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As Signal Desktop: members in ACI order take the hues 200, 120, 300, 010, … in turn.
+    #[test]
+    fn group_names_take_signals_colours_in_aci_order() {
+        let acis: Vec<String> = ["c0", "0a", "f1", "5b", "0a"].iter().map(|a| format!("{a}000000-0000-4000-8000-000000000000")).collect();
+        let places = member_colors(&acis);
+        let place = |prefix: &str| places[&format!("{prefix}000000-0000-4000-8000-000000000000")];
+        assert_eq!((place("0a"), place("5b"), place("c0"), place("f1")), (0, 1, 2, 3), "by ACI, each once");
+        // First: hue 200 (blue); fourth: hue 010 (orange-red). Dark and light backgrounds differ.
+        let hex = |c: Color| c.hex();
+        assert_eq!(hex(name_color(0, true)), "#00a7faff");
+        assert_eq!(hex(name_color(0, false)), "#006da3ff");
+        assert_eq!(hex(name_color(3, true)), "#ff6f52ff");
+        assert_eq!(hex(name_color(1, true)), "#0ab80aff");
+        // The thirty-seventh member starts over.
+        assert_eq!(name_color(36, true), name_color(0, true));
+        // Every hue is used once in a round.
+        let mut hues = NAME_HUES.to_vec();
+        hues.sort();
+        assert_eq!(hues, (0..36).map(|i| i * 10).collect::<Vec<u16>>());
+    }
 }

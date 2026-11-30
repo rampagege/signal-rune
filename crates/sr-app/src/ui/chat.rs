@@ -79,7 +79,7 @@ pub fn conversation(s: &State, k: &Kit) -> El {
                     model::Extra::ViewOnce { viewed } => 1 + u64::from(*viewed),
                     _ => 0,
                 };
-                memo(&m.id, (dark, tag(&m.status), new_day, first_of_run, last_of_run, face, ready, busy, scale, reacts, voice, (text_state, flashed, unread, extra_sig, chosen, crate::i18n::en())), || {
+                memo(&m.id, (dark, tag(&m.status), new_day, first_of_run, last_of_run, face, ready, busy, scale, reacts, voice, (text_state, flashed, unread, extra_sig, chosen, crate::i18n::en(), s.name_place(&m.sender_aci))), || {
                     let row = message(s, m, is_group, dark, new_day, first_of_run, last_of_run, unread);
                     let row = if flashed { row.fill(signal_blue().alpha(0.16)) } else { row };
                     match chosen {
@@ -105,7 +105,22 @@ pub fn conversation(s: &State, k: &Kit) -> El {
         .virtual_rows_append_only()
         .selection_group(true);
 
-    let scroller = col().key("scroller").scroll(ScrollSpec::stick_bottom()).w_full().h_full().child(timeline)
+    // Someone is typing: Signal's bubble of three dots under the last message (in a group,
+    // beside their face). It scrolls with the messages.
+    let typing = s.typing_in.contains_key(&t.key).then(|| {
+        let dot = |i: u8| el().size(7.0, 7.0).radius(3.5).fill(k.c.text_base).looping(rune::LoopSpec::opacity(1.2, f64::from(i) * 0.2, 0.3, 0.95));
+        let bubble = row().key("typing-bubble").gap(4.0).px(13.0).h(34.0).radius(17.0).center_y().fill(k.c.bg_button_neutral)
+            .role("status").label(tr!("对方正在输入", "Typing"))
+            .child(dot(0)).child(dot(1)).child(dot(2));
+        let mut line = row().key("typing").w_full().px(20.0).pt(8.0).gap(8.0).items_end();
+        if is_group && let Some(aci) = s.typing_who.get(&t.key) {
+            let key = format!("c:{aci}");
+            let name = s.typing_in.get(&t.key).map(|(name, _)| name.clone()).unwrap_or_default();
+            line = line.child(badged(avatar(k, &key, &name, false, 28.0, s.avatars.get(&key)), 28.0, s.badges.get(&key), s.dark.get()));
+        }
+        line.child(bubble)
+    });
+    let scroller = col().key("scroller").scroll(ScrollSpec::stick_bottom()).w_full().h_full().child(timeline).child(typing.unwrap_or_else(|| el().key("typing")))
         .on_far_from_bottom(320.0, |s: &mut State, far| {
             s.far_from_bottom = far;
             if !far {
@@ -363,7 +378,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         }
         r
     };
-    let sender_line = (is_group && !m.mine && first_of_run).then(|| text(m.sender.clone()).font(k.ty.small_medium).color(name_color(&m.sender_aci, dark)));
+    let sender_line = (is_group && !m.mine && first_of_run).then(|| text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)));
     let content = if let model::Extra::Poll(p) = &m.extra {
         let mut b = col().w(300.0).px(14.0).py(10.0).gap(8.0).radius(18.0).fill(fill);
         if let Some(n) = sender_line {
@@ -416,20 +431,20 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
             c = col().gap(2.0).items_start();
         }
         if is_group && !m.mine && first_of_run {
-            c = c.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(&m.sender_aci, dark)));
+            c = c.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)));
         }
         c.child(text(m.body.trim().to_string()).font(crate::ui::ts(size, 400.0).lh(size * 1.1)).selectable(true)).child(meta_plain())
     } else if only_sticker {
         // Stickers float without a bubble, the time under them.
         let mut c = col().gap(2.0);
         if is_group && !m.mine && first_of_run {
-            c = c.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(&m.sender_aci, dark)));
+            c = c.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)));
         }
         c.child(visual(s, &k, &m.atts[0], 140.0, 140.0, None, None)).child(meta_plain())
     } else if m.body.is_empty() && m.atts.len() == 1 && m.atts[0].kind == AttKind::Voice && m.quote.is_none() {
         let mut b = col().w(280.0).px(10.0).py(8.0).gap(2.0).radius(18.0).fill(fill);
         if is_group && !m.mine && first_of_run {
-            b = b.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(&m.sender_aci, dark)).px(2.0));
+            b = b.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)).px(2.0));
         }
         b.child(voice_player(s, &k, &m.atts[0], fg, Some(meta)))
     } else if m.atts.iter().any(|a| matches!(a.kind, AttKind::Image | AttKind::Video)) {
@@ -439,7 +454,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         let mut bubble = col().max_w(520.0).px(if has_image { 4.0 } else { 12.0 }).py(if has_image { 4.0 } else { 7.0 }).gap(4.0).radius(18.0).fill(fill);
         let inner_px = if has_image { 8.0 } else { 0.0 };
         if is_group && !m.mine && first_of_run {
-            bubble = bubble.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(&m.sender_aci, dark)).px(inner_px));
+            bubble = bubble.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)).px(inner_px));
         }
         if let Some(q) = &m.quote {
             bubble = bubble.child(quote_block(s, &k, m, q, fg).mx(inner_px));
@@ -555,7 +570,7 @@ fn image_bubble(s: &State, k: &Kit, m: &Msg, show_sender: bool, fill: Color, fg:
     let width = photos.iter().map(|a| visual_size(s, a, MAX_W, MAX_H).0).fold(0.0, f32::max).max(180.0);
     let mut b = col().w(width).radius(18.0).fill(fill).clip_rounded(18.0);
     if show_sender {
-        b = b.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(&m.sender_aci, s.dark.get())).px(12.0).pt(7.0).pb(5.0));
+        b = b.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), s.dark.get())).px(12.0).pt(7.0).pb(5.0));
     }
     if let Some(q) = &m.quote {
         b = b.child(quote_block(s, k, m, q, fg).mx(6.0).mt(6.0).mb(4.0));

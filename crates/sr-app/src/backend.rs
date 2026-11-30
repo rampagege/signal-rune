@@ -146,7 +146,7 @@ pub enum Event {
     Unlinked(Result<(), String>),
     /// Unlinked for a fresh link: restart the app.
     Relaunch,
-    Typing { thread: String, name: String, started: bool },
+    Typing { thread: String, name: String, aci: String, started: bool },
     /// Our other device read the thread up to this sent timestamp.
     ReadUpTo { thread: String, ts: u64 },
     Privacy { read_receipts: bool, typing: bool },
@@ -174,6 +174,7 @@ pub enum Event {
     /// A group changed here (refresh its details and the list), or was created.
     GroupChanged(String),
     GroupCreated(String),
+    /// A group's members (ACI, name): for @mentions, and their order colours their names.
     Members { thread: String, members: Vec<(String, String)> },
     /// A vote, poll end or admin delete for a message in `thread`.
     Aimed { thread: String, aimed: model::Aimed },
@@ -1919,8 +1920,8 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: N
                                 let who = content.metadata.sender.raw_uuid().to_string();
                                 crate::prefs::ReceiptsBy::raise(&timestamps.iter().map(|t| (*t, who.clone(), status.rank())).collect::<Vec<_>>());
                                 out.send(Event::Receipt { status, timestamps });
-                            } else if let Some((thread, name, started)) = model::typing(&content, &names) {
-                                out.send(Event::Typing { thread, name, started });
+                            } else if let Some((thread, name, aci, started)) = model::typing(&content, &names) {
+                                out.send(Event::Typing { thread, name, aci, started });
                             } else if let Some(reads) = model::read_sync(&content, &names) {
                                 let mut latest: HashMap<String, u64> = HashMap::new();
                                 for (sender, ts) in reads {

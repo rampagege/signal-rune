@@ -233,6 +233,8 @@ pub struct State {
     expiry: HashMap<String, u64>,
     /// Who is typing in which thread, until when.
     pub typing_in: HashMap<String, (String, std::time::Instant)>,
+    /// Who it is (their ACI), for the face beside a group's typing bubble.
+    pub typing_who: HashMap<String, String>,
     /// Phone's privacy settings (synced): send read receipts, send typing indicators.
     pub read_receipts: bool,
     pub typing_indicators: bool,
@@ -424,6 +426,8 @@ pub struct State {
     pub status: String,
     /// A passing problem (send or sync failure), shown at the foot of the thread list.
     pub notice: Option<String>,
+    /// Each member's place in the open group's name colours (`ui::member_colors`).
+    pub name_places: HashMap<String, usize>,
     /// The call on screen, and its helper process while there is one.
     pub calls: call::Calls,
     /// The ring or ringback playing (whether it is the incoming one, and its player).
@@ -481,6 +485,7 @@ impl Default for State {
             read_marks: prefs::load_read_marks(),
             expiry: prefs::Expiry::load(),
             typing_in: HashMap::new(),
+            typing_who: HashMap::new(),
             read_receipts: true,
             typing_indicators: true,
             typing_out: None,
@@ -605,6 +610,7 @@ impl Default for State {
             waker: None,
             status: tr!("启动中…", "Starting…").into(),
             notice: None,
+            name_places: HashMap::new(),
             calls: call::Calls::default(),
             call_tone: None,
             call_logged: String::new(),
@@ -668,6 +674,8 @@ impl State {
         if let Some(old) = self.selected.clone() {
             self.stash_draft(&old);
         }
+        // The group's name colours from the members last known; the list is asked for again below.
+        self.name_places = self.members.get(key).map(|m| ui::member_colors(m.iter().map(|(aci, _)| aci))).unwrap_or_default();
         self.composer = composer_edit(self.drafts.get(key).cloned().unwrap_or_default());
         let end = self.composer.text.len();
         self.composer.set_caret(end);
@@ -706,10 +714,11 @@ impl State {
         self.clear_notified(key);
         self.composer.focused = true;
         self.suggest = None;
-        self.cmd(Cmd::OpenThread(key.to_string()));
+        // A group's members ahead of its messages: their order colours the senders' names.
         if key.starts_with("g:") && !self.members.contains_key(key) {
             self.cmd(Cmd::Members(key.to_string()));
         }
+        self.cmd(Cmd::OpenThread(key.to_string()));
     }
 
     /// Return in the search field: open the first match.
@@ -790,6 +799,11 @@ impl State {
             self.fetching.insert(a.key.clone());
             self.cmd(Cmd::Fetch { key: a.key.clone(), pointer: Box::new(p.clone()) });
         }
+    }
+
+    /// A sender's place in the open group's name colours (the first for someone not in it).
+    pub fn name_place(&self, aci: &str) -> usize {
+        self.name_places.get(aci).copied().unwrap_or(0)
     }
 
     // ---------- calls ----------
@@ -3225,6 +3239,9 @@ impl State {
                 }
             }
             Event::Members { thread, members } => {
+                if self.selected.as_deref() == Some(thread.as_str()) {
+                    self.name_places = ui::member_colors(members.iter().map(|(aci, _)| aci));
+                }
                 self.members.insert(thread, members);
             }
             Event::Aimed { thread, aimed } => {
@@ -3481,8 +3498,9 @@ impl State {
                     model::apply_reaction(&mut self.msgs, &react);
                 }
             }
-            Event::Typing { thread, name, started } => {
+            Event::Typing { thread, name, aci, started } => {
                 if started && self.typing_indicators {
+                    self.typing_who.insert(thread.clone(), aci);
                     self.typing_in.insert(thread, (name, std::time::Instant::now() + std::time::Duration::from_secs(15)));
                 } else {
                     self.typing_in.remove(&thread);
@@ -3894,6 +3912,9 @@ fn on_focus(s: &mut State, focused: bool, tx: &mut Tx) {
 
 /// Fictional data for headless layout checks.
 fn demo(s: &mut State) {
+    // The demo group's six members; in ACI order Bob is the fourth (Signal's orange-red).
+    s.members.insert("g:1".into(), ["aci-A1", "aci-A2", "aci-Alice 王", "aci-Bob", "aci-Carol", "me"].iter().map(|aci| (aci.to_string(), aci.to_string())).collect());
+    s.name_places = ui::member_colors(s.members["g:1"].iter().map(|(aci, _)| aci));
     let now = model::now_millis();
     let min = 60_000;
     let row = |key: &str, title: &str, is_group: bool, is_self: bool, ago: u64, preview: &str, mine: bool, status: Status, unread: u32| ThreadRow {
@@ -4445,6 +4466,12 @@ fn main() {
                     "general" => {
                         s.settings_open = true;
                         s.settings_page = SettingsPage::General;
+                    }
+                    // Bob is typing in the group: the bubble under the messages.
+                    "typing" => {
+                        s.replying = None;
+                        s.typing_who.insert("g:1".into(), "aci-Bob".into());
+                        s.typing_in.insert("g:1".into(), ("Bob".into(), std::time::Instant::now() + std::time::Duration::from_secs(15)));
                     }
                     // A call with Bob: coming in, placed and ringing there, and connected.
                     "call-idle" | "call-in" | "call-out" | "call-on" => {
