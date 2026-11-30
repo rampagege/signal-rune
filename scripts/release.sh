@@ -32,12 +32,19 @@ LEAKS=$(strings "$BIN" | grep -c -e "$HOME" -e "/Users/" || true)
 if [ "$LEAKS" != "0" ]; then echo "the binary still names a local path ($LEAKS); not publishing"; exit 1; fi
 # Memory within budget (pictures and bytes follow the screen), or nothing is published.
 ./scripts/mem-check.sh "$BIN"
+# The call helper, built the same way (its own workspace and target dir), and as clean of paths.
+source scripts/bundle.sh
+SR_CALL_HELPER="$(RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$PWD=." build_call_helper "$CARGO_TARGET_DIR/call")"
+export SR_CALL_HELPER
+LEAKS=$(strings "$SR_CALL_HELPER" | grep -c -e "$HOME" || true)
+if [ "$LEAKS" != "0" ]; then echo "the call helper still names a local path ($LEAKS); not publishing"; exit 1; fi
 
 OUT="$CARGO_TARGET_DIR/out-$VERSION"
 rm -rf "$OUT"; mkdir -p "$OUT"
-source scripts/bundle.sh
 make_bundle "$BIN" "$OUT" "sr release"
 codesign --verify --deep --strict "$OUT/sr.app"
+# The bundle's own helper works: two of them call each other, driven by the bundle's sr.
+"$OUT/sr.app/Contents/MacOS/sr" --call-selftest
 ZIP="$OUT/sr-$VERSION.zip"
 (cd "$OUT" && ditto -c -k --keepParent sr.app "$(basename "$ZIP")")
 "$BIN" --release-sign "$ZIP" >/dev/null

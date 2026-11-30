@@ -192,9 +192,60 @@ fn verify_with(bytes: &[u8], sig: &[u8], key: &presage::libsignal_service::proto
     public == PUBLIC_KEY && verify(bytes, &base64::engine::general_purpose::STANDARD.encode(sig))
 }
 
+/// The release notes in the interface's language. Notes are written as a Chinese paragraph
+/// and an English one, a blank line between: the Chinese paragraphs for a Chinese interface,
+/// the others for an English one. Notes in one language only show whole.
+pub fn notes_for(notes: &str, english: bool) -> String {
+    let notes = notes.replace("\r\n", "\n");
+    // Chinese by weight, not by a single character: English notes may quote a Chinese label,
+    // and Chinese ones name commands and files.
+    let chinese = |p: &str| {
+        let han = p.chars().filter(|c| ('\u{4e00}'..='\u{9fff}').contains(c)).count();
+        han > 0 && han * 4 >= p.chars().filter(char::is_ascii_alphabetic).count()
+    };
+    let paragraphs: Vec<&str> = notes.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).collect();
+    let mine: Vec<&str> = paragraphs.iter().copied().filter(|p| chinese(p) != english).collect();
+    if mine.is_empty() { paragraphs.join("\n\n") } else { mine.join("\n\n") }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::newer;
+    use super::{newer, notes_for};
+
+    #[test]
+    fn notes_show_in_the_interface_language() {
+        let both = "- 修复：崩溃。\n- 新图标。\r\n\r\n- Fixed: a crash.\n- New icon.";
+        assert_eq!(notes_for(both, false), "- 修复：崩溃。\n- 新图标。");
+        assert_eq!(notes_for(both, true), "- Fixed: a crash.\n- New icon.");
+        // One language only: shown as it is, whatever the interface's.
+        assert_eq!(notes_for("- Fixed: a crash.", false), "- Fixed: a crash.");
+        assert_eq!(notes_for("- 修复：崩溃。", true), "- 修复：崩溃。");
+        // Each paragraph by what it mostly is: English may quote a Chinese label, Chinese a file.
+        let quoting = "- 发布前运行 scripts/mem-check.sh 实测内存。\n\n- Click “始终允许” (Always Allow) when the Keychain asks.";
+        assert_eq!(notes_for(quoting, false), "- 发布前运行 scripts/mem-check.sh 实测内存。");
+        assert_eq!(notes_for(quoting, true), "- Click “始终允许” (Always Allow) when the Keychain asks.");
+    }
+
+    /// The notes in the repo read right in both languages: the same number of items each
+    /// (from 0.1.2 on; before that they were Chinese only).
+    #[test]
+    fn every_release_has_its_notes_in_both_languages() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/releases");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(dir).expect("docs/releases").flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let notes = std::fs::read_to_string(entry.path()).expect("notes");
+            let (zh, en) = (notes_for(&notes, false), notes_for(&notes, true));
+            seen += 1;
+            if matches!(name.as_str(), "0.1.0.md" | "0.1.1.md") {
+                continue;
+            }
+            assert_ne!(zh, en, "{name}: one language only, or no blank line between the two");
+            assert_eq!(zh.lines().count(), en.lines().count(), "{name}: an item is missing in one language");
+            assert!(!en.chars().any(|c| ('\u{3000}'..='\u{303f}').contains(&c) || c == '，' || c == '：'), "{name}: Chinese punctuation in the English notes");
+        }
+        assert!(seen >= 7);
+    }
 
     #[test]
     fn versions_compare_by_number() {

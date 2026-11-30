@@ -10,6 +10,8 @@ WORK="$(mktemp -d)"
 # The neutral signing identity, made once (see make-signing-identity.sh).
 [ -n "${SR_SIGN_IDENTITY:-}" ] || ./scripts/make-signing-identity.sh >/dev/null
 source scripts/bundle.sh
+SR_CALL_HELPER="$(build_call_helper)"
+export SR_CALL_HELPER
 make_bundle target/release/sr-app "$WORK"
 STAGE="$WORK/sr.app"
 

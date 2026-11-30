@@ -310,7 +310,10 @@ fn privacy(s: &State, k: &Kit, body: El) -> El {
             Switch::new(s.read_receipts).on_toggle(|s: &mut State| { let (r, t) = (!s.read_receipts, s.typing_indicators); s.set_privacy(r, t) }).build(k)))
         .child(setting(k, tr!("输入状态指示", "Typing indicators"), tr!("打字时让对方看到「正在输入…」，也显示对方的输入状态。和手机同步。", "Show “typing…” while you type, and see when others type. Shared with your phone."),
             Switch::new(s.typing_indicators).on_toggle(|s: &mut State| { let (r, t) = (s.read_receipts, !s.typing_indicators); s.set_privacy(r, t) }).build(k)));
-    body.child(lock).child(keychain).child(receipts)
+    let calls = card(k)
+        .child(setting(k, tr!("始终中继通话", "Always relay calls"), tr!("所有通话都经 Signal 的服务器中转，对方看不到你的 IP 地址，通话质量可能略降。还没接受的陌生人来电总是中继。只对这台设备生效。", "Relay every call through Signal's servers, so the other side never sees your IP address; call quality may drop a little. Calls with people you haven't accepted are always relayed. For this device only."),
+            Switch::new(s.prefs.always_relay_calls).on_toggle(|s: &mut State| s.set_prefs(|p| p.always_relay_calls = !p.always_relay_calls)).build(k)));
+    body.child(lock).child(keychain).child(receipts).child(calls)
 }
 
 fn about(s: &State, k: &Kit, body: El) -> El {
@@ -332,7 +335,7 @@ fn about(s: &State, k: &Kit, body: El) -> El {
     if let U::Ready { notes, .. } | U::Available(crate::update::Release { notes, .. }) = &s.update
         && !notes.is_empty()
     {
-        updates = updates.child(col().px(14.0).pb(12.0).child(text(notes.clone()).font(k.ty.small).color(k.c.text_muted).wrap()));
+        updates = updates.child(col().px(14.0).pb(12.0).child(text(crate::update::notes_for(notes, crate::i18n::en())).font(k.ty.small).color(k.c.text_muted).wrap()));
     }
     let updates = updates.child(setting(k, tr!("自动下载更新", "Download updates automatically"), tr!("有新版本时在后台下载并校验，重启时安装。", "Downloads and checks new versions in the background; they install on restart."),
         Switch::new(s.prefs.auto_update).on_toggle(|s: &mut State| s.set_prefs(|p| p.auto_update = !p.auto_update)).build(k)));

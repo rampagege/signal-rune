@@ -10,6 +10,7 @@ mod mem;
 mod mem_tests;
 mod backend;
 mod cache;
+mod call;
 mod model;
 mod prefs;
 mod secrets;
@@ -423,6 +424,12 @@ pub struct State {
     pub status: String,
     /// A passing problem (send or sync failure), shown at the foot of the thread list.
     pub notice: Option<String>,
+    /// The call on screen, and its helper process while there is one.
+    pub calls: call::Calls,
+    /// The ring or ringback playing (whether it is the incoming one, and its player).
+    call_tone: Option<(bool, rune::Player)>,
+    /// What the log last said of the call (so each step is said once).
+    call_logged: String,
     /// System appearance, mirrored from the view so lazily built rows can read it.
     pub dark: std::cell::Cell<bool>,
     backend: Option<Handle>,
@@ -598,6 +605,9 @@ impl Default for State {
             waker: None,
             status: tr!("启动中…", "Starting…").into(),
             notice: None,
+            calls: call::Calls::default(),
+            call_tone: None,
+            call_logged: String::new(),
             dark: std::cell::Cell::new(true),
             backend: None,
             next_local: 0,
@@ -779,6 +789,134 @@ impl State {
             }
             self.fetching.insert(a.key.clone());
             self.cmd(Cmd::Fetch { key: a.key.clone(), pointer: Box::new(p.clone()) });
+        }
+    }
+
+    // ---------- calls ----------
+
+    /// How the call's helper is started for this device (it borrows nothing: it runs while
+    /// `calls` is being changed).
+    fn call_helper(&self) -> impl FnOnce(std::sync::mpsc::Sender<call::HelperEvent>) -> std::io::Result<call::Helper> + use<> {
+        let (device, waker) = (self.account.device_id, self.waker.clone());
+        move |events| {
+            call::Helper::start(device, true, events, move || {
+                if let Some(w) = &waker {
+                    w();
+                }
+            })
+        }
+    }
+
+    /// Whether a call with this chat hides this machine's address behind Signal's relays: when
+    /// set so, and with anyone whose chat isn't accepted yet (as Signal does).
+    fn call_hides_ip(&self, key: &str) -> bool {
+        self.prefs.always_relay_calls || self.is_request(key) || !self.threads.iter().any(|t| t.key == key)
+    }
+
+    /// Whether the open chat is someone to call: one person, accepted, not blocked, not us.
+    pub fn can_call(&self) -> bool {
+        let Some(key) = self.selected.as_deref() else { return false };
+        let Some(peer) = key.strip_prefix("c:") else { return false };
+        self.account.device_id != 0 && peer != self.account.aci && !self.is_blocked(key) && !self.is_request(key)
+    }
+
+    /// Call the person of the open chat (voice).
+    pub fn start_call(&mut self) {
+        if !self.can_call() {
+            return;
+        }
+        let Some(key) = self.selected.clone() else { return };
+        let peer = key.trim_start_matches("c:").to_string();
+        let (hide_ip, start) = (self.call_hides_ip(&key), self.call_helper());
+        let steps = self.calls.place(&peer, call::Media::Audio, hide_ip, start);
+        self.call_do(steps);
+    }
+
+    pub fn call_accept(&mut self) {
+        let steps = self.calls.accept();
+        self.call_do(steps);
+    }
+
+    /// Hang up, or decline the call that is ringing.
+    pub fn call_hangup(&mut self) {
+        let steps = self.calls.hangup();
+        self.call_do(steps);
+    }
+
+    pub fn call_mute(&mut self) {
+        let steps = self.calls.toggle_mute();
+        self.call_do(steps);
+    }
+
+    /// Carry out what the call asked for; true when there was anything.
+    fn call_do(&mut self, steps: Vec<call::Do>) -> bool {
+        let any = !steps.is_empty();
+        for step in steps {
+            match step {
+                call::Do::Send { to, to_device, call_id, signal } => {
+                    prefs::diag(&format!("call: send {}{}", signal.name(), to_device.map_or(String::new(), |d| format!(" to device {d}"))));
+                    self.cmd(Cmd::CallSend { to, to_device, call_id, signal });
+                }
+                call::Do::Prepare => self.cmd(Cmd::CallPrepare),
+                call::Do::Notice(text) => self.notice = Some(text),
+                call::Do::Changed => self.call_changed(),
+            }
+        }
+        any
+    }
+
+    /// The call moved on: the sound for where it is now, a notification for one coming in,
+    /// and a line in the log (what kind and which step; never who).
+    fn call_changed(&mut self) {
+        let call = self.calls.call.clone();
+        let tone = call.as_ref().and_then(|c| match c.phase {
+            call::Phase::Ringing if c.incoming => Some(true),
+            call::Phase::Starting | call::Phase::Ringing if !c.incoming => Some(false),
+            _ => None,
+        });
+        if tone != self.call_tone.as_ref().map(|(incoming, _)| *incoming) {
+            if let Some((_, player)) = self.call_tone.take() {
+                player.pause();
+            }
+            if let Some(incoming) = tone
+                && rune::tooling::headless_run().is_none()
+                && let Some(path) = voice::call_tone(incoming)
+            {
+                let player = rune::Player::audio(path.to_string_lossy().into_owned());
+                player.set_looping(true);
+                player.play();
+                self.call_tone = Some((incoming, player));
+            }
+        }
+        let Some(c) = call else {
+            self.call_logged.clear();
+            return;
+        };
+        let step = match c.phase {
+            call::Phase::Starting => "starting",
+            call::Phase::Ringing => "ringing",
+            call::Phase::Connecting => "connecting",
+            call::Phase::Connected { .. } => "connected",
+            call::Phase::Ended { .. } => "ended",
+        };
+        let line = format!(
+            "call: {} {:?}, {step}{}{}{}",
+            if c.incoming { "incoming" } else { "outgoing" },
+            c.media,
+            if c.hide_ip { ", address hidden" } else { "" },
+            c.relayed.map_or(String::new(), |r| if r { ", relayed".into() } else { ", direct".into() }),
+            c.reason.as_ref().map_or(String::new(), |r| format!(" ({r})")),
+        );
+        if line == self.call_logged {
+            return;
+        }
+        prefs::diag(&line);
+        self.call_logged = line;
+        // A call coming in starts ringing: say so, in case sr isn't in front.
+        if c.incoming && c.phase == call::Phase::Ringing && rune::tooling::headless_run().is_none() {
+            let key = format!("c:{}", c.peer);
+            let name = self.title_of(&key, &self.threads.iter().find(|t| t.key == key).map(|t| t.title.clone()).unwrap_or_default());
+            shell::notify(&format!("call-{}", c.call_id), &key, &name, tr!("语音来电", "Incoming voice call"), false);
         }
     }
 
@@ -3450,6 +3588,22 @@ impl State {
                 }
                 self.sticker_packs = packs;
             }
+            Event::CallSignal { from, device, call_id, signal, age_ms, their_key, our_key } => {
+                // Someone blocked doesn't ring here (their calls get no answer).
+                let key = format!("c:{from}");
+                if self.is_blocked(&key) || self.account.device_id == 0 {
+                    return;
+                }
+                prefs::diag(&format!("call: got {} from device {device}, {age_ms} ms old", signal.name()));
+                let (hide_ip, start) = (self.call_hides_ip(&key), self.call_helper());
+                let steps = self.calls.received(&from, device, call_id, signal, age_ms, &their_key, &our_key, hide_ip, start);
+                self.call_do(steps);
+            }
+            Event::CallRelays(servers) => {
+                prefs::diag(&format!("call: {} relay server entries", servers.len()));
+                let steps = self.calls.relays(servers);
+                self.call_do(steps);
+            }
             Event::StickerImage { key, bytes } => {
                 // Kept as it came; the picker decodes the ones it shows (`mount_images`).
                 self.undecodable.remove(&key);
@@ -4017,6 +4171,20 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             _ => s.open_once_after = None,
         }
     }
+    // The call: what its helper said since; its clock while it runs; an ended one cleared.
+    let mut call_moved = false;
+    if s.calls.active() {
+        let steps = s.calls.poll();
+        call_moved = s.call_do(steps);
+        match s.calls.call.as_ref().map(|c| c.phase) {
+            Some(call::Phase::Connected { .. }) => {
+                call_moved = true;
+                tx.wake_after(std::time::Duration::from_millis(500));
+            }
+            Some(call::Phase::Ended { .. }) => tx.wake_after(std::time::Duration::from_millis(250)),
+            _ => {}
+        }
+    }
     let zoom_moved = s.viewer.is_some() && s.zoom.poll(tx.clock(), tx);
     let expired_now = s.expire_due(tx);
     let recording = s.poll_recording(tx) | s.poll_search(tx) | s.poll_video(tx) | s.poll_update(tx);
@@ -4028,7 +4196,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(SETTLE - at.elapsed());
         }
     }
-    let mut changed = !ready.is_empty() || avatar_landed || preview_changed || zoom_moved || expired_now || recording || changed_view;
+    let mut changed = !ready.is_empty() || avatar_landed || preview_changed || zoom_moved || expired_now || recording || changed_view || call_moved;
     for k in ready {
         s.awaiting_size.remove(&k);
     }
@@ -4064,6 +4232,8 @@ fn main() {
     let tool = match (args.get(1).map(String::as_str), args.get(2)) {
         (Some("--release-keygen"), _) => Some(update::release::keygen()),
         (Some("--release-sign"), Some(file)) => Some(update::release::sign(std::path::Path::new(file))),
+        // The call helper beside this program: two of them call each other (no Signal, no microphone).
+        (Some("--call-selftest"), _) => Some(call::selftest().map(|line| println!("{line}")).map_err(|e| anyhow::anyhow!("call-selftest: {e}"))),
         // Fetch, check and unpack the latest release (whatever its version), without installing.
         (Some("--update-selftest"), _) => Some((|| {
             let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
@@ -4275,6 +4445,21 @@ fn main() {
                     "general" => {
                         s.settings_open = true;
                         s.settings_page = SettingsPage::General;
+                    }
+                    // A call with Bob: coming in, placed and ringing there, and connected.
+                    "call-idle" | "call-in" | "call-out" | "call-on" => {
+                        s.account.device_id = 2;
+                        s.selected = Some("c:b".into());
+                        let phase = if which == "call-on" { call::Phase::Connected { since: std::time::Instant::now() - std::time::Duration::from_secs(83) } } else { call::Phase::Ringing };
+                        if which != "call-idle" {
+                            s.calls.call = Some(call::Call::demo("b", which == "call-in", phase));
+                        }
+                    }
+                    // An update ready, with real notes (both languages; one shows).
+                    "update" => {
+                        s.settings_open = true;
+                        s.settings_page = SettingsPage::About;
+                        s.update = UpdateState::Ready { version: "0.1.6".into(), notes: include_str!("../../../docs/releases/0.1.6.md").trim().into(), app: "/nowhere/sr.app".into() };
                     }
                     "profile" => {
                         s.settings_open = true;

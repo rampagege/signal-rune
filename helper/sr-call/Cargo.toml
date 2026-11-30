@@ -1,7 +1,7 @@
-# Phase 0 of calls: RingRTC (Signal's calling library) in a process of its own, driven over
-# stdio, to see that it builds here, connects and carries video before anything in sr changes.
-# A workspace of its own: RingRTC pins another libsignal than sr, and WebRTC brings its own
-# BoringSSL.
+# sr's calls: RingRTC (Signal's calling library) in a process of its own, run by sr while a call
+# is on and driven over stdio (src/main.rs has the protocol).
+# A workspace of its own: RingRTC pins another libsignal than sr, and its WebRTC brings a
+# BoringSSL that can't share a program with sr's.
 [package]
 name = "sr-call"
 version = "0.0.0"

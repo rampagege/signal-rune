@@ -1,8 +1,17 @@
 #!/usr/bin/env bash
 # Shared by install-app.sh and release.sh: make_bundle <sr-app binary> <out dir> [identity]
-# writes <out dir>/sr.app (icon, Info.plist with the workspace version, signature).
+# writes <out dir>/sr.app (icon, Info.plist with the workspace version, signature), with the
+# call helper beside sr when SR_CALL_HELPER names one (build_call_helper builds it).
 # The identity defaults to "sr release" (scripts/make-signing-identity.sh makes it once);
 # SR_SIGN_IDENTITY overrides it.
+# Builds the call helper (helper/sr-call: RingRTC, a workspace of its own) and prints where it
+# is. Its target dir is $1 (default: its own); RUSTFLAGS and CFLAGS apply as for sr.
+build_call_helper() {
+  local target="${1:-$PWD/helper/sr-call/target}"
+  (cd helper/sr-call && CARGO_TARGET_DIR="$target" cargo build --release >&2)
+  echo "$target/release/sr-call"
+}
+
 make_bundle() {
   local bin="$1" out="$2" identity="${3:-${SR_SIGN_IDENTITY:-sr release}}"
   local stage="$out/sr.app" work
@@ -10,6 +19,8 @@ make_bundle() {
   rm -rf "$stage"
   mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Resources"
   cp "$bin" "$stage/Contents/MacOS/sr"
+  # Calls: the helper beside sr, where sr looks for it.
+  if [ -n "${SR_CALL_HELPER:-}" ]; then cp "$SR_CALL_HELPER" "$stage/Contents/MacOS/sr-call"; fi
 
   # Icon: rendered by the app itself, headless.
   "$bin" --snap "$work/icon.png" --scene icon --size 512x512 --scale 2 >/dev/null 2>&1
@@ -38,14 +49,16 @@ make_bundle() {
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
   <key>NSHighResolutionCapable</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>sr 使用麦克风录制语音消息。</string>
+  <key>NSMicrophoneUsageDescription</key><string>sr 使用麦克风录制语音消息和进行通话。(sr uses the microphone for voice messages and calls.)</string>
 </dict></plist>
 PLIST
   rm -rf "$work"
 
   # A stable identity keeps the Keychain's "Always Allow" and the notification permission
   # across updates; without one, sign ad hoc (macOS asks again after each update).
-  if security find-certificate -c "$identity" >/dev/null 2>&1 && codesign --force --deep --sign "$identity" "$stage" >/dev/null 2>&1; then
+  # The helper first (nested code is signed before what holds it), then the bundle.
+  local helper="$stage/Contents/MacOS/sr-call"
+  if security find-certificate -c "$identity" >/dev/null 2>&1 && { [ ! -f "$helper" ] || codesign --force --sign "$identity" --identifier dev.signal-rune.sr.call "$helper" >/dev/null 2>&1; } && codesign --force --deep --sign "$identity" "$stage" >/dev/null 2>&1; then
     echo "signed with: $identity"
   else
     codesign --force --deep --sign - "$stage" >/dev/null 2>&1

@@ -24,11 +24,12 @@ primary device.
 - **Groups**: create, rename, change the photo, members and admins, group links, leave
 - **Privacy**: disappearing and view-once messages, message requests, blocking, an encrypted local store, an optional
   app lock
+- **Calls** (experimental): one-to-one voice calls
 - Search across chats or within one, archive, the phone's chat folders, per-chat drafts, keyboard shortcuts
 - Chinese and English interface, following the system language (Settings → General → Language)
 - Updates itself from signed GitHub releases
 
-Not included: voice and video calls, stories, payments.
+Not included: video and group calls, stories, payments.
 
 ## Install
 
@@ -50,6 +51,9 @@ Later versions install themselves (Settings → About → Software update), with
 - Giphy, only when you open the GIF picker, through Signal's content proxy (Giphy sees the search, not your IP).
 - The website a link you send points to: with link previews on (the phone's setting), sr fetches that page directly
   to build the preview, so the site sees your IP.
+- In a call: the other person's device, directly, so each side sees the other's IP address; or only
+  Signal's relay servers, with "Always relay calls" on (Settings → Privacy) and with anyone whose
+  chat you haven't accepted.
 - GitHub, to check for and download updates.
 
 No telemetry. Messages, keys and downloaded attachments stay on your Mac, encrypted; videos and voice messages are

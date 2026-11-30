@@ -1,6 +1,7 @@
 //! Screens: unlock, link (QR), main (nav rail | thread list | conversation) and settings.
 
 mod avatar;
+mod call_bar;
 mod chat;
 mod details;
 mod picker;
@@ -75,6 +76,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Main if s.locked => locked(s, &k),
         Screen::Main => {
             let main = if s.settings_open { settings::page(s, &k) } else { row().grow(1.0).h_full().min_w(0.0).child(sidebar::sidebar(s, &k)).child(chat::conversation(s, &k)) };
+            // A call shows over whatever is open.
+            let main = match call_bar::bar(s, &k) {
+                Some(bar) => col().grow(1.0).h_full().min_w(0.0).child(bar).child(main),
+                None => main,
+            };
             let leading = cx.chrome_insets().leading;
             row().w_full().h_full().child(rail(s, &k, leading)).child(main)
         }

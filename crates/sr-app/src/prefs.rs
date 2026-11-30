@@ -27,6 +27,9 @@ pub struct Prefs {
     pub notify_preview: Preview,
     pub notify_sound: bool,
     pub dock_badge: bool,
+    /// Calls always go through Signal's relays, so the other side never sees this machine's
+    /// address (as Signal's "Always relay calls").
+    pub always_relay_calls: bool,
     pub launch_at_login: bool,
     /// Closing the window keeps sr running in the menu bar (and receiving).
     pub close_to_menubar: bool,
@@ -89,6 +92,7 @@ impl Default for Prefs {
             notify_preview: Preview::NameAndText,
             notify_sound: false,
             dock_badge: true,
+            always_relay_calls: false,
             launch_at_login: false,
             close_to_menubar: true,
             auto_update: true,

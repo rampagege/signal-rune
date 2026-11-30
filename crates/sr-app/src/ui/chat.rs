@@ -31,7 +31,10 @@ pub fn conversation(s: &State, k: &Kit) -> El {
         .on_press(|s: &mut State| s.open_details())
         .child(badged(avatar(k, &t.key, &shown_title, t.is_self, 32.0, s.avatars.get(&t.key)), 32.0, s.badges.get(&t.key), s.dark.get()))
         .child(titles);
-    let header = row().key("header").h(TITLEBAR).px(16.0).gap(10.0).center_y().window_drag().child(who);
+    let mut header = row().key("header").h(TITLEBAR).px(16.0).gap(10.0).center_y().window_drag().child(who);
+    if s.can_call() && s.calls.call.is_none() {
+        header = header.child(el().grow(1.0)).child(round_button(k, &icons::PHONE, tr!("语音通话", "Voice call"), false).key("call-button").on_press(|s: &mut State| s.start_call()));
+    }
 
     let is_group = t.is_group;
     let timeline = col().key("timeline").growth(GrowthSpec::default())

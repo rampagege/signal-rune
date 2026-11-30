@@ -41,6 +41,10 @@ pub enum Cmd {
     Gifs { seq: u64, query: Option<String>, offset: u32 },
     /// A file from Giphy's CDN; answered with `Event::GifBytes` under the same key.
     GifFetch { key: String, url: String },
+    /// A call is starting: ask Signal for its relay servers; answered with `Event::CallRelays`.
+    CallPrepare,
+    /// Send a call's signaling to `to` (an ACI): to one of their devices, or all.
+    CallSend { to: String, to_device: Option<u32>, call_id: u64, signal: crate::call::Signal },
     /// Download an attachment; answered with `Event::Fetched`.
     Fetch { key: String, pointer: Box<presage::proto::AttachmentPointer> },
     /// Download an attachment into the disk cache if it isn't there, without an answer: a
@@ -187,6 +191,11 @@ pub enum Event {
     Stickers { recent: Vec<model::StickerRef>, packs: Vec<model::PackView> },
     /// One sticker's image for the picker (key from `StickerRef::key`).
     StickerImage { key: String, bytes: Vec<u8> },
+    /// Call signaling from `from` (an ACI), `age_ms` old, with the two accounts' identity
+    /// keys (hex), which RingRTC binds the call's media keys to.
+    CallSignal { from: String, device: u32, call_id: u64, signal: crate::call::Signal, age_ms: u64, their_key: String, our_key: String },
+    /// Signal's relay servers for a call (none when it gave none).
+    CallRelays(Vec<crate::call::IceServer>),
     SendResult { thread: String, local_id: String, ts: u64, error: Option<String> },
     /// Connection state, shown by the title when not online.
     Status(String),
@@ -383,6 +392,20 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
         Err(e) => crate::prefs::diag(&format!("chat states: {e:#}")),
     }
     // The sticker shelf loads when the picker first shows it (`Cmd::LoadStickers`).
+
+    // A call's signaling goes out in the order RingRTC made it (the offer before its candidates).
+    let (call_tx, mut call_rx) = tmpsc::unbounded_channel::<(String, presage::proto::CallMessage)>();
+    tokio::task::spawn_local({
+        let mut m = manager.clone();
+        async move {
+            while let Some((to, message)) = call_rx.recv().await {
+                let Ok(uuid) = to.parse::<presage::libsignal_service::prelude::Uuid>() else { continue };
+                if let Err(e) = m.send_message(ServiceId::Aci(uuid.into()), message, model::now_millis()).await {
+                    crate::prefs::diag(&format!("call: signaling not sent: {e}"));
+                }
+            }
+        }
+    });
 
     let mut manager = manager;
     let mut searching: Option<tokio::task::JoinHandle<()>> = None;
@@ -676,6 +699,22 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                     let result = crate::gif::search(query.as_deref(), offset).await.map_err(|e| format!("{e:#}"));
                     o.send(Event::Gifs { seq, offset, result });
                 });
+            }
+            Cmd::CallPrepare => {
+                let (m, o) = (manager.clone(), out.clone());
+                tokio::task::spawn_local(async move {
+                    let relays = match m.calling_relays().await {
+                        Ok(list) => list,
+                        Err(e) => {
+                            crate::prefs::diag(&format!("call: no relay servers: {e}"));
+                            Vec::new()
+                        }
+                    };
+                    o.send(Event::CallRelays(ice_servers(relays)));
+                });
+            }
+            Cmd::CallSend { to, to_device, call_id, signal } => {
+                let _ = call_tx.send((to, crate::call::to_proto(call_id, &signal, to_device)));
             }
             Cmd::GifFetch { key, url } => {
                 let o = out.clone();
@@ -1362,6 +1401,51 @@ async fn details(manager: &mut Manager<SqliteStore, Registered>, key: &str, name
     d
 }
 
+/// Signal's relay servers as RingRTC takes them, as Signal Desktop lists them: each relay
+/// by its addresses under its host name (so TLS checks the name), then by its names.
+fn ice_servers(relays: Vec<presage::libsignal_service::websocket::calling::TurnServer>) -> Vec<crate::call::IceServer> {
+    relays
+        .into_iter()
+        .flat_map(|r| {
+            let by_ip = crate::call::IceServer { username: r.username.clone(), password: r.password.clone(), hostname: r.hostname.clone().unwrap_or_default(), urls: r.urls_with_ips };
+            let by_name = crate::call::IceServer { username: r.username, password: r.password, hostname: String::new(), urls: r.urls };
+            [by_ip, by_name]
+        })
+        .filter(|s| !s.urls.is_empty())
+        .collect()
+}
+
+/// The call signaling in `content`, each piece as an `Event::CallSignal` (none for a message
+/// meant for another of our devices).
+async fn call_signals(manager: &Manager<SqliteStore, Registered>, content: &presage::libsignal_service::content::Content) -> Vec<Event> {
+    use presage::libsignal_service::content::ContentBody;
+    use presage::libsignal_service::protocol::{IdentityKeyStore as _, ProtocolAddress};
+    use presage::store::Store as _;
+    let ContentBody::CallMessage(cm) = &content.body else { return Vec::new() };
+    let ours = u32::from(manager.device_id());
+    if cm.destination_device_id.is_some_and(|d| d != ours) {
+        return Vec::new();
+    }
+    let signals = crate::call::from_proto(cm);
+    if signals.is_empty() {
+        return Vec::new();
+    }
+    // The identity keys without their type byte, as RingRTC (and Signal Desktop) take them.
+    let ps = manager.store().aci_protocol_store();
+    let sender = &content.metadata.sender;
+    let their = ps.get_identity(&ProtocolAddress::new(sender.service_id_string(), content.metadata.sender_device)).await.ok().flatten();
+    let our = ps.get_identity_key_pair().await.ok();
+    let (Some(their), Some(our)) = (their, our) else {
+        crate::prefs::diag("call: signaling dropped: an identity key is missing");
+        return Vec::new();
+    };
+    let (their_key, our_key) = (hex::encode(their.public_key().public_key_bytes()), hex::encode(our.identity_key().public_key().public_key_bytes()));
+    let age_ms = model::now_millis().saturating_sub(content.metadata.server_timestamp.timestamp_millis().max(0) as u64);
+    let from = sender.raw_uuid().to_string();
+    let device = u32::from(content.metadata.sender_device);
+    signals.into_iter().map(|(call_id, signal)| Event::CallSignal { from: from.clone(), device, call_id, signal, age_ms, their_key: their_key.clone(), our_key: our_key.clone() }).collect()
+}
+
 /// The safety number with a person (version 2, ACI-based, as Signal shows it).
 async fn safety_number(manager: &Manager<SqliteStore, Registered>, uuid: presage::libsignal_service::prelude::Uuid) -> Option<String> {
     use presage::libsignal_service::protocol::{DeviceId, Fingerprint, IdentityKeyStore as _, ProtocolAddress};
@@ -1825,6 +1909,10 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: N
                         Received::QueueEmpty => out.send(Event::Status(tr!("在线 · 已同步", "Online · synced").into())),
                         Received::DecryptionError(_) => {}
                         Received::Content(content) => {
+                            // A call's signaling goes to the call (its offer also leaves a line in the chat, below).
+                            for signal in call_signals(&manager, &content).await {
+                                out.send(signal);
+                            }
                             if let Some((status, timestamps)) = model::receipt(&content, &names) {
                                 crate::prefs::diag(&format!("receipt {:?} for {} message(s), newest {}", status, timestamps.len(), timestamps.iter().max().copied().unwrap_or(0)));
                                 crate::prefs::Receipts::raise(&timestamps, status.rank());

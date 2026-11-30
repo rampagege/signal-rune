@@ -1,25 +1,37 @@
-//! Phase 0 of calls: one RingRTC endpoint in a process of its own.
+//! sr's calls: one RingRTC endpoint in a process of its own, run by sr only while a call is on.
 //!
-//! Commands come in as JSON lines on stdin and events go out as JSON lines on stdout, which is
-//! how sr would drive it: sr carries the signaling (as Signal `CallMessage`s; here `run.py`
-//! passes it between two of these), this process does the media.
+//! sr carries the signaling (as Signal `CallMessage`s) and draws the call; this process does
+//! the media. It is a separate program because RingRTC's WebRTC and sr's libsignal each bring
+//! a BoringSSL, and so that a call costs sr nothing when there is none.
 //!
-//! In:  {"cmd":"call","peer":"B","call_id":1,"video":true}
-//!      {"cmd":"accept","call_id":1} | {"cmd":"hangup"} | {"cmd":"quit"}
-//!      {"cmd":"signal","from":"A","device":1,"call_id":1,"msg":{…}}     (what the peer's "signal" event said)
-//!      {"cmd":"video","w":640,"h":360,"fps":30}                          (send a generated picture)
-//!      {"cmd":"snapshot","path":"/tmp/frame.png"}                        (save the next frame received)
-//!      {"cmd":"audio"}                                                   (open the default microphone and speakers now;
-//!                                                                         or start with --audio to have them from the start)
-//! Out: {"ev":"ready"} | {"ev":"signal","to":"B","call_id":1,"msg":{…}} | {"ev":"state",…}
-//!      {"ev":"video","frames":30,"w":640,"h":360} | {"ev":"snapshot",…} | {"ev":"route",…} | {"ev":"levels",…}
+//! JSON lines: commands on stdin, events on stdout (logs on stderr; SR_CALL_LOG=info for more).
+//!
+//!     sr-call <our device id> [--no-audio] [--levels]
+//!
+//! In:  {"cmd":"call","peer":"<aci>","call_id":1,"video":false}
+//!      {"cmd":"proceed","call_id":1,"hide_ip":false,"ice":[{"username":"","password":"","hostname":"","urls":["turn:…"]}]}
+//!      {"cmd":"accept","call_id":1}
+//!      {"cmd":"hangup"}                       (ends the call; declines one that is ringing)
+//!      {"cmd":"mute","on":true}
+//!      {"cmd":"signal","from":"<aci>","device":1,"call_id":1,"age_ms":0,"their_key":"<hex>","our_key":"<hex>","msg":{…}}
+//!      {"cmd":"video","w":640,"h":360,"fps":30} | {"cmd":"snapshot","path":"…"}     (a generated picture; a received frame saved)
+//!      {"cmd":"quit"}
+//! Out: {"ev":"ready","device":1}
+//!      {"ev":"signal","to":"<aci>","to_device":null,"call_id":1,"msg":{…}}
+//!      {"ev":"state","peer":"<aci>","call_id":1,"state":"incoming|outgoing|ringing|connecting|connected|ended|rejected|concluded","media":"audio","reason":"RemoteHangup"}
+//!      {"ev":"remote_audio","on":true} | {"ev":"remote_video","on":true} | {"ev":"route","relayed":false}
+//!      {"ev":"levels","captured":0,"received":0} | {"ev":"video","frames":30,"w":640,"h":360} | {"ev":"snapshot",…} | {"ev":"error","what":"…"}
+//!
+//! `msg` is Signal's `CallMessage`, opaque bytes in hex:
+//!      {"type":"offer","media":"audio|video","opaque":"…"} | {"type":"answer","opaque":"…"}
+//!      {"type":"ice","candidates":["…"]} | {"type":"hangup","kind":0,"device":0} | {"type":"busy"}
 
 use std::{
     collections::{HashMap, HashSet},
     io::BufRead,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -66,20 +78,21 @@ static LOG: StderrLog = StderrLog;
 
 #[derive(Clone)]
 struct Endpoint {
-    id: PeerId,
     device: DeviceId,
     actor: Actor<State>,
 }
 
 struct State {
-    id: PeerId,
     device: DeviceId,
-    pcf: PeerConnectionFactory,
+    /// Kept for the life of the endpoint (its tracks and devices).
+    _pcf: PeerConnectionFactory,
     call_manager: CallManager<NativePlatform>,
-    context: NativeCallContext,
     audio_track: AudioTrack,
     video_track: VideoTrack,
     video_source: VideoSource,
+    sink: Sink,
+    /// Report audio levels twice a second (`--levels`, for the tests).
+    levels: bool,
     actor: Actor<Self>,
     /// The generated picture being sent: its size, the frame interval and how many went out.
     sending: Option<(u32, u32, Duration, u64)>,
@@ -89,8 +102,10 @@ struct State {
 #[derive(Clone)]
 struct Sink {
     frames: Arc<AtomicU64>,
-    snapshot: Arc<Mutex<Option<PathBuf>>>,
 }
+
+/// Where the next received frame is saved (the sink is cloned by WebRTC, so this is shared).
+static SNAPSHOT: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(Mutex::default);
 
 impl VideoSink for Sink {
     fn on_video_frame(&self, _demux_id: DemuxId, frame: VideoFrame) {
@@ -99,7 +114,7 @@ impl VideoSink for Sink {
         if n % 30 == 0 {
             emit(json!({"ev": "video", "frames": n, "w": w, "h": h}));
         }
-        let Some(path) = self.snapshot.lock().unwrap().take() else { return };
+        let Some(path) = SNAPSHOT.lock().unwrap().take() else { return };
         // What a UI would draw: the frame as RGBA.
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         let ok = frame.to_rgba(&mut rgba) && save_png(&path, w, h, &rgba).is_ok();
@@ -120,37 +135,29 @@ fn save_png(path: &PathBuf, w: u32, h: u32, rgba: &[u8]) -> std::result::Result<
 }
 
 impl Endpoint {
-    /// `audio`: open the default microphone and speakers from the start.
-    fn start(id: &str, device: DeviceId, audio: bool, stopper: &Stopper) -> Result<Self> {
-        let id = PeerId::from(id);
-        let actor = Actor::start(format!("endpoint-{id}"), stopper.clone(), {
-            let id = id.clone();
-            move |actor| {
-                let endpoint = Endpoint { id: id.clone(), device, actor: actor.clone() };
-                // Real sockets (not the simulated network of RingRTC's own example).
-                let mut pcf = PeerConnectionFactory::new(&pcf::AudioConfig::default(), false, "", None)?;
-                if audio {
-                    ringrtc::bin::utils::audio::set_default_audio_devices(&mut pcf)?;
-                }
-                let platform = NativePlatform::new(pcf.clone(), Box::new(endpoint.clone()), true, Box::new(endpoint.clone()), Box::new(endpoint.clone()));
-                let call_manager = CallManager::new(platform, http::DelegatingClient::new(endpoint))?;
-                let audio_track = pcf.create_outgoing_audio_track()?;
-                let video_source = pcf.create_outgoing_video_source()?;
-                let video_track = pcf.create_outgoing_video_track(&video_source)?;
-                // Muted unless asked: phase 0 doesn't open the microphone on its own.
-                audio_track.set_enabled(audio);
-                let sink = Sink { frames: Arc::default(), snapshot: SNAPSHOT.clone() };
-                // No relay servers: both ends are on this machine. (sr would pass Signal's TURN servers.)
-                let context = NativeCallContext::new(false, vec![IceServer::none()], audio_track.clone(), video_track.clone(), Box::new(sink));
-                Ok(State { id, device, pcf, call_manager, context, audio_track, video_track, video_source, actor, sending: None })
+    /// `audio`: open the default microphone and speakers (a call without them still connects).
+    fn start(device: DeviceId, audio: bool, levels: bool, stopper: &Stopper) -> Result<Self> {
+        let actor = Actor::start("endpoint".to_string(), stopper.clone(), move |actor| {
+            let endpoint = Endpoint { device, actor: actor.clone() };
+            // Real sockets (not the simulated network of RingRTC's own example).
+            let mut pcf = PeerConnectionFactory::new(&pcf::AudioConfig::default(), false, "", None)?;
+            // Devices before the call, as RingRTC's example does. None found (no microphone,
+            // say) is said and the call goes on without.
+            if audio && let Err(e) = ringrtc::bin::utils::audio::set_default_audio_devices(&mut pcf) {
+                emit(json!({"ev": "error", "what": format!("audio devices: {e}")}));
             }
+            let platform = NativePlatform::new(pcf.clone(), Box::new(endpoint.clone()), true, Box::new(endpoint.clone()), Box::new(endpoint.clone()));
+            let call_manager = CallManager::new(platform, http::DelegatingClient::new(endpoint))?;
+            let audio_track = pcf.create_outgoing_audio_track()?;
+            let video_source = pcf.create_outgoing_video_source()?;
+            let video_track = pcf.create_outgoing_video_track(&video_source)?;
+            audio_track.set_enabled(audio);
+            video_track.set_enabled(false);
+            Ok(State { device, _pcf: pcf, call_manager, audio_track, video_track, video_source, sink: Sink { frames: Arc::default() }, levels, actor, sending: None })
         })?;
-        Ok(Endpoint { id, device, actor })
+        Ok(Endpoint { device, actor })
     }
 }
-
-/// Where the next received frame is saved, shared with the sink (which WebRTC clones).
-static SNAPSHOT: std::sync::LazyLock<Arc<Mutex<Option<PathBuf>>>> = std::sync::LazyLock::new(Arc::default);
 
 impl State {
     fn command(&mut self, c: &Value) -> Result<()> {
@@ -160,8 +167,30 @@ impl State {
                 let media = if c["video"].as_bool() == Some(true) { CallMediaType::Video } else { CallMediaType::Audio };
                 self.call_manager.create_outgoing_call(PeerId::from(c["peer"].as_str().unwrap_or("")), call_id(), media, self.device);
             }
+            "proceed" => {
+                // Signal's relay servers; with `hide_ip` only they are used, so the other side
+                // never learns this machine's address.
+                let text = |v: &Value| v.as_str().unwrap_or("").to_string();
+                let mut ice: Vec<IceServer> = c["ice"]
+                    .as_array()
+                    .map(|list| list.iter().map(|s| IceServer::new(text(&s["username"]), text(&s["password"]), text(&s["hostname"]), s["urls"].as_array().map(|u| u.iter().map(text).collect()).unwrap_or_default())).collect())
+                    .unwrap_or_default();
+                if ice.is_empty() {
+                    ice.push(IceServer::none());
+                }
+                let context = NativeCallContext::new(c["hide_ip"].as_bool() == Some(true), ice, self.audio_track.clone(), self.video_track.clone(), Box::new(self.sink.clone()));
+                let levels = self.levels.then_some(Duration::from_millis(500));
+                self.call_manager.proceed(call_id(), context, CallConfig::default(), levels);
+            }
             "accept" => self.call_manager.accept_call(call_id()),
             "hangup" => self.call_manager.hangup(),
+            "mute" => {
+                let on = c["on"].as_bool() != Some(false);
+                self.audio_track.set_enabled(!on);
+                if let Ok(mut connection) = self.call_manager.active_connection() {
+                    connection.update_sender_status(signaling::SenderStatus { audio_enabled: Some(!on), ..Default::default() })?;
+                }
+            }
             "signal" => self.received(c)?,
             "video" => {
                 let (w, h) = (c["w"].as_u64().unwrap_or(640) as u32, c["h"].as_u64().unwrap_or(360) as u32);
@@ -177,14 +206,6 @@ impl State {
                 }
             }
             "snapshot" => *SNAPSHOT.lock().unwrap() = c["path"].as_str().map(PathBuf::from),
-            "audio" => {
-                // The default microphone and speakers, through RingRTC's own audio device module.
-                ringrtc::bin::utils::audio::set_default_audio_devices(&mut self.pcf)?;
-                self.audio_track.set_enabled(true);
-                if let Ok(mut connection) = self.call_manager.active_connection() {
-                    connection.update_sender_status(signaling::SenderStatus { audio_enabled: Some(true), ..Default::default() })?;
-                }
-            }
             other => emit(json!({"ev": "error", "what": format!("unknown command {other:?}")})),
         }
         Ok(())
@@ -210,28 +231,29 @@ impl State {
         self.actor.send_delayed(every, |state| state.send_frame());
     }
 
-    /// Signaling from the peer (their "signal" event, as sr would get it in a Signal message).
+    /// Signaling from the peer, as sr got it in a Signal message.
     fn received(&mut self, c: &Value) -> Result<()> {
         let from = PeerId::from(c["from"].as_str().unwrap_or(""));
         let sender_device_id = c["device"].as_u64().unwrap_or(1) as DeviceId;
         let call_id = CallId::new(c["call_id"].as_u64().unwrap_or(0));
         let msg = &c["msg"];
-        let opaque = |v: &Value| hex::decode(v.as_str().unwrap_or("")).unwrap_or_default();
-        // In Signal these are the two accounts' identity keys; here, the names stand in.
-        let (sender_identity_key, receiver_identity_key) = (from.as_bytes().to_vec(), self.id.as_bytes().to_vec());
+        let bytes = |v: &Value| hex::decode(v.as_str().unwrap_or("")).unwrap_or_default();
+        // The two accounts' identity keys: the call's media keys are bound to them.
+        let (sender_identity_key, receiver_identity_key) = (bytes(&c["their_key"]), bytes(&c["our_key"]));
         match msg["type"].as_str().unwrap_or("") {
             "offer" => {
                 let media = if msg["media"] == "video" { CallMediaType::Video } else { CallMediaType::Audio };
-                let offer = signaling::Offer::new(media, opaque(&msg["opaque"]))?;
-                let received = signaling::ReceivedOffer { offer, age: Duration::ZERO, sender_device_id, receiver_device_id: self.device, sender_identity_key, receiver_identity_key };
+                let offer = signaling::Offer::new(media, bytes(&msg["opaque"]))?;
+                let age = Duration::from_millis(c["age_ms"].as_u64().unwrap_or(0));
+                let received = signaling::ReceivedOffer { offer, age, sender_device_id, receiver_device_id: self.device, sender_identity_key, receiver_identity_key };
                 self.call_manager.received_offer(from, call_id, received);
             }
             "answer" => {
-                let answer = signaling::Answer::new(opaque(&msg["opaque"]))?;
+                let answer = signaling::Answer::new(bytes(&msg["opaque"]))?;
                 self.call_manager.received_answer(from, call_id, signaling::ReceivedAnswer { answer, sender_device_id, sender_identity_key, receiver_identity_key });
             }
             "ice" => {
-                let candidates = msg["candidates"].as_array().map(|list| list.iter().map(|c| signaling::IceCandidate { opaque: opaque(c) }).collect()).unwrap_or_default();
+                let candidates = msg["candidates"].as_array().map(|list| list.iter().map(|c| signaling::IceCandidate { opaque: bytes(c) }).collect()).unwrap_or_default();
                 self.call_manager.received_ice(from, call_id, signaling::ReceivedIce { ice: signaling::Ice { candidates }, sender_device_id });
             }
             "hangup" => {
@@ -246,7 +268,7 @@ impl State {
     }
 }
 
-/// Signaling as JSON: the fields Signal's `CallMessage` has (opaque bytes in hex).
+/// Signaling as JSON: the fields of Signal's `CallMessage` (opaque bytes in hex).
 fn signaling_json(msg: &signaling::Message) -> Value {
     match msg {
         signaling::Message::Offer(offer) => json!({"type": "offer", "media": if offer.call_media_type == CallMediaType::Video { "video" } else { "audio" }, "opaque": hex::encode(&offer.opaque)}),
@@ -254,7 +276,7 @@ fn signaling_json(msg: &signaling::Message) -> Value {
         signaling::Message::Ice(ice) => json!({"type": "ice", "candidates": ice.candidates.iter().map(|c| hex::encode(&c.opaque)).collect::<Vec<_>>()}),
         signaling::Message::Hangup(hangup) => {
             let (typ, device) = hangup.to_type_and_device_id();
-            json!({"type": "hangup", "kind": typ as i32, "device": device})
+            json!({"type": "hangup", "kind": typ as i32, "device": device.unwrap_or(0)})
         }
         signaling::Message::Busy => json!({"type": "busy"}),
     }
@@ -262,7 +284,8 @@ fn signaling_json(msg: &signaling::Message) -> Value {
 
 impl SignalingSender for Endpoint {
     fn send_signaling(&self, recipient_id: &str, call_id: CallId, receiver_device_id: Option<DeviceId>, msg: signaling::Message) -> Result<()> {
-        emit(json!({"ev": "signal", "to": recipient_id, "from": self.id, "device": self.device, "to_device": receiver_device_id, "call_id": call_id.as_u64(), "msg": signaling_json(&msg)}));
+        emit(json!({"ev": "signal", "to": recipient_id, "to_device": receiver_device_id, "call_id": call_id.as_u64(), "msg": signaling_json(&msg)}));
+        // sr sends it on; RingRTC is told it went (it doesn't wait on Signal's send).
         self.actor.send(move |state| state.call_manager.message_sent(call_id));
         Ok(())
     }
@@ -282,19 +305,28 @@ impl SignalingSender for Endpoint {
 
 impl CallStateHandler for Endpoint {
     fn handle_call_state(&self, remote_peer_id: &str, call_id: CallId, call_state: CallState) -> Result<()> {
-        emit(json!({"ev": "state", "peer": remote_peer_id, "call_id": call_id.as_u64(), "state": call_state.to_string()}));
-        // sr would fetch Signal's relay servers first (and, for an incoming call, ring).
-        if let CallState::Incoming(_) | CallState::Outgoing(_) = call_state {
-            self.actor.send(move |state| {
-                let (context, config) = (state.context.clone(), CallConfig::default());
-                state.call_manager.proceed(call_id, context, config, Some(Duration::from_millis(500)));
-            });
+        let media = |m: CallMediaType| if m == CallMediaType::Video { "video" } else { "audio" };
+        let mut event = json!({"ev": "state", "peer": remote_peer_id, "call_id": call_id.as_u64()});
+        let (state, extra) = match call_state {
+            CallState::Incoming(m) => ("incoming", json!({"media": media(m)})),
+            CallState::Outgoing(m) => ("outgoing", json!({"media": media(m)})),
+            CallState::Ringing => ("ringing", json!({})),
+            CallState::Connecting => ("connecting", json!({})),
+            CallState::Connected => ("connected", json!({})),
+            CallState::Ended(reason, _) => ("ended", json!({"reason": format!("{reason:?}")})),
+            CallState::Rejected(reason) => ("rejected", json!({"reason": format!("{reason:?}")})),
+            CallState::Concluded => ("concluded", json!({})),
+        };
+        event["state"] = json!(state);
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            event[k] = v.clone();
         }
+        emit(event);
         Ok(())
     }
 
     fn handle_network_route(&self, _remote_peer_id: &str, network_route: NetworkRoute) -> Result<()> {
-        emit(json!({"ev": "route", "route": format!("{network_route:?}")}));
+        emit(json!({"ev": "route", "relayed": network_route.local_relayed || network_route.remote_relayed}));
         Ok(())
     }
 
@@ -335,7 +367,6 @@ impl http::Delegate for Endpoint {
 }
 
 fn main() {
-    // SR_CALL_LOG=info (or debug) for more than warnings, on stderr.
     let level = match std::env::var("SR_CALL_LOG").as_deref() {
         Ok("debug") => log::LevelFilter::Debug,
         Ok("info") => log::LevelFilter::Info,
@@ -345,12 +376,20 @@ fn main() {
     log::set_max_level(level);
     ringrtc::webrtc::logging::set_logger(level);
 
-    let id = std::env::args().nth(1).unwrap_or_else(|| "A".into());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| args.iter().any(|a| a == name);
+    let device = args.iter().find_map(|a| a.parse::<DeviceId>().ok()).unwrap_or(1);
     let stopper = Stopper::new();
-    let audio = std::env::args().any(|a| a == "--audio");
-    let endpoint = Endpoint::start(&id, 1, audio, &stopper).expect("start the endpoint");
-    emit(json!({"ev": "ready", "id": endpoint.id, "device": endpoint.device}));
+    let endpoint = match Endpoint::start(device, !flag("--no-audio"), flag("--levels"), &stopper) {
+        Ok(endpoint) => endpoint,
+        Err(e) => {
+            emit(json!({"ev": "error", "what": format!("start: {e}")}));
+            std::process::exit(1);
+        }
+    };
+    emit(json!({"ev": "ready", "device": endpoint.device}));
 
+    // stdin closing (sr gone) ends the call and the process, as "quit" does.
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         let Ok(command) = serde_json::from_str::<Value>(&line) else {
@@ -366,5 +405,7 @@ fn main() {
             }
         });
     }
+    endpoint.actor.send(|state| state.call_manager.hangup());
+    std::thread::sleep(Duration::from_millis(200));
     stopper.stop_all_and_join();
 }

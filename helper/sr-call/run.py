@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Phase 0 of calls: two sr-call processes on this machine call each other.
+"""Two sr-call processes on this machine call each other, without Signal.
 
-This script stands where Signal would: it carries each side's signaling to the other. A calls
-B with video, B answers, both send a generated picture, each saves a frame it received, A
-hangs up. Prints what happened and when, and each process's memory during the call.
+This script stands where sr and Signal would: it tells each side to proceed, and carries each
+side's signaling to the other. A calls B with video, B answers, both send a generated picture,
+each saves a frame it received, A hangs up. Prints what happened and when, and each process's
+memory during the call. A check that the helper works after a change to it or to RingRTC.
 
     cargo build --release && python3 -I run.py [--audio]
 
@@ -30,7 +31,7 @@ seen = {"A": [], "B": []}
 
 def spawn(name):
     log = open(os.path.join(out, f"{name}.log"), "w")
-    p = subprocess.Popen([BIN, name] + (["--audio"] if AUDIO else []), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
+    p = subprocess.Popen([BIN, "1"] + (["--levels"] if AUDIO else ["--no-audio"]), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
 
     def pump():
         for line in p.stdout:
@@ -72,12 +73,16 @@ def pump_until(done, timeout, what):
         seen[name].append(ev)
         kind = ev.get("ev")
         if kind == "signal":
+            # As sr would: to the peer, with the two "identity keys" (here, the names).
             other = procs[ev["to"]]
-            send(other, cmd="signal", **{"from": name}, device=ev["device"], call_id=ev["call_id"], msg=ev["msg"])
+            send(other, cmd="signal", **{"from": name}, device=1, call_id=ev["call_id"], age_ms=0, their_key=name.encode().hex(), our_key=ev["to"].encode().hex(), msg=ev["msg"])
             size = len(json.dumps(ev["msg"]))
             note(f"{name} -> {ev['to']}  signaling: {ev['msg']['type']} ({size} bytes as JSON)")
         elif kind == "state":
-            note(f"{name}  state {ev['state']}")
+            note(f"{name}  state {ev['state']} {ev.get('media') or ev.get('reason') or ''}")
+            if ev["state"] in ("incoming", "outgoing"):
+                # sr would fetch Signal's relay servers here; on one machine none are needed.
+                send(procs[name], cmd="proceed", call_id=ev["call_id"], hide_ip=False, ice=[])
         elif kind in ("route", "remote_video", "snapshot", "error", "low_bandwidth"):
             note(f"{name}  {json.dumps({k: v for k, v in ev.items() if k != 'ev'})}  [{kind}]")
         if time.time() > deadline:
@@ -99,10 +104,10 @@ procs = {"A": spawn("A"), "B": spawn("B")}
 ok = pump_until(lambda: all(any(e.get("ev") == "ready" for e in seen[n]) for n in "AB"), 10, "both to start")
 note("A calls B (video)")
 send(procs["A"], cmd="call", peer="B", call_id=CALL_ID, video=True)
-ok = ok and pump_until(lambda: state_is("A", "(Ringing)")() and state_is("B", "(Ringing)")(), 20, "B to ring")
+ok = ok and pump_until(lambda: state_is("A", "ringing")() and state_is("B", "ringing")(), 20, "B to ring")
 note("B answers")
 send(procs["B"], cmd="accept", call_id=CALL_ID)
-ok = ok and pump_until(lambda: state_is("A", "(Connected)")() and state_is("B", "(Connected)")(), 20, "the call to connect")
+ok = ok and pump_until(lambda: state_is("A", "connected")() and state_is("B", "connected")(), 20, "the call to connect")
 connected = time.time()
 for name in "AB":
     send(procs[name], cmd="video", w=640, h=360, fps=30)
@@ -122,7 +127,7 @@ memory = {name: footprint_mb(procs[name].pid) for name in "AB"}
 elapsed = time.time() - connected
 note("A hangs up")
 send(procs["A"], cmd="hangup")
-pump_until(lambda: any(e.get("ev") == "state" and e["state"].startswith("(Ended") for e in seen["B"]), 10, "B to see the hangup")
+pump_until(lambda: any(e.get("ev") == "state" and e["state"] == "ended" for e in seen["B"]), 10, "B to see the hangup")
 for p in procs.values():
     send(p, cmd="quit")
 for p in procs.values():

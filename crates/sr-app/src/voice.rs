@@ -52,6 +52,42 @@ pub fn temp_file(key: &str, bytes: &[u8], mime: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// A call's sounds, made here (they are not Signal's): the ring of a call coming in (two
+/// soft two-note chimes), or the ringback while theirs rings (a second of tone); three
+/// seconds each, to loop. A WAV in the temp dir.
+pub fn call_tone(incoming: bool) -> Option<PathBuf> {
+    const RATE: u32 = 44_100;
+    use std::f32::consts::TAU;
+    let note = |t: f32, from: f32, hz: f32| {
+        let at = t - from;
+        if (0.0..0.34).contains(&at) { (TAU * hz * at).sin() * (-at * 7.0).exp() * (at * 200.0).min(1.0) } else { 0.0 }
+    };
+    let samples = (0..RATE * 3).map(|i| {
+        let t = i as f32 / RATE as f32;
+        if incoming {
+            note(t, 0.0, 659.3) + note(t, 0.36, 830.6) + note(t, 1.0, 659.3) + note(t, 1.36, 830.6)
+        } else if t < 1.0 {
+            // Fades in and out over 20 ms, so it doesn't click.
+            0.5 * ((TAU * 440.0 * t).sin() + (TAU * 480.0 * t).sin()) * (t * 50.0).min(1.0) * ((1.0 - t) * 50.0).min(1.0) * 0.6
+        } else {
+            0.0
+        }
+    });
+    let pcm: Vec<u8> = samples.map(|s| ((s * 0.3).clamp(-1.0, 1.0) * i16::MAX as f32) as i16).flat_map(i16::to_le_bytes).collect();
+    let mut wav = Vec::with_capacity(44 + pcm.len());
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    // PCM, mono, 16 bits.
+    for field in [16u32.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), RATE.to_le_bytes().to_vec(), (RATE * 2).to_le_bytes().to_vec(), 2u16.to_le_bytes().to_vec(), 16u16.to_le_bytes().to_vec()] {
+        wav.extend_from_slice(&field);
+    }
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&pcm);
+    temp_file(if incoming { "calltonein" } else { "calltoneout" }, &wav, "audio/wav")
+}
+
 /// Write decrypted video (or other media) where AVFoundation can open it, as `ext`.
 pub fn media_file(key: &str, bytes: &[u8], ext: &str) -> Option<PathBuf> {
     let name: String = key.chars().filter(|c| c.is_ascii_alphanumeric()).take(24).collect();
