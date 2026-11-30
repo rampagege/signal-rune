@@ -309,7 +309,9 @@ fn viewer(s: &State, k: &Kit, reduced_motion: bool) -> Vec<El> {
             }
         }));
     let backdrop = el().key("viewer-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.88));
-    vec![backdrop, preview, tools]
+    // The buttons go inside the preview: it's modal, so a click outside it never reaches them
+    // (and in a window it lands on the preview's backdrop, which closes it).
+    vec![backdrop, preview.child(tools)]
 }
 
 /// A video playing large: the picture (click pauses), then play/pause, time, a scrubber to
@@ -388,8 +390,9 @@ fn video_viewer(s: &State, k: &Kit) -> Vec<El> {
             true
         })
         .child(picture)
-        .child(controls);
-    vec![backdrop, stage, close]
+        .child(controls)
+        .child(close);
+    vec![backdrop, stage]
 }
 
 fn dialog(k: &Kit, key: &str, panel: El, close: fn(&mut State)) -> Vec<El> {
