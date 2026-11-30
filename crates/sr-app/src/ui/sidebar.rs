@@ -84,6 +84,22 @@ fn item_key(s: &State, item: &Item) -> String {
     }
 }
 
+/// The list's width: its own beside the chat, the whole pane in a one-column window.
+fn width(side: El, s: &State) -> El {
+    if s.one_column() { side.grow(1.0).min_w(0.0) } else { side.w(320.0) }
+}
+
+/// Puts the list away (when there is a chat to show in its place or beside it).
+fn hide_button(s: &State, k: &Kit) -> El {
+    if s.selected.is_none() {
+        return el();
+    }
+    let label = if s.one_column() { tr!("回到聊天 (⌃⌘S)", "Back to the chat (⌃⌘S)") } else { tr!("隐藏聊天列表 (⌃⌘S)", "Hide the chat list (⌃⌘S)") };
+    el().key("list-hide").size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label(label).help(label).focusable(true)
+        .on_press(|s: &mut State| s.toggle_list())
+        .child(icon(&icons::SIDEBAR, 19.0).color(k.c.text_base))
+}
+
 pub fn sidebar(s: &State, k: &Kit) -> El {
     if let Some(n) = &s.new_chat {
         return new_chat(s, n, k);
@@ -106,6 +122,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         } else {
             el().grow(1.0)
         })
+        .child(hide_button(s, k))
         .child(
             el().key("compose").size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label(tr!("新聊天", "New chat")).help(tr!("新聊天 (⌘N)", "New chat (⌘N)")).focusable(true)
                 .on_press(|s: &mut State| s.open_new_chat())
@@ -156,7 +173,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
             },
         )
         .virtual_rows_version((s.search.text.clone(), s.threads.len(), s.contacts.len(), (s.pinned_keys(), s.folder), (s.hits.len(), s.hits.first().map(|h| h.ts), s.searching, s.search_in.clone()), (s.show_archived, s.threads.iter().filter(|t| s.is_archived(t)).count())));
-    let mut side = col().key("sidebar").w(320.0).h_full().fill(k.c.bg_base).child(header);
+    let mut side = width(col().key("sidebar"), s).h_full().fill(k.c.bg_base).child(header);
     if let Some(key) = &s.search_in {
         // Signal's in-chat search: the chat it's limited to, which a click leaves.
         let title = s.threads.iter().find(|t| t.key == *key).map(|t| s.title_of(&t.key, &t.title)).unwrap_or_default();
@@ -577,7 +594,7 @@ fn new_item_row(s: &State, i: usize) -> El {
 }
 
 fn new_chat(s: &State, n: &NewChat, k: &Kit) -> El {
-    let side = col().key("sidebar").w(320.0).h_full().fill(k.c.bg_base);
+    let side = width(col().key("sidebar"), s).h_full().fill(k.c.bg_base);
     match n.page {
         NewChatPage::Home => {
             let search = TextInput::new(&n.query)

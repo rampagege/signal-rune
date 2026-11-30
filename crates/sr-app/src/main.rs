@@ -99,6 +99,11 @@ pub enum ChatMenu {
     Mute,
 }
 
+/// The narrowest the window goes, and the width under which it shows one column: the chat,
+/// or the list in its place.
+pub const MIN_SIZE: (f32, f32) = (480.0, 600.0);
+pub const ONE_COLUMN_UNDER: f32 = 760.0;
+
 pub struct MsgMenu {
     pub id: String,
     pub x: f32,
@@ -434,6 +439,10 @@ pub struct State {
     pub status: String,
     /// A passing problem (send or sync failure), shown at the foot of the thread list.
     pub notice: Option<String>,
+    /// In a one-column window: the settings' list of pages shows in the page's place.
+    pub settings_menu: bool,
+    /// In a one-column window: the list shows in the chat's place.
+    pub list_over_chat: bool,
     /// The open chat's menu (the ⋯ at its top right), and which of its pages shows.
     pub chat_menu: Option<ChatMenu>,
     /// "屏蔽 X？" for this chat.
@@ -624,6 +633,8 @@ impl Default for State {
             waker: None,
             status: tr!("启动中…", "Starting…").into(),
             notice: None,
+            settings_menu: true,
+            list_over_chat: false,
             chat_menu: None,
             confirm_block: None,
             member_card: None,
@@ -691,6 +702,8 @@ impl State {
         if let Some(old) = self.selected.clone() {
             self.stash_draft(&old);
         }
+        // In a one-column window the chat takes the list's place.
+        self.list_over_chat = false;
         // The group's name colours from the members last known; the list is asked for again below.
         self.name_places = self.members.get(key).map(|m| ui::member_colors(m.iter().map(|(aci, _)| aci))).unwrap_or_default();
         self.composer = composer_edit(self.drafts.get(key).cloned().unwrap_or_default());
@@ -815,6 +828,45 @@ impl State {
             }
             self.fetching.insert(a.key.clone());
             self.cmd(Cmd::Fetch { key: a.key.clone(), pointer: Box::new(p.clone()) });
+        }
+    }
+
+    /// Whether the window is too narrow for the list beside the chat.
+    pub fn one_column(&self) -> bool {
+        self.window_size.get().0 < ONE_COLUMN_UNDER
+    }
+
+    /// Whether the chat list shows. With no chat open, or a new chat being started (which
+    /// happens there), it does; else as chosen: put away or not in a wide window, in the
+    /// chat's place or not in a narrow one.
+    pub fn list_shown(&self) -> bool {
+        self.selected.is_none() || self.new_chat.is_some() || if self.one_column() { self.list_over_chat } else { !self.prefs.sidebar_hidden }
+    }
+
+    /// Bring the list out (for something done there: search, say).
+    pub fn show_list(&mut self) {
+        if self.one_column() {
+            self.list_over_chat = true;
+        } else if self.prefs.sidebar_hidden {
+            self.prefs.sidebar_hidden = false;
+            self.prefs.save();
+        }
+    }
+
+    /// Put the list away, or bring it out (⌃⌘S). It stays while there is no chat to show.
+    pub fn toggle_list(&mut self) {
+        if !self.list_shown() {
+            return self.show_list();
+        }
+        if self.selected.is_none() {
+            return;
+        }
+        self.new_chat = None;
+        if self.one_column() {
+            self.list_over_chat = false;
+        } else {
+            self.prefs.sidebar_hidden = true;
+            self.prefs.save();
         }
     }
 
@@ -2294,6 +2346,7 @@ impl State {
     /// Search this chat (the details page's 搜索): the sidebar's search, limited to it.
     pub fn search_chat(&mut self) {
         let Some(key) = self.selected.clone() else { return };
+        self.show_list();
         self.search_in = Some(key);
         self.details_open = false;
         self.settings_open = false;
@@ -3835,11 +3888,18 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     let Some(c) = key.edit_command() else { return false };
+    // ⌃⌘S: the chat list, as macOS apps toggle a sidebar.
+    if c == 's' && m.ctrl {
+        s.settings_open = false;
+        s.toggle_list();
+        return true;
+    }
     match (c, m.shift) {
         // ⌘F search; ⌘⇧F search this chat; ⌘N new chat.
         ('f', false) => {
             s.settings_open = false;
             s.new_chat = None;
+            s.show_list();
             s.search.focused = true;
         }
         ('n', false) => s.open_new_chat(),
@@ -3862,7 +3922,10 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             });
         }
         // ⌘, settings.
-        (',', false) => s.settings_open = !s.settings_open,
+        (',', false) => {
+            s.settings_open = !s.settings_open;
+            s.settings_menu = true;
+        }
         // ⌘1–⌘9: the nth chat in the list.
         (d @ '1'..='9', false) => {
             let n = d as usize - '1' as usize;
@@ -4108,7 +4171,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     }
     if std::mem::take(&mut s.ensure_size) {
         let (w, h) = s.window_size.get();
-        if w < 900.0 || h < 640.0 {
+        if w < MIN_SIZE.0 || h < MIN_SIZE.1 {
             tx.resize_window((1100.0, 760.0));
             tx.center_window();
         }
@@ -4538,6 +4601,16 @@ fn main() {
                         s.settings_open = true;
                         s.settings_page = SettingsPage::General;
                     }
+                    // The chat list put away in a wide window (SR_X=list-hidden), as its button does.
+                    "list-hidden" => {
+                        s.replying = None;
+                        s.prefs.sidebar_hidden = true;
+                    }
+                    // A narrow window (run with --size 520x720): the list in the chat's place.
+                    "list-over" => {
+                        s.replying = None;
+                        s.list_over_chat = true;
+                    }
                     // The chat's menu at the top right: its list, and the timer's choices.
                     "chat-menu" | "chat-menu-timer" => {
                         s.replying = None;
@@ -4799,10 +4872,10 @@ fn main() {
         poll: Some(poll),
         on_key: Some(app_key),
         // Never start tiny: a restored frame below the minimum falls back to the default.
-        min_size: Some((820.0, 600.0)),
+        min_size: Some(MIN_SIZE),
         ..AppSpec::new(
             tr!("sr（非官方 Signal 客户端）", "sr (unofficial Signal client)"),
-            rune_mac::saved_size("main").filter(|(w, h)| *w >= 820.0 && *h >= 600.0).unwrap_or((1100.0, 760.0)),
+            rune_mac::saved_size("main").filter(|(w, h)| *w >= MIN_SIZE.0 && *h >= MIN_SIZE.1).unwrap_or((1100.0, 760.0)),
             State::default,
             ui::view,
         )

@@ -76,7 +76,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Link => link(s, &k),
         Screen::Main if s.locked => locked(s, &k),
         Screen::Main => {
-            let main = if s.settings_open { settings::page(s, &k) } else { row().grow(1.0).h_full().min_w(0.0).child(sidebar::sidebar(s, &k)).child(chat::conversation(s, &k)) };
+            // The list beside the chat; in a narrow window one of them; or the list put away.
+            let main = if s.settings_open {
+                settings::page(s, &k)
+            } else {
+                let (list, one) = (s.list_shown(), s.one_column());
+                let mut panes = row().grow(1.0).h_full().min_w(0.0);
+                if list {
+                    panes = panes.child(sidebar::sidebar(s, &k));
+                }
+                if !(list && one) {
+                    panes = panes.child(chat::conversation(s, &k));
+                }
+                panes
+            };
             // A call shows over whatever is open.
             let main = match call_bar::bar(s, &k) {
                 Some(bar) => col().grow(1.0).h_full().min_w(0.0).child(bar).child(main),
@@ -129,9 +142,18 @@ fn rail(s: &State, k: &Kit, leading: f32) -> El {
             .child(icon(glyph, 22.0).color(if active { k.c.text_base } else { k.c.text_muted }))
     };
     col().w(RAIL.max(leading + 18.0)).h_full().items_center().pt(TITLEBAR).pb(14.0).gap(6.0).fill(k.c.bg_deep).window_drag()
-        .child(item(&icons::CHATS, tr!("聊天", "Chats"), !s.settings_open).on_press(|s: &mut State| s.settings_open = false))
+        .child(item(&icons::CHATS, tr!("聊天", "Chats"), !s.settings_open).on_press(|s: &mut State| {
+            // Already there: the list comes out if it was put away.
+            if !s.settings_open {
+                s.show_list();
+            }
+            s.settings_open = false;
+        }))
         .child(el().grow(1.0))
-        .child(item(&icons::SETTINGS, tr!("设置", "Settings"), s.settings_open).on_press(|s: &mut State| s.settings_open = !s.settings_open))
+        .child(item(&icons::SETTINGS, tr!("设置", "Settings"), s.settings_open).on_press(|s: &mut State| {
+            s.settings_open = !s.settings_open;
+            s.settings_menu = true;
+        }))
 }
 
 fn locked(s: &State, k: &Kit) -> El {

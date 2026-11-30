@@ -24,11 +24,22 @@ fn page_name(zh: &'static str, en: &'static str) -> &'static str {
 }
 
 pub fn page(s: &State, k: &Kit) -> El {
-    row().grow(1.0).h_full().min_w(0.0).child(nav(s, k)).child(
-        col().grow(1.0).h_full().min_w(0.0).fill(k.c.page)
-            .child(row().h(TITLEBAR).w_full().window_drag())
-            .child(col().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).items_center().child(detail(s, k))),
-    )
+    // The list of pages beside the page; in a one-column window, one in the other's place.
+    let one = s.one_column();
+    if one && s.settings_menu {
+        return nav(s, k);
+    }
+    let mut bar = row().h(TITLEBAR).w_full().px(16.0).center_y().window_drag();
+    if one {
+        let label = tr!("设置", "Settings");
+        bar = bar.child(el().key("settings-back").size(34.0, 34.0).radius(17.0).center().hover(k.c.hover).role("button").label(label).help(label).focusable(true)
+            .on_press(|s: &mut State| s.settings_menu = true)
+            .child(rune::icon(&super::icons::BACK, 22.0).color(k.c.text_muted)));
+    }
+    let content = col().grow(1.0).h_full().min_w(0.0).fill(k.c.page)
+        .child(bar)
+        .child(col().grow(1.0).min_h(0.0).scroll(rune::ScrollSpec { stick_bottom: false }).items_center().px(if one { 16.0 } else { 0.0 }).child(detail(s, k)));
+    if one { content } else { row().grow(1.0).h_full().min_w(0.0).child(nav(s, k)).child(content) }
 }
 
 fn masked(number: &str) -> String {
@@ -60,6 +71,7 @@ fn nav(s: &State, k: &Kit) -> El {
                 .role("button").label(label.to_string()).focusable(true)
                 .on_press(move |s: &mut State| {
                     s.settings_page = p;
+                    s.settings_menu = false;
                     // An action's note belongs to the page it was made on.
                     s.settings_note.clear();
                     s.unlink_armed = false;
@@ -68,7 +80,8 @@ fn nav(s: &State, k: &Kit) -> El {
                 .child(text(*label).font(k.ty.ui_medium).color(k.c.text_base)),
         );
     }
-    col().w(320.0).h_full().fill(k.c.bg_base)
+    let side = if s.one_column() { col().grow(1.0).min_w(0.0) } else { col().w(320.0) };
+    side.h_full().fill(k.c.bg_base)
         .child(row().h(TITLEBAR).px(20.0).center_y().window_drag().child(text(tr!("设置", "Settings")).font(crate::ui::ts(17.0, 700.0)).color(k.c.text_base)))
         .child(me)
         .child(list)
@@ -94,7 +107,7 @@ fn info(k: &Kit, label: &str, value: String) -> El {
 
 fn detail(s: &State, k: &Kit) -> El {
     let title = PAGES.iter().find(|(p, ..)| *p == s.settings_page).map(|(_, zh, en)| page_name(zh, en)).unwrap_or("");
-    let mut body = col().w(640.0).gap(14.0).pb(40.0)
+    let mut body = col().w_full().max_w(640.0).gap(14.0).pb(40.0)
         .child(text(title).font(crate::ui::ts(20.0, 700.0)).color(k.c.text_base).pb(4.0));
     body = match s.settings_page {
         SettingsPage::Account => account(s, k, body),

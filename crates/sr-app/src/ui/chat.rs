@@ -31,7 +31,14 @@ pub fn conversation(s: &State, k: &Kit) -> El {
         .on_press(|s: &mut State| s.open_details())
         .child(badged(avatar(k, &t.key, &shown_title, t.is_self, 32.0, s.avatars.get(&t.key)), 32.0, s.badges.get(&t.key), s.dark.get()))
         .child(titles);
-    let mut header = row().key("header").h(TITLEBAR).px(16.0).gap(10.0).center_y().window_drag().child(who);
+    // At the left when the list isn't beside the chat: the way to it (back, in a one-column
+    // window; out again, when it was put away).
+    let mut header = row().key("header").h(TITLEBAR).px(16.0).gap(10.0).center_y().window_drag();
+    if !s.list_shown() {
+        let (glyph, label) = if s.one_column() { (&icons::BACK, tr!("聊天列表 (⌃⌘S)", "Chat list (⌃⌘S)")) } else { (&icons::SIDEBAR, tr!("显示聊天列表 (⌃⌘S)", "Show the chat list (⌃⌘S)")) };
+        header = header.child(round_button(k, glyph, label, false).key("list-show").help(label).on_press(|s: &mut State| s.toggle_list()));
+    }
+    header = header.child(who);
     // At the right, as in Signal: call, search this chat, and the chat's menu.
     header = header.child(el().grow(1.0));
     if s.can_call() && s.calls.call.is_none() {
@@ -466,7 +473,8 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         image_bubble(s, &k, m, is_group && !m.mine && first_of_run, fill, fg, meta)
     } else {
         let has_image = false;
-        let mut bubble = col().max_w(520.0).px(if has_image { 4.0 } else { 12.0 }).py(if has_image { 4.0 } else { 7.0 }).gap(4.0).radius(18.0).fill(fill);
+        // No wider than the pane leaves it (a narrow window), nor than reads well.
+        let mut bubble = col().max_w(520.0).min_w(0.0).px(if has_image { 4.0 } else { 12.0 }).py(if has_image { 4.0 } else { 7.0 }).gap(4.0).radius(18.0).fill(fill);
         let inner_px = if has_image { 8.0 } else { 0.0 };
         if is_group && !m.mine && first_of_run {
             bubble = bubble.child(text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)).px(inner_px));
@@ -504,7 +512,8 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
     };
 
     let content = with_menu(content, m);
-    let mut block = col().gap(2.0).child(content);
+    // As wide as the row leaves it, so a bubble in it wraps in a narrow window.
+    let mut block = col().gap(2.0).grow(1.0).min_w(0.0).child(content);
     if !m.reactions.is_empty() {
         block = block.child(reactions(s, &k, m));
     }

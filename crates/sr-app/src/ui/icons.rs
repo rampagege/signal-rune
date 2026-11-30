@@ -55,6 +55,8 @@ icon!(ONCE, "sr-once", r#"<g fill="none" stroke="currentColor" stroke-width="1.7
 icon!(HOURGLASS, "sr-hourglass", r#"<g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4.5h10M7 19.5h10"/><path d="M8 4.5c0 4 4 4.5 4 7.5s-4 3.5-4 7.5M16 4.5c0 4-4 4.5-4 7.5s4 3.5 4 7.5"/></g>"#);
 
 icon!(PIN, "sr-pin", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4.5 19.5 9.5 16 11l-3.5 3.5.5 4-2 1-3-3-4 4M10 9.5 13 6l.5-1.5"/><path d="m8 12 4 4"/></g>"#);
+// Shows or hides the chat list.
+icon!(SIDEBAR, "sr-sidebar", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><rect x="3.5" y="5" width="17" height="14" rx="3"/><path d="M9.5 5v14"/></g>"#);
 // The chat's own menu, at the top right.
 icon!(MORE, "sr-more", r#"<g fill="currentColor"><circle cx="6" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18" cy="12" r="1.7"/></g>"#);
 icon!(CHEVRON_RIGHT, "sr-chev-right", r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9.5 6l6 6-6 6"/>"#);

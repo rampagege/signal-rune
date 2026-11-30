@@ -27,6 +27,8 @@ pub struct Prefs {
     pub notify_preview: Preview,
     pub notify_sound: bool,
     pub dock_badge: bool,
+    /// The chat list is put away (in a window wide enough to show it beside the chat).
+    pub sidebar_hidden: bool,
     /// Calls always go through Signal's relays, so the other side never sees this machine's
     /// address (as Signal's "Always relay calls").
     pub always_relay_calls: bool,
@@ -93,6 +95,7 @@ impl Default for Prefs {
             notify_sound: false,
             dock_badge: true,
             always_relay_calls: false,
+            sidebar_hidden: false,
             launch_at_login: false,
             close_to_menubar: true,
             auto_update: true,
