@@ -294,8 +294,9 @@ impl ReceiptsBy {
 /// One line of diagnostics (counts and states only, never content) to ~/Library/Logs/sr/diag.log.
 pub fn diag(line: &str) {
     use std::io::Write as _;
-    // Tests run the same code: they don't write in the person's log.
-    if cfg!(test) {
+    // Tests and headless runs (snapshots, release checks) run the same code: they don't write
+    // in the person's log.
+    if cfg!(test) || rune::tooling::headless_run().is_some() {
         return;
     }
     let Some(home) = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()) else { return };

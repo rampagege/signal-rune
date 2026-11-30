@@ -232,6 +232,10 @@ pub struct State {
     blurred_at: Option<std::time::Instant>,
     pub unlink_armed: bool,
     pub relink_armed: bool,
+    /// Unlinking failed (the server couldn't be reached or refused): relinking on this Mac is
+    /// offered, armed by a first click.
+    pub unlink_failed: bool,
+    pub relink_here_armed: bool,
     pub focused: bool,
     /// Headless `--scene icon`: render the app icon only.
     pub icon_mode: bool,
@@ -504,6 +508,8 @@ impl Default for State {
             blurred_at: None,
             unlink_armed: false,
             relink_armed: false,
+            unlink_failed: false,
+            relink_here_armed: false,
             focused: true,
             icon_mode: false,
             icons_preview: false,
@@ -3210,6 +3216,16 @@ impl State {
         }
     }
 
+    /// After a failed unlink: archive the store and relink here, the server untold.
+    pub fn relink_here(&mut self) {
+        if self.relink_here_armed {
+            self.cmd(Cmd::RelinkHere);
+            self.settings_note = tr!("正在重启…", "Restarting…").into();
+        } else {
+            self.relink_here_armed = true;
+        }
+    }
+
     pub fn unlink(&mut self) {
         if self.unlink_armed {
             self.cmd(Cmd::UnlinkAndQuit);
@@ -3598,7 +3614,12 @@ impl State {
                     self.settings_note = tr!("已解除关联。退出后本地库会归档，下次启动重新关联。", "Unlinked. The local store is archived when sr quits; link again at the next launch.").into();
                     self.quit_requested = true;
                 }
-                Err(e) => self.settings_note = trf!("解除关联失败：{e}", "Couldn't unlink: {e}"),
+                Err(e) => {
+                    self.settings_note = trf!("解除关联失败：{e}", "Couldn't unlink: {e}");
+                    self.unlink_failed = true;
+                    self.unlink_armed = false;
+                    self.relink_armed = false;
+                }
             },
             Event::Fetched { key, result } => {
                 self.fetching.remove(&key);
@@ -4532,6 +4553,13 @@ fn main() {
                 demo(s);
                 s.settings_open = true;
                 s.settings_page = SettingsPage::Appearance;
+            }),
+            ("settings-unlink-failed", |s| {
+                // Unlinking couldn't reach the server: relinking here is offered.
+                demo(s);
+                s.settings_open = true;
+                s.account = Account { device_id: 5, number: "+15550100123".into(), aci: "12345678-aaaa-bbbb-cccc-1234567890ab".into() };
+                s.apply(Event::Unlinked(Err("libsignal-service error: Websocket error: websocket upgrade failed (unexpected status code: 403 Forbidden)".into())));
             }),
             ("settings-privacy", |s| {
                 demo(s);

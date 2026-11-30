@@ -62,6 +62,8 @@ pub enum Cmd {
     UnlinkAndQuit,
     /// The same, then relaunch to link again (with history transfer).
     UnlinkAndRelink,
+    /// Unlinking failed: archive the store and relink on this Mac without telling the server.
+    RelinkHere,
     /// We read these incoming messages (sender ACI, sent timestamp): read receipts (if enabled)
     /// and a read sync to our other devices.
     /// `receipts`: false for a message request (no read receipts before accepting).
@@ -215,6 +217,12 @@ pub struct Handle {
 }
 
 pub fn store_path() -> PathBuf {
+    // A test or a headless run (snapshots, the release's checks) shares the Mac with the
+    // person's running sr: everything kept beside the store (prefs, read marks, known chats)
+    // points into a folder that is never made, so it reads defaults and writes nowhere.
+    if cfg!(test) || rune::tooling::headless_run().is_some() {
+        return std::env::temp_dir().join("sr-headless-no-store").join("presage.db3");
+    }
     // Same store the backend spike linked, so an existing link carries over.
     directories::ProjectDirs::from("dev", "signal-rune", "sr-spike")
         .map(|d| d.data_dir().join("presage.db3"))
@@ -853,7 +861,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 }
             }
             Cmd::UnlinkAndRelink => {
-                let r = manager.clone().unlink_self().await.map_err(|e| e.to_string());
+                let r = unlink(&manager).await;
                 if r.is_ok() {
                     let _ = std::fs::write(archive_marker(), b"");
                     let _ = crate::secrets::set_passphrase(None);
@@ -862,8 +870,16 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                     out.send(Event::Unlinked(r));
                 }
             }
+            Cmd::RelinkHere => {
+                // The server couldn't be told (unlinking failed): start again on this Mac only.
+                // The old device stays on the account until the phone removes it.
+                crate::prefs::diag("unlink: relinking on this Mac only");
+                let _ = std::fs::write(archive_marker(), b"");
+                let _ = crate::secrets::set_passphrase(None);
+                out.send(Event::Relaunch);
+            }
             Cmd::UnlinkAndQuit => {
-                let r = manager.clone().unlink_self().await.map_err(|e| e.to_string());
+                let r = unlink(&manager).await;
                 if r.is_ok() {
                     let _ = std::fs::write(archive_marker(), b"");
                     let _ = crate::secrets::set_passphrase(None);
@@ -874,6 +890,47 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
         }
     }
     Ok(())
+}
+
+/// Remove this device from the account. A connection that fails to open is tried once more;
+/// the reason (the server's answer) goes to the log and back to Settings.
+async fn unlink(manager: &Manager<SqliteStore, Registered>) -> Result<(), String> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match manager.clone().unlink_self().await {
+            Ok(()) => {
+                crate::prefs::diag("unlink: done");
+                return Ok(());
+            }
+            Err(e) => {
+                let why = explain(&e);
+                crate::prefs::diag(&format!("unlink: failed (try {tries}): {why}"));
+                let connection = matches!(e, presage::Error::ServiceError(presage::libsignal_service::prelude::ServiceError::WsError(_)));
+                if !connection || tries >= 2 {
+                    return Err(why);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
+/// An error and what it wraps. A websocket that the server refused says only "upgrade
+/// failed"; the reason (its status code) is inside, where `ServiceError::WsError` doesn't pass
+/// it on as a source.
+fn explain<E: std::error::Error>(e: &presage::Error<E>) -> String {
+    let mut out = e.to_string();
+    let inner: Option<&dyn std::error::Error> = match e {
+        presage::Error::ServiceError(presage::libsignal_service::prelude::ServiceError::WsError(ws)) => std::error::Error::source(&**ws),
+        _ => std::error::Error::source(e),
+    };
+    let mut cur = inner;
+    while let Some(c) = cur {
+        out.push_str(&format!(" ({c})"));
+        cur = c.source();
+    }
+    out
 }
 
 /// presage files each receipt under its sender's 1:1 thread, so a group message's receipts

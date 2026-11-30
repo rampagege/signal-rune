@@ -119,7 +119,8 @@ fn detail(s: &State, k: &Kit) -> El {
         SettingsPage::About => about(s, k, body),
     };
     if !s.settings_note.is_empty() {
-        body = body.child(text(s.settings_note.clone()).font(k.ty.text_xsmall).color(k.c.text_muted));
+        // Whole, however long (an error's reason is at its end), and copyable.
+        body = body.child(text(s.settings_note.clone()).font(k.ty.text_xsmall).color(k.c.text_muted).wrap_anywhere().selectable(true));
     }
     body
 }
@@ -202,7 +203,12 @@ fn account(s: &State, k: &Kit, body: El) -> El {
                     .variant(if s.relink_armed { ButtonVariant::Danger } else { ButtonVariant::Outline })
                     .on_press(|s: &mut State| s.relink_with_history())
                     .build(k)))
-            .child(setting(k, tr!("解除关联", "Unlink"), tr!("从你的账号里移除这台设备。本地库会归档到 _Archive（不删除），下次启动需要重新扫码。", "Removes this device from your account. The local store is archived to _Archive (not deleted); link again at the next launch."), unlink)),
+            .child(setting(k, tr!("解除关联", "Unlink"), tr!("从你的账号里移除这台设备。本地库会归档到 _Archive（不删除），下次启动需要重新扫码。", "Removes this device from your account. The local store is archived to _Archive (not deleted); link again at the next launch."), unlink))
+            .children(s.unlink_failed.then(|| setting(k, tr!("仍然在本机重新关联", "Relink on this Mac anyway"), tr!("解除关联没能连上服务器。可以只在这台 Mac 上重新开始：本地库归档到 _Archive（不删除），重启后扫码。旧的这台设备请在手机 Signal → 设置 → 已关联设备 里删掉。", "Unlinking couldn't reach the server. You can start again on this Mac only: the local store is archived to _Archive (not deleted) and sr restarts to show a new code. Remove the old device on your phone: Signal → Settings → Linked devices."),
+                Button::new(if s.relink_here_armed { tr!("再点一次：归档并重新扫码", "Click again: archive and link anew") } else { tr!("在本机重新关联", "Relink here") })
+                    .variant(if s.relink_here_armed { ButtonVariant::Danger } else { ButtonVariant::Outline })
+                    .on_press(|s: &mut State| s.relink_here())
+                    .build(k)))),
     )
 }
 

@@ -45,3 +45,16 @@ fn only_trouble_shows_beside_the_title() {
     s.status = "连接断开，正在重连…".into();
     assert_eq!(s.conn_warning(), Some("连接断开，正在重连…"));
 }
+
+/// Tests (and headless runs) never reach the person's files: what sits beside the store is
+/// somewhere that doesn't exist, so a setting saved in a test goes nowhere.
+#[test]
+fn tests_keep_off_the_persons_files() {
+    let store = crate::backend::store_path();
+    assert!(store.starts_with(std::env::temp_dir()), "{}", store.display());
+    assert!(!store.parent().unwrap().exists());
+    let mut p = crate::prefs::Prefs::default();
+    p.look = "forest".into();
+    p.save();
+    assert_eq!(crate::prefs::Prefs::load().look, "default", "nothing was written");
+}
