@@ -1,0 +1,22 @@
+# Phase 0 of calls: RingRTC (Signal's calling library) in a process of its own, driven over
+# stdio, to see that it builds here, connects and carries video before anything in sr changes.
+# A workspace of its own: RingRTC pins another libsignal than sr, and WebRTC brings its own
+# BoringSSL.
+[package]
+name = "sr-call"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace]
+
+[dependencies]
+ringrtc = { git = "https://github.com/signalapp/ringrtc", tag = "v2.76.0", features = ["prebuilt_webrtc"] }
+serde_json = "1"
+hex = "0.4"
+log = "0.4"
+png = "0.17"
+
+[profile.release]
+debug = false

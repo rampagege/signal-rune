@@ -1,0 +1,3 @@
+# Where RingRTC's build script puts the prebuilt WebRTC it downloads (release builds only).
+[env]
+OUTPUT_DIR = { value = "target/webrtc", relative = true }
