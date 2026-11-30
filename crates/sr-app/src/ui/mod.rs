@@ -1,7 +1,7 @@
 //! Screens: unlock, link (QR), main (nav rail | thread list | conversation) and settings.
 
 mod avatar;
-mod call_bar;
+mod calling;
 mod chat;
 mod chat_menu;
 mod details;
@@ -80,10 +80,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Screen::Main if s.locked => locked(s, &k),
         Screen::Main => {
             // The list beside the chat; in a narrow window one of them; or the list put away.
-            let main = if s.settings_open {
-                settings::page(s, &k)
+            // A call's screen takes the chat's place (or, made small, floats over it).
+            let (list, one) = (s.list_shown(), s.one_column());
+            let main = if let Some(call) = calling::screen(s, &k) {
+                let mut panes = row().grow(1.0).h_full().min_w(0.0);
+                if list && !one && !s.settings_open {
+                    panes = panes.child(sidebar::sidebar(s, &k));
+                }
+                panes.child(call)
+            } else if s.settings_open {
+                calling::with_pill(s, &k, settings::page(s, &k), 0.0)
             } else {
-                let (list, one) = (s.list_shown(), s.one_column());
                 let mut panes = row().grow(1.0).h_full().min_w(0.0);
                 if list {
                     panes = panes.child(sidebar::sidebar(s, &k));
@@ -91,18 +98,21 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 if !(list && one) {
                     panes = panes.child(chat::conversation(s, &k));
                 }
-                panes
-            };
-            // A call shows over whatever is open.
-            let main = match call_bar::bar(s, &k) {
-                Some(bar) => col().grow(1.0).h_full().min_w(0.0).child(bar).child(main),
-                None => main,
+                let beside = if list && !one { sidebar::WIDTH } else { 0.0 };
+                calling::with_pill(s, &k, panes, beside)
             };
             let leading = cx.chrome_insets().leading;
             row().w_full().h_full().child(rail(s, &k, leading)).child(main)
         }
     };
-    let layer = if s.screen == Screen::Main && !s.locked && s.video.is_some() {
+    let main = s.screen == Screen::Main && !s.locked;
+    let mut layer = if main && s.mic_needed {
+        calling::mic_dialog(s, &k)
+    } else if main && s.call_device_menu {
+        calling::device_menu(s, &k)
+    } else if main && s.settings_open && s.device_select.is_some() {
+        settings::layer(s, &k)
+    } else if s.screen == Screen::Main && !s.locked && s.video.is_some() {
         video_viewer(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.viewer.is_some() {
         viewer(s, &k, cx.is_reduced_motion())
@@ -131,6 +141,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         Vec::new()
     };
+    // A call coming in shows over everything.
+    if main && let Some(card) = calling::incoming(s, &k) {
+        layer.push(card);
+    }
     // ⌘V with no field focused: a copied picture or file still goes to the open chat.
     let root = col().key("root").w_full().h_full().fill(k.c.page).child(body).on_paste_content(|s: &mut State, content: &rune::ClipboardContent, _: &mut Tx| s.paste_outside(content));
     rune_kit::root(root, layer)
@@ -378,18 +392,29 @@ fn viewer(s: &State, k: &Kit, reduced_motion: bool) -> Vec<El> {
     let px = v.turned.clone().unwrap_or_else(|| img.pixels().clone());
     let (w, h) = px.size();
     let (ww, wh) = s.window_size.get();
-    let image = el().key(format!("viewer-{}-{}", v.key, v.quarter)).pixels(&px);
+    // Right-click: "复制图片", "图片另存为…" (Rune's picture menu, in the interface language).
+    let mut menu = rune::ImageMenu::new(img);
+    if let Some((bytes, name)) = s.viewer_source() {
+        menu = menu.save_bytes(bytes).file_name(name);
+    }
+    let image = el().key(format!("viewer-{}-{}", v.key, v.quarter)).pixels(&px).image_menu(menu);
+    let whole = img.clone();
     let preview = rune_kit::Preview::new(|s: &mut State| &mut s.zoom, [w as f32, h as f32], image)
         .icons(&icons::ZOOM_OUT, &icons::ZOOM_IN)
         .labels(tr!("缩小", "Zoom out"), tr!("适合窗口", "Fit"), tr!("放大", "Zoom in"), tr!("关闭", "Close"))
         .on_close(|s: &mut State, _| s.close_viewer())
-        .on_key(|s: &mut State, key: &rune::KeyEvent, _| match key.key {
+        .on_key(move |s: &mut State, key: &rune::KeyEvent, tx: &mut Tx| match key.key {
             rune::Key::Left => {
                 s.step_view(-1);
                 true
             }
             rune::Key::Right => {
                 s.step_view(1);
+                true
+            }
+            // ⌘C copies the picture.
+            _ if key.edit_command() == Some('c') => {
+                tx.copy_image(&whole);
                 true
             }
             _ => false,

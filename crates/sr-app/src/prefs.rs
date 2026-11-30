@@ -32,6 +32,14 @@ pub struct Prefs {
     /// Calls always go through Signal's relays, so the other side never sees this machine's
     /// address (as Signal's "Always relay calls").
     pub always_relay_calls: bool,
+    /// Calls to this Mac ring here (Signal's "Enable incoming calls"); off, they're only missed
+    /// calls in the chat.
+    pub incoming_calls: bool,
+    /// Ringing and ringback tones (Signal's "Play calling sounds").
+    pub call_sounds: bool,
+    /// The microphone and speakers for calls (the helper's device ids); `None`: the system's.
+    pub call_mic: Option<String>,
+    pub call_speaker: Option<String>,
     pub launch_at_login: bool,
     /// Closing the window keeps sr running in the menu bar (and receiving).
     pub close_to_menubar: bool,
@@ -100,6 +108,10 @@ impl Default for Prefs {
             notify_sound: false,
             dock_badge: true,
             always_relay_calls: false,
+            incoming_calls: true,
+            call_sounds: true,
+            call_mic: None,
+            call_speaker: None,
             sidebar_hidden: false,
             launch_at_login: false,
             close_to_menubar: true,
@@ -199,9 +211,12 @@ pub fn save_read_marks(marks: &std::collections::HashMap<String, u64>) {
 pub struct Known {
     pub threads: Vec<String>,
     pub names: std::collections::HashMap<String, String>,
-    /// Newest activity per chat from the history transfer (any item: calls and chat updates
-    /// too), so a chat whose last item isn't a message still lists, as Signal lists it.
+    /// Newest activity per chat from the history transfer (calls and chat updates too, the
+    /// ones Signal lists a chat by), so a chat whose last item isn't a message still lists.
     pub activity: std::collections::HashMap<String, u64>,
+    /// `activity` keeps to Signal's rule (from 0.1.13). Before, any item counted: see
+    /// `backend::tidy_activity`.
+    pub activity_by_rule: bool,
 }
 
 impl Known {

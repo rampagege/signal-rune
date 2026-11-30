@@ -45,6 +45,11 @@ fn hue(key: &str) -> f32 {
     (h % 360) as f32
 }
 
+/// A person's or chat's colour (their avatar's, without a photo): what the call screen glows with.
+pub fn tint(key: &str) -> Color {
+    oklch(0.58, 0.11, hue(key))
+}
+
 /// First character for CJK names; first letters of the first two words otherwise.
 fn initials(name: &str) -> String {
     let name = name.trim();

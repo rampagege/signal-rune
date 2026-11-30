@@ -33,12 +33,14 @@ pub enum Cmd {
     Link,
     OpenThread(String),
     /// `text` as sent (mentions as U+FFFC), with its styles and mentions.
-    Send { thread: String, local_id: String, text: String, ranges: Vec<model::WireRange>, quote: Option<model::Quote> },
+    /// `ts`: the message's time; a send tried again keeps its first one, so whoever got it
+    /// already sees it once (Signal knows a message by its sender and time).
+    Send { thread: String, local_id: String, text: String, ranges: Vec<model::WireRange>, quote: Option<model::Quote>, ts: Option<u64> },
     React { thread: String, emoji: String, remove: bool, target_aci: String, target_ts: u64 },
     /// Send files (with `text` as the message body, may be empty).
     /// `kind`: plain files, one recorded voice message (AAC in MP4, flagged as a voice note),
     /// or one GIF (MP4, flagged as a GIF).
-    SendFiles { thread: String, local_id: String, paths: Vec<PathBuf>, text: String, kind: model::SendKind },
+    SendFiles { thread: String, local_id: String, paths: Vec<PathBuf>, text: String, kind: model::SendKind, ts: Option<u64> },
     /// GIF search (trending without a query); answered with `Event::Gifs`.
     Gifs { seq: u64, query: Option<String>, offset: u32 },
     /// A file from Giphy's CDN; answered with `Event::GifBytes` under the same key.
@@ -47,6 +49,8 @@ pub enum Cmd {
     CallPrepare,
     /// Send a call's signaling to `to` (an ACI): to one of their devices, or all.
     CallSend { to: String, to_device: Option<u32>, call_id: u64, signal: crate::call::Signal },
+    /// A call is over: its line in the chat, and in our other devices' call logs.
+    CallLog(crate::call::Record),
     /// Download an attachment; answered with `Event::Fetched`.
     Fetch { key: String, pointer: Box<presage::proto::AttachmentPointer> },
     /// Download an attachment into the disk cache if it isn't there, without an answer: a
@@ -121,7 +125,7 @@ pub enum Cmd {
     SetTimer { thread: String, secs: u32 },
     /// These disappearing messages ran out: delete them and their cached attachments.
     DeleteExpired { thread: String, items: Vec<(u64, Vec<String>)> },
-    SendSticker { thread: String, local_id: String, sticker: model::StickerRef },
+    SendSticker { thread: String, local_id: String, sticker: model::StickerRef, ts: Option<u64> },
 }
 
 pub enum Event {
@@ -204,7 +208,10 @@ pub enum Event {
     CallSignal { from: String, device: u32, call_id: u64, signal: crate::call::Signal, age_ms: u64, their_key: String, our_key: String },
     /// Signal's relay servers for a call (none when it gave none).
     CallRelays(Vec<crate::call::IceServer>),
-    SendResult { thread: String, local_id: String, ts: u64, error: Option<String> },
+    /// A call of ours, now in the chat (`Cmd::CallLog`).
+    CallLogged { thread: ThreadRow, msg: Msg },
+    /// `lost`: it failed because the connection did (dropped, timed out): worth trying again.
+    SendResult { thread: String, local_id: String, ts: u64, error: Option<String>, lost: bool },
     /// Connection state, shown by the title when not online.
     Status(String),
     /// A passing problem worth telling (not connection state).
@@ -368,6 +375,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
     };
 
     let mut names = load_names(&manager).await;
+    tidy_activity(&manager, &names).await;
     out.send(Event::Ready { threads: threads(&manager, &names).await });
     // Faces and badges from the last run, before any network: the list opens as it was left.
     faces::show_cached(&out);
@@ -628,8 +636,8 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 }
                 searching = Some(tokio::task::spawn_local(search(manager.clone(), names.clone(), seq, query, thread, out.clone())));
             }
-            Cmd::Send { thread, local_id, text, ranges, quote } => {
-                let ts = model::now_millis();
+            Cmd::Send { thread, local_id, text, ranges, quote, ts } => {
+                let ts = ts.unwrap_or_else(model::now_millis);
                 crate::prefs::diag(&format!("send message {ts}"));
                 // A quoted photo goes with a small thumbnail of it, as Signal's apps send.
                 let mut thumbnail = None;
@@ -662,7 +670,8 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                     Some(Thread::Group(key)) => manager.send_message_to_group(&key, message, ts).await.map(|_| ()),
                     None => Ok(()),
                 };
-                out.send(Event::SendResult { thread, local_id, ts, error: result.err().map(|e| e.to_string()) });
+                let error = result.err().map(|e| explain(&e));
+                out.send(send_result(thread, local_id, ts, error));
             }
             Cmd::React { thread, emoji, remove, target_aci, target_ts } => {
                 let ts = model::now_millis();
@@ -745,6 +754,12 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
             Cmd::CallSend { to, to_device, call_id, signal } => {
                 let _ = call_tx.send((to, crate::call::to_proto(call_id, &signal, to_device)));
             }
+            Cmd::CallLog(record) => {
+                if let Some((thread, msg)) = log_call(&mut manager, &names, &record).await {
+                    let row = thread_row(&manager, &thread, &names, Some(&msg)).await;
+                    out.send(Event::CallLogged { thread: row, msg });
+                }
+            }
             Cmd::GifFetch { key, url } => {
                 let o = out.clone();
                 tokio::task::spawn_local(async move {
@@ -752,10 +767,10 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                     o.send(Event::GifBytes { key, result });
                 });
             }
-            Cmd::SendFiles { thread, local_id, paths, text, kind } => {
-                let ts = model::now_millis();
+            Cmd::SendFiles { thread, local_id, paths, text, kind, ts } => {
+                let ts = ts.unwrap_or_else(model::now_millis);
                 let result = send_files(&mut manager, &thread, paths, text, kind, ts).await;
-                out.send(Event::SendResult { thread, local_id, ts, error: result.err().map(|e| format!("{e:#}")) });
+                out.send(send_result(thread, local_id, ts, result.err().map(|e| format!("{e:#}"))));
             }
             Cmd::MarkRead { entries, receipts } => {
                 if let Err(e) = mark_read(&mut manager, &names, entries, receipts).await {
@@ -834,10 +849,10 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 let keys: Vec<String> = threads(&manager, &names).await.into_iter().map(|t| t.key).collect();
                 tokio::task::spawn_local(load_stickers(manager.clone(), keys, names.clone(), out.clone(), cache.clone()));
             }
-            Cmd::SendSticker { thread, local_id, sticker } => {
-                let ts = model::now_millis();
+            Cmd::SendSticker { thread, local_id, sticker, ts } => {
+                let ts = ts.unwrap_or_else(model::now_millis);
                 let result = send_sticker(&mut manager, &thread, &sticker, ts, &cache).await;
-                out.send(Event::SendResult { thread, local_id, ts, error: result.err().map(|e| format!("{e:#}")) });
+                out.send(send_result(thread, local_id, ts, result.err().map(|e| format!("{e:#}"))));
             }
             Cmd::SetPrivacy { read_receipts, typing } => {
                 let _ = manager.set_read_receipts(read_receipts).await;
@@ -914,6 +929,16 @@ async fn unlink(manager: &Manager<SqliteStore, Registered>) -> Result<(), String
             }
         }
     }
+}
+
+/// How a send went; a failure says whether the connection was to blame (and goes in the log,
+/// without what was sent or to whom).
+fn send_result(thread: String, local_id: String, ts: u64, error: Option<String>) -> Event {
+    let lost = error.as_deref().is_some_and(model::connection_lost);
+    if let Some(e) = &error {
+        crate::prefs::diag(&format!("send: {ts} failed{}: {e}", if lost { " (connection)" } else { "" }));
+    }
+    Event::SendResult { thread, local_id, ts, error, lost }
 }
 
 /// An error and what it wraps. A websocket that the server refused says only "upgrade
@@ -1477,6 +1502,53 @@ async fn details(manager: &mut Manager<SqliteStore, Registered>, key: &str, name
         None => {}
     }
     d
+}
+
+/// A finished call as Signal's call log has it (`CallEvent`): told to our other devices, so the
+/// phone's log has it too, and kept in the chat. Kept here even when telling them fails.
+async fn log_call(manager: &mut Manager<SqliteStore, Registered>, names: &Names, record: &crate::call::Record) -> Option<(Thread, Msg)> {
+    use presage::libsignal_service::prelude::Uuid;
+    use presage::proto::sync_message::{CallEvent, call_event};
+    let peer: Uuid = record.peer.parse().ok()?;
+    let event = CallEvent {
+        conversation_id: Some(peer.as_bytes().to_vec()),
+        call_id: Some(record.call_id),
+        timestamp: Some(record.started_ms),
+        r#type: Some(if record.media == crate::call::Media::Video { call_event::Type::VideoCall } else { call_event::Type::AudioCall } as i32),
+        direction: Some(if record.incoming { call_event::Direction::Incoming } else { call_event::Direction::Outgoing } as i32),
+        event: Some(if record.accepted { call_event::Event::Accepted } else { call_event::Event::NotAccepted } as i32),
+    };
+    let content = match manager.send_call_event(event.clone()).await {
+        Ok(content) => content,
+        Err(e) => {
+            crate::prefs::diag(&format!("call: couldn't tell our other devices: {e}"));
+            let me = manager.registration_data().service_ids.aci;
+            let at = chrono::DateTime::from_timestamp_millis(record.started_ms as i64).unwrap_or_default();
+            let content = presage::libsignal_service::content::Content {
+                metadata: presage::libsignal_service::content::Metadata {
+                    sender: ServiceId::Aci(me.into()),
+                    sender_device: manager.device_id(),
+                    destination: ServiceId::Aci(me.into()),
+                    server_guid: None,
+                    client_timestamp: at,
+                    server_timestamp: at,
+                    needs_receipt: false,
+                    unidentified_sender: false,
+                    was_plaintext: false,
+                    pni_verified: None,
+                },
+                body: presage::libsignal_service::content::ContentBody::SynchronizeMessage(presage::proto::SyncMessage { content: Some(presage::proto::sync_message::Content::CallEvent(event)), ..Default::default() }),
+            };
+            let thread = Thread::Contact(ServiceId::Aci(peer.into()));
+            let store = manager.store().clone();
+            if let Err(e) = store.save_message(&thread, content.clone()).await {
+                crate::prefs::diag(&format!("call: couldn't keep the call's line: {e}"));
+            }
+            content
+        }
+    };
+    let (thread, msg) = model::call_line(&content, names)?;
+    Some((thread?, msg))
 }
 
 /// Signal's relay servers as RingRTC takes them, as Signal Desktop lists them: each relay
@@ -2121,6 +2193,30 @@ async fn threads(manager: &Manager<SqliteStore, Registered>, names: &Names) -> V
     }
     rows.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.title.cmp(&b.title)));
     rows
+}
+
+/// Once: a history transfer before 0.1.13 counted any item as a chat's activity, so the chats
+/// of people only met in groups listed, empty (their name or safety number changes made the
+/// activity). A person's chat with activity but no message here loses it; groups keep theirs.
+/// (A chat of only calls goes too: the phone's calls aren't imported; its next call lists it.)
+async fn tidy_activity(manager: &Manager<SqliteStore, Registered>, names: &Names) {
+    let mut known = crate::prefs::Known::load();
+    if known.activity_by_rule {
+        return;
+    }
+    let people: Vec<String> = known.activity.keys().filter(|k| k.starts_with("c:")).cloned().collect();
+    let mut dropped = 0;
+    for key in people {
+        let Some(thread) = parse_key(&key) else { continue };
+        let messages = read_enough(30, 1, async |limit| history_read(manager, &thread, names, limit).await).await;
+        if messages.is_empty() {
+            known.activity.remove(&key);
+            dropped += 1;
+        }
+    }
+    known.activity_by_rule = true;
+    known.save();
+    crate::prefs::diag(&format!("list: {dropped} chat(s) from the history transfer had no messages; off the list"));
 }
 
 async fn thread_row(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names, last: Option<&Msg>) -> ThreadRow {

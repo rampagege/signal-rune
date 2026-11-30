@@ -347,9 +347,13 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
             r = r.child(row().w_full().justify_center().py(10.0).child(text(model::day_label(m.ts)).font(k.ty.text_xsmall_medium).color(k.c.text_muted)));
         }
         use model::{Extra, NoticeKind as N};
+        // A call: Signal's call line, with calling back (or going back to the call).
+        if let Extra::Notice(kind @ (N::Call | N::MissedCall | N::CallOut)) = &m.extra {
+            return r.child(call_line(s, &k, m, *kind));
+        }
         let (glyph, tint): (&'static rune::Icon, Color) = match &m.extra {
             Extra::Notice(N::Group) => (&icons::PEOPLE, k.c.text_muted),
-            Extra::Notice(N::Call) => (&icons::PHONE, k.c.text_muted),
+            Extra::Notice(N::Call | N::CallOut) => (&icons::PHONE, k.c.text_muted),
             Extra::Notice(N::MissedCall) => (&icons::PHONE, k.c.danger.fg),
             Extra::Notice(N::Poll) => (&icons::POLL, k.c.text_muted),
             Extra::Notice(N::Identity) => (&icons::SHIELD, k.c.text_muted),
@@ -359,9 +363,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         let mut line = row().gap(6.0).center_y().py(4.0).max_w(520.0)
             .child(icon(glyph, 14.0).color(tint))
             .child(text(m.body.clone()).font(k.ty.text_xsmall).color(if tint == k.c.text_muted { k.c.text_muted } else { tint }).wrap_anywhere().min_w(0.0));
-        if !matches!(m.extra, Extra::Notice(N::MissedCall | N::Call)) {
-            line = line.child(text(m.time_label()).font(k.ty.text_xsmall).color(k.c.text_muted.alpha(0.7)));
-        }
+        line = line.child(text(m.time_label()).font(k.ty.text_xsmall).color(k.c.text_muted.alpha(0.7)));
         // A pin line jumps to what it pinned.
         if let Extra::Pin { target_ts, target_aci, .. } = &m.extra {
             let target = format!("{target_ts}-{target_aci}");
@@ -508,6 +510,9 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         }
         if let Status::Failed(e) = &m.status {
             bubble = bubble.child(text(trf!("发送失败：{e}", "Not sent: {e}")).font(k.ty.text_xsmall).color(fg).wrap_anywhere().px(inner_px));
+            if s.can_retry(m) {
+                bubble = bubble.child(retry(m, fg).mx(inner_px).mb(4.0));
+            }
         }
         bubble
     };
@@ -653,9 +658,53 @@ fn image_bubble(s: &State, k: &Kit, m: &Msg, show_sender: bool, fill: Color, fg:
         b = b.child(row().px(12.0).py(6.0).justify_end().child(meta));
     }
     if let Status::Failed(e) = &m.status {
-        b = b.child(text(trf!("发送失败：{e}", "Not sent: {e}")).font(k.ty.text_xsmall).color(fg).wrap_anywhere().px(12.0).pb(7.0));
+        b = b.child(text(trf!("发送失败：{e}", "Not sent: {e}")).font(k.ty.text_xsmall).color(fg).wrap_anywhere().px(12.0).pb(if s.can_retry(m) { 2.0 } else { 7.0 }));
+        if s.can_retry(m) {
+            b = b.child(retry(m, fg).mx(12.0).mb(7.0));
+        }
     }
     b
+}
+
+/// "重试发送" under a message that didn't go (Signal's "Retry Send").
+fn retry(m: &Msg, fg: Color) -> El {
+    let id = m.id.clone();
+    let label = tr!("重试发送", "Retry Send");
+    row().key(format!("retry-{}", m.id)).self_start().gap(4.0).center_y().px(8.0).py(3.0).radius(8.0).fill(fg.alpha(0.14)).hover(fg.alpha(0.22))
+        .role("button").label(label).focusable(true)
+        .on_press(move |s: &mut State| s.retry_send(&id))
+        .child(text(label).font(super::ts(12.0, 650.0)).color(fg))
+}
+
+/// A call's line, as Signal shows it: what call, when, and calling back ("回拨" for theirs,
+/// "重拨" for ours, "回到通话" while on a call with them).
+fn call_line(s: &State, k: &Kit, m: &Msg, kind: model::NoticeKind) -> El {
+    use model::NoticeKind as N;
+    let missed = kind == N::MissedCall;
+    let tint = if missed { k.c.danger.fg } else { k.c.text_base };
+    let mut line = row().key(format!("call-line-{}", m.id)).gap(10.0).center_y().py(6.0).pl(14.0).pr(8.0).radius(14.0).max_w(520.0).fill(k.c.bg_button_neutral)
+        .child(icon(&icons::PHONE, 16.0).color(tint))
+        .child(text(m.body.clone()).font(k.ty.text_xsmall_medium).color(tint).wrap_anywhere().min_w(0.0))
+        .child(text(m.time_label()).font(k.ty.text_xsmall).color(k.c.text_muted));
+    // One person's chat only (a group's call line has no one to call back).
+    let peer = s.selected.as_deref().and_then(|key| key.strip_prefix("c:")).unwrap_or_default().to_string();
+    let call = s.calls.call.as_ref().filter(|c| !matches!(c.phase, crate::call::Phase::Ended { .. }));
+    type Action = Option<(&'static str, fn(&mut State))>;
+    let action: Action = match call {
+        Some(c) if c.peer == peer && crate::ui::calling::on_screen(c) => Some((tr!("回到通话", "Return to call"), |s: &mut State| s.call_full = true)),
+        Some(_) => None,
+        None if !peer.is_empty() && s.can_call() => Some((if kind == N::CallOut { tr!("重拨", "Call again") } else { tr!("回拨", "Call back") }, |s: &mut State| s.start_call())),
+        None => None,
+    };
+    if let Some((label, go)) = action {
+        line = line.child(el().px(10.0).py(5.0).radius(10.0).fill(k.c.text_base.alpha(0.08)).hover(k.c.text_base.alpha(0.14))
+            .role("button").label(label).focusable(true)
+            .on_press(go)
+            .child(text(label).font(super::ts(12.0, 650.0)).color(k.c.text_base)));
+    } else {
+        line = line.pr(14.0);
+    }
+    line
 }
 
 /// The quoted message inside a reply: author, words (or what was quoted, in italics) and the

@@ -150,6 +150,27 @@ struct Parsed {
     known: crate::prefs::Known,
 }
 
+/// Whether a chat item puts its chat in the list. A group's: as Signal Desktop decides on
+/// import (`shouldChatItemAffectChatListPresence`): not a name or safety number change, a new
+/// number, a merge, an accepted request, members only leaving. A person's: only a message or
+/// a call, since sr shows no other line there: a group member's chat holding only "X changed
+/// their name" or "X joined Signal" would list empty.
+fn lists_its_chat(item: &pb::ChatItem, group: bool) -> bool {
+    use pb::chat_update_message::Update as U;
+    use pb::group_change_chat_update::update::Update as G;
+    use pb::simple_chat_update::Type as T;
+    let Some(pb::chat_item::Item::UpdateMessage(u)) = &item.item else { return true };
+    if !group {
+        return matches!(u.update, Some(U::IndividualCall(_)));
+    }
+    match &u.update {
+        Some(U::ProfileChange(_) | U::LearnedProfileChange(_) | U::SessionSwitchover(_) | U::ThreadMerge(_)) => false,
+        Some(U::GroupChange(g)) => !g.updates.iter().all(|x| matches!(x.update, Some(G::GroupMemberLeftUpdate(_) | G::GroupV2MigrationUpdate(_)))),
+        Some(U::SimpleUpdate(s)) => !matches!(s.type_.enum_value(), Ok(T::IDENTITY_UPDATE | T::IDENTITY_VERIFIED | T::IDENTITY_DEFAULT | T::CHANGE_NUMBER | T::MESSAGE_REQUEST_ACCEPTED | T::REPORTED_SPAM | T::UNKNOWN) | Err(_)),
+        _ => true,
+    }
+}
+
 /// Decrypt and read an archive into contents to store (messages and their reactions).
 async fn parse(eph: [u8; 32], me: Uuid, my_device: DeviceId, bytes: &[u8]) -> anyhow::Result<Parsed> {
     // Link & Sync keys are version 1 (no forward-secrecy token).
@@ -210,7 +231,7 @@ async fn parse(eph: [u8; 32], me: Uuid, my_device: DeviceId, bytes: &[u8]) -> an
                 }) else {
                     continue;
                 };
-                {
+                if lists_its_chat(&item, matches!(thread, Thread::Group(_))) {
                     let key = crate::model::thread_key(&thread);
                     let e = known.activity.entry(key).or_default();
                     *e = (*e).max(item.dateSent);
@@ -340,6 +361,7 @@ async fn parse(eph: [u8; 32], me: Uuid, my_device: DeviceId, bytes: &[u8]) -> an
         }
     }
     reader.into_inner().verify_hmac().await.map_err(|e| anyhow::anyhow!("{}", trf!("历史包校验失败：{e:?}", "The history archive failed verification: {e:?}")))?;
+    known.activity_by_rule = true;
     Ok(Parsed { items, messages: count, chats: chats.len(), known, receipts })
 }
 
@@ -404,6 +426,40 @@ mod tests {
         let mut wrong = key.0;
         wrong[0] ^= 1;
         assert!(parse(wrong, me, DeviceId::try_from(2u32).unwrap(), &bytes).await.is_err(), "a wrong key fails the HMAC");
+    }
+
+    fn update(u: pb::chat_update_message::Update) -> pb::ChatItem {
+        let mut m = pb::ChatUpdateMessage::new();
+        m.update = Some(u);
+        let mut item = pb::ChatItem::new();
+        item.item = Some(pb::chat_item::Item::UpdateMessage(m));
+        item
+    }
+
+    fn simple(t: pb::simple_chat_update::Type) -> pb::ChatItem {
+        let mut s = pb::SimpleChatUpdate::new();
+        s.type_ = t.into();
+        update(pb::chat_update_message::Update::SimpleUpdate(s))
+    }
+
+    /// A person's chat lists by a message or a call only; a group's by Signal Desktop's rule
+    /// (not a name or safety number change; joining Signal does).
+    #[test]
+    fn only_what_signal_lists_by_lists_a_chat() {
+        use pb::simple_chat_update::Type as T;
+        let mut message = pb::ChatItem::new();
+        message.item = Some(pb::chat_item::Item::StandardMessage(pb::StandardMessage::new()));
+        let call = update(pb::chat_update_message::Update::IndividualCall(pb::IndividualCall::new()));
+        let renamed = update(pb::chat_update_message::Update::ProfileChange(pb::ProfileChangeChatUpdate::new()));
+        for group in [false, true] {
+            assert!(lists_its_chat(&message, group) && lists_its_chat(&call, group));
+            assert!(!lists_its_chat(&renamed, group));
+            for t in [T::IDENTITY_UPDATE, T::IDENTITY_VERIFIED, T::CHANGE_NUMBER, T::MESSAGE_REQUEST_ACCEPTED] {
+                assert!(!lists_its_chat(&simple(t), group), "{t:?}");
+            }
+        }
+        assert!(lists_its_chat(&simple(T::JOINED_SIGNAL), true));
+        assert!(!lists_its_chat(&simple(T::JOINED_SIGNAL), false), "a person's chat would list empty");
     }
 }
 

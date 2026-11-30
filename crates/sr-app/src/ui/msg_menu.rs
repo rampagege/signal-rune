@@ -22,8 +22,10 @@ const EDGE: f32 = 8.0;
 
 #[derive(Clone, Copy)]
 enum Act {
+    Retry,
     Reply,
     Copy,
+    CopyPicture,
     Open,
     Save,
     Edit,
@@ -38,8 +40,10 @@ enum Act {
 impl Act {
     fn look(self) -> (&'static rune::Icon, &'static str) {
         match self {
+            Act::Retry => (&icons::SEND, tr!("重试发送", "Retry Send")),
             Act::Reply => (&icons::REPLY, tr!("回复", "Reply")),
             Act::Copy => (&icons::COPY, tr!("复制文字", "Copy text")),
+            Act::CopyPicture => (&icons::COPY, tr!("复制图片", "Copy picture")),
             Act::Open => (&icons::EXTERNAL, tr!("打开附件", "Open attachment")),
             Act::Save => (&icons::SAVE, tr!("另存为…", "Save As…")),
             Act::Edit => (&icons::COMPOSE, tr!("编辑", "Edit")),
@@ -62,11 +66,17 @@ pub fn fresh(m: &Msg) -> bool {
 
 fn acts(s: &State, m: &Msg) -> Vec<Act> {
     let mut v = Vec::new();
+    if s.can_retry(m) {
+        v.push(Act::Retry);
+    }
     if !m.deleted {
         v.push(Act::Reply);
     }
     if !m.body.is_empty() {
         v.push(Act::Copy);
+    }
+    if m.atts.first().is_some_and(|a| a.kind == crate::model::AttKind::Image) && !matches!(m.extra, crate::model::Extra::ViewOnce { .. }) {
+        v.push(Act::CopyPicture);
     }
     if !m.atts.is_empty() {
         v.extend([Act::Open, Act::Save]);
@@ -87,10 +97,16 @@ fn run(s: &mut State, tx: &mut Tx, id: &str, act: Act) {
     let m = s.msgs.iter().find(|m| m.id == id).cloned();
     let att = m.as_ref().and_then(|m| m.atts.first().cloned());
     match act {
+        Act::Retry => s.retry_send(id),
         Act::Reply => s.start_reply(id),
         Act::Copy => {
             if let Some(m) = m {
                 tx.copy(m.body);
+            }
+        }
+        Act::CopyPicture => {
+            if let Some(a) = att {
+                s.copy_picture(&a, tx);
             }
         }
         Act::Open => {

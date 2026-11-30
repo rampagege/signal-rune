@@ -1,7 +1,7 @@
 //! Settings: category list on the left, the chosen page on the right.
 
 use rune::{Color, El, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, Switch, TextInput};
+use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl, Select, SelectAppearance, Switch, TextInput};
 
 use super::avatar::avatar;
 use super::{TITLEBAR, icons, theme};
@@ -14,6 +14,7 @@ const PAGES: &[(SettingsPage, &str, &str)] = &[
     (SettingsPage::Notifications, "提醒", "Notifications"),
     (SettingsPage::Appearance, "外观", "Appearance"),
     (SettingsPage::Chats, "聊天", "Chats"),
+    (SettingsPage::Calls, "通话", "Calls"),
     (SettingsPage::Privacy, "隐私与安全", "Privacy & security"),
     (SettingsPage::About, "关于", "About"),
 ];
@@ -76,6 +77,9 @@ fn nav(s: &State, k: &Kit) -> El {
                     s.settings_note.clear();
                     s.unlink_armed = false;
                     s.relink_armed = false;
+                    if p == SettingsPage::Calls {
+                        s.list_call_devices();
+                    }
                 })
                 .child(text(*label).font(k.ty.ui_medium).color(k.c.text_base)),
         );
@@ -115,6 +119,7 @@ fn detail(s: &State, k: &Kit) -> El {
         SettingsPage::Notifications => notifications(s, k, body),
         SettingsPage::Appearance => appearance(s, k, body),
         SettingsPage::Chats => chats(s, k, body),
+        SettingsPage::Calls => calls(s, k, body),
         SettingsPage::Privacy => privacy(s, k, body),
         SettingsPage::About => about(s, k, body),
     };
@@ -388,10 +393,71 @@ fn privacy(s: &State, k: &Kit, body: El) -> El {
             Switch::new(s.read_receipts).on_toggle(|s: &mut State| { let (r, t) = (!s.read_receipts, s.typing_indicators); s.set_privacy(r, t) }).build(k)))
         .child(setting(k, tr!("输入状态指示", "Typing indicators"), tr!("打字时让对方看到「正在输入…」，也显示对方的输入状态。和手机同步。", "Show “typing…” while you type, and see when others type. Shared with your phone."),
             Switch::new(s.typing_indicators).on_toggle(|s: &mut State| { let (r, t) = (s.read_receipts, !s.typing_indicators); s.set_privacy(r, t) }).build(k)));
-    let calls = card(k)
+    body.child(lock).child(keychain).child(receipts)
+}
+
+/// Calls: whether they ring here, their sounds, the devices, and relaying (Signal Desktop's
+/// Settings > Calls).
+fn calls(s: &State, k: &Kit, body: El) -> El {
+    let ring = card(k)
+        .child(setting(k, tr!("启用来电", "Enable incoming calls"), tr!("关闭后，打给你的电话不在这台 Mac 上响铃，只在聊天里留下未接来电。手机照常响铃。", "Off: calls to you don't ring on this Mac; the chat shows them as missed. Your phone still rings."),
+            Switch::new(s.prefs.incoming_calls).on_toggle(|s: &mut State| s.set_prefs(|p| p.incoming_calls = !p.incoming_calls)).build(k)))
+        .child(setting(k, tr!("播放通话铃声", "Play calling sounds"), tr!("来电铃声，以及呼叫时对方响铃的回铃音。", "The ringtone for calls coming in, and the ringback while a call you made rings."),
+            Switch::new(s.prefs.call_sounds).on_toggle(|s: &mut State| s.set_prefs(|p| p.call_sounds = !p.call_sounds)).build(k)));
+    let mut devices = card(k).child(text(tr!("设备", "Devices")).font(k.ty.ui_medium).color(k.c.text_base));
+    match &s.call_devices {
+        Some(Ok(d)) => {
+            devices = devices
+                .child(setting(k, tr!("麦克风", "Microphone"), "", device_select(s, k, d, true).trigger(k)))
+                .child(setting(k, tr!("扬声器", "Speakers"), "", device_select(s, k, d, false).trigger(k)));
+        }
+        Some(Err(e)) => devices = devices.child(text(trf!("无法列出设备：{e}", "Couldn't list the devices: {e}")).font(k.ty.text_xsmall).color(k.c.text_muted).wrap_anywhere()),
+        None => devices = devices.child(text(tr!("正在查找设备…", "Finding devices…")).font(k.ty.text_xsmall).color(k.c.text_muted)),
+    }
+    devices = devices.child(text(tr!("在通话中也可以随时切换。拔掉选中的设备后，通话改用系统默认设备。", "You can switch during a call too. If the chosen one is unplugged, calls use the system's.")).font(k.ty.text_xsmall).color(k.c.text_muted).wrap());
+    let relay = card(k)
         .child(setting(k, tr!("始终中继通话", "Always relay calls"), tr!("所有通话都经 Signal 的服务器中转，对方看不到你的 IP 地址，通话质量可能略降。还没接受的陌生人来电总是中继。只对这台设备生效。", "Relay every call through Signal's servers, so the other side never sees your IP address; call quality may drop a little. Calls with people you haven't accepted are always relayed. For this device only."),
             Switch::new(s.prefs.always_relay_calls).on_toggle(|s: &mut State| s.set_prefs(|p| p.always_relay_calls = !p.always_relay_calls)).build(k)));
-    body.child(lock).child(keychain).child(receipts).child(calls)
+    body.child(ring).child(devices).child(relay)
+}
+
+/// The microphone (`mic`) or speakers list of Settings > Calls, by name; the system's default
+/// is marked so.
+fn device_select(s: &State, k: &Kit, d: &crate::call::Devices, mic: bool) -> Select {
+    let _ = k;
+    let (all, current, default) = if mic { (&d.inputs, &d.input, &d.default_input) } else { (&d.outputs, &d.output, &d.default_output) };
+    let named: Vec<&crate::call::Device> = crate::call::Devices::named(all).collect();
+    let names: Vec<String> = named.iter().map(|x| if default.as_deref() == Some(x.id.as_str()) { trf!("{}（默认）", "{} (default)", x.name) } else { x.name.clone() }).collect();
+    let chosen = named.iter().position(|x| current.as_deref() == Some(x.id.as_str())).map(|i| names[i].clone());
+    let which: &'static str = if mic { "mic" } else { "speaker" };
+    let ids: Vec<String> = named.iter().map(|x| x.id.clone()).collect();
+    let labels = names.clone();
+    Select::new(format!("device-{which}"), &names)
+        .appearance(SelectAppearance::Field)
+        .width(260.0)
+        .menu_width(300.0)
+        .current(chosen.as_deref())
+        .placeholder(tr!("无可用设备", "No devices available"))
+        .open(s.device_select == Some(which))
+        .on_toggle(move |s: &mut State| s.device_select = if s.device_select == Some(which) { None } else { Some(which) })
+        .on_close(|s: &mut State| s.device_select = None)
+        .on_choose(move |s: &mut State, name: &str, _: &mut Tx| {
+            s.device_select = None;
+            if let Some(i) = labels.iter().position(|l| l == name) {
+                s.pick_call_device(mic, &ids[i]);
+            }
+        })
+}
+
+/// Settings' popups: the open device list of Settings > Calls.
+pub fn layer(s: &State, k: &Kit) -> Vec<El> {
+    let mut layer = Vec::new();
+    if s.settings_page == SettingsPage::Calls
+        && let (Some(which), Some(Ok(d))) = (s.device_select, &s.call_devices)
+    {
+        let _ = device_select(s, k, d, which == "mic").build(k, &mut layer);
+    }
+    layer
 }
 
 fn about(s: &State, k: &Kit, body: El) -> El {

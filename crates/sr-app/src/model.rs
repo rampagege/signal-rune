@@ -360,11 +360,34 @@ pub enum Extra {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NoticeKind {
     Group,
+    /// A call that came in (answered, or still to be told).
     Call,
     MissedCall,
+    /// A call we made (answered or not).
+    CallOut,
     Poll,
     /// The person's safety number changed (sr's own line, with a way to see the number).
     Identity,
+}
+
+/// Whether a send failed for the connection (it dropped, timed out, couldn't be made), by
+/// libsignal-service's words for those: the message itself is fine and can go again.
+pub fn connection_lost(error: &str) -> bool {
+    let e = error.to_lowercase();
+    ["websocket error", "websocket closing", "service request timed out", "error sending request", "connection reset", "connection refused", "connection closed", "network is unreachable", "dns error"].iter().any(|m| e.contains(m))
+}
+
+/// A picture's bytes as the clipboard takes them: decoded, turned upright (its EXIF), RGBA.
+pub fn clipboard_picture(bytes: &[u8]) -> Option<rune::ClipboardImage> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok();
+    let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+    if let Some(o) = orientation {
+        picture.apply_orientation(o);
+    }
+    let rgba = picture.to_rgba8();
+    rune::ClipboardImage::from_rgba(rgba.width(), rgba.height(), &rgba)
 }
 
 /// The line a chat gets when the person's safety number changed, at `ts`.
@@ -1053,8 +1076,8 @@ pub fn call_line(content: &Content, names: &Names) -> Option<(Option<Thread>, Ms
         ContentBody::CallMessage(cm) => {
             let offer = cm.offer.as_ref()?;
             let video = offer.r#type == Some(presage::proto::call_message::offer::Type::OfferVideoCall as i32);
-            let who = names.name(&content.metadata.sender.raw_uuid());
-            (offer.id?, trf!("{who}的{}来电", "{} call from {who}", if video { tr!("视频", "Video") } else { tr!("语音", "Voice") }), NoticeKind::Call, Thread::try_from(content).ok())
+            // In their chat, so without their name (Signal's words).
+            (offer.id?, if video { tr!("视频来电", "Incoming video call") } else { tr!("语音来电", "Incoming voice call") }.to_string(), NoticeKind::Call, Thread::try_from(content).ok())
         }
         ContentBody::SynchronizeMessage(SyncMessage { content: Some(SyncContent::CallEvent(ev)), .. }) => {
             let event = ev.event.unwrap_or(0);
@@ -1064,12 +1087,13 @@ pub fn call_line(content: &Content, names: &Names) -> Option<(Option<Thread>, Ms
             let kind_ = ev.r#type.unwrap_or(0);
             let what = if kind_ == Type::VideoCall as i32 { tr!("视频", "video") } else if kind_ == Type::GroupCall as i32 || kind_ == Type::AdHocCall as i32 { tr!("群组", "group") } else { tr!("语音", "voice") };
             let outgoing = ev.direction == Some(Direction::Outgoing as i32);
-            let (body, kind) = if outgoing {
-                (trf!("你发起了{what}通话", "You started a {what} call"), NoticeKind::Call)
-            } else if event == E::NotAccepted as i32 {
-                (trf!("未接{what}来电", "Missed {what} call"), NoticeKind::MissedCall)
-            } else {
-                (trf!("{what}来电", "Incoming {what} call"), NoticeKind::Call)
+            let answered = event != E::NotAccepted as i32;
+            // Signal Desktop's words for a call's line.
+            let (body, kind) = match (outgoing, answered) {
+                (true, true) => (trf!("拨出{what}通话", "Outgoing {what} call"), NoticeKind::CallOut),
+                (true, false) => (trf!("未接{what}通话", "Unanswered {what} call"), NoticeKind::CallOut),
+                (false, false) => (trf!("未接{what}来电", "Missed {what} call"), NoticeKind::MissedCall),
+                (false, true) => (trf!("{what}来电", "Incoming {what} call"), NoticeKind::Call),
             };
             let thread = ev.conversation_id.as_deref().and_then(|c| Uuid::from_slice(c).ok()).map(|u| Thread::Contact(presage::libsignal_service::protocol::ServiceId::Aci(u.into())));
             (ev.call_id?, body, kind, thread)
@@ -1738,5 +1762,35 @@ mod name_tests {
         assert_eq!(member_label(Some(" 领队 "), None).as_deref(), Some("领队"));
         assert_eq!(member_label(Some(""), Some("🥾")), None);
         assert_eq!(member_label(None, None), None);
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    /// A picture copies whole and upright: a JPEG taken sideways (EXIF orientation 6) comes out
+    /// turned, so its width and height swap; not a picture copies nothing.
+    #[test]
+    fn a_picture_copies_upright() {
+        let img = image::RgbImage::from_fn(40, 20, |x, _| image::Rgb([(x * 6) as u8, 80, 160]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img.clone()).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let copied = super::clipboard_picture(&png).expect("a png");
+        assert_eq!(copied.size(), (40, 20));
+
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(img).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        // An APP1 Exif segment right after SOI: big-endian TIFF, one entry, Orientation = 6.
+        let tiff: [u8; 26] = [b'M', b'M', 0, 42, 0, 0, 0, 8, 0, 1, 0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0];
+        let mut app1 = vec![0xFF, 0xE1];
+        let len = (2 + 6 + tiff.len()) as u16;
+        app1.extend_from_slice(&len.to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        let mut turned = jpeg[..2].to_vec();
+        turned.extend(app1);
+        turned.extend_from_slice(&jpeg[2..]);
+        assert_eq!(super::clipboard_picture(&turned).expect("a jpeg").size(), (20, 40));
+
+        assert!(super::clipboard_picture(b"not a picture").is_none());
     }
 }

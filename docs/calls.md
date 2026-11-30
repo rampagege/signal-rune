@@ -8,7 +8,7 @@ One-to-one voice calls, experimental. Video and group calls are not built.
 sr (crates/sr-app)                      sr-call (helper/sr-call)
   call.rs   Calls: the call on screen     RingRTC + WebRTC: the media
   backend   signaling over Signal   <->   JSON lines over stdio
-  ui        the bar, the button
+  ui        the call screen, the card
 ```
 
 The media runs in a helper process, `sr-call`, which links Signal's RingRTC with Signal's
@@ -33,7 +33,7 @@ media keys to. The helper's protocol is at the top of `helper/sr-call/src/main.r
    `proceed`, with the relays and whether to hide this machine's address.
 3. `ringing` (theirs for a call placed, ours for one coming in: sr plays a tone and, for one
    coming in, shows a notification), then `accept`, then `connected`.
-4. `ended`, with RingRTC's reason; the bar says why for three seconds, then the helper goes.
+4. `ended`, with RingRTC's reason; the call screen says why for three seconds, then the helper goes.
 
 An offer older than two minutes (the queue catching up after sr was closed) doesn't ring: it
 is the missed-call line the chat already shows. An offer during a call goes to RingRTC, which
@@ -41,7 +41,7 @@ answers busy; the call on screen stays.
 
 ## Privacy
 
-- Relayed when it must be: with "Always relay calls" on (Settings → Privacy), and with
+- Relayed when it must be: with "Always relay calls" on (Settings → Calls), and with
   anyone whose chat isn't accepted yet, the call only uses Signal's relays, so the other side
   never sees this machine's address. If Signal gives no relays then, the call isn't made.
 - Someone blocked doesn't ring.
@@ -57,11 +57,27 @@ answers busy; the call on screen stays.
   with `--audio`, the real microphone and speakers.
 - A real call needs two accounts: nothing here places one.
 
+## On screen
+
+- A call coming in: a card at the top of the window (decline, answer), over whatever is open.
+- Placed or answered: the call screen in the chat's place (`ui/calling.rs`), dark in either
+  theme as Signal's is; "最小化通话" makes it a pill over the chat, so the chat can be used.
+- The microphone first (`State::with_mic`): macOS is asked when it hasn't been; refused, a
+  dialog says where to allow it and no call is made (it would connect with no sound).
+- Settings → Calls: whether calls ring here (off, an offer is only its line in the chat),
+  the ringtones, the microphone and speakers (`sr-call --devices` lists them; the ids are
+  macOS's, so a choice survives a restart; an unplugged one falls back to the system's), and
+  "Always relay calls". The devices also switch during a call (`mic` / `speaker`).
+
+## The call log
+
+When a call ends, `Calls` says so (`Do::Log`): sr sends our other devices a `CallEvent` (as
+Signal's apps do, so the phone's log has it) and keeps it in the chat, where it takes the
+place of the offer's line (same call id). Its words are Signal Desktop's ("拨出语音通话",
+"未接语音通话", "未接语音来电", "语音来电"), with "回拨" or "重拨" (or "回到通话" during the
+call). A call another of our devices took is that device's to log; one never placed (no
+relays to hide behind) isn't logged. Signal's call log has no duration, so neither do the lines.
+
 ## Not done yet
 
-- The call log: an outgoing call leaves no line in the chat, and nothing is synced to the
-  phone (`CallEvent`).
-- Video (camera capture, drawing the frames), device choice, group calls.
-- Checking microphone access before a call: without it the call connects and the other side
-  hears nothing.
-- The bar is a plain strip; its look is to be designed.
+- Video (camera capture, drawing the frames), group calls, call links.

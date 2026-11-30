@@ -18,13 +18,15 @@ primary device.
 ## Features
 
 - **Messages**: formatting (bold, italic, strikethrough, monospace, spoilers), @mentions, replies, reactions, edits,
-  delete for everyone, forwarding, multi-select, pinned messages, polls, message info (delivered / read by whom)
+  delete for everyone, forwarding, multi-select, pinned messages, polls, message info (delivered / read by whom),
+  retry sending what failed
 - **Media**: photos and videos viewed in the app, files, stickers, GIFs, voice messages (review before sending,
   1×/1.5×/2× playback)
 - **Groups**: create, rename, change the photo, members and admins, member labels, group links, leave
 - **Privacy**: disappearing and view-once messages, message requests, blocking, an encrypted local store, an optional
   app lock
-- **Calls** (experimental): one-to-one voice calls
+- **Calls** (experimental): one-to-one voice calls, with a call screen that shrinks to a pill over the chat, the
+  call log in the chat (call back, call again) and on your phone, and the microphone and speakers to use
 - Search across chats or within one, archive, the phone's chat folders, per-chat drafts, keyboard shortcuts
 - **Appearance**: eight themes, each light and dark (or as the system is), and an accent colour; the chat list
   folds away, and a narrow window shows one column
@@ -54,7 +56,7 @@ Later versions install themselves (Settings → About → Software update), with
 - The website a link you send points to: with link previews on (the phone's setting), sr fetches that page directly
   to build the preview, so the site sees your IP.
 - In a call: the other person's device, directly, so each side sees the other's IP address; or only
-  Signal's relay servers, with "Always relay calls" on (Settings → Privacy) and with anyone whose
+  Signal's relay servers, with "Always relay calls" on (Settings → Calls) and with anyone whose
   chat you haven't accepted.
 - GitHub, to check for and download updates.
 

@@ -6,17 +6,20 @@
 //!
 //! JSON lines: commands on stdin, events on stdout (logs on stderr; SR_CALL_LOG=info for more).
 //!
-//!     sr-call <our device id> [--no-audio] [--levels]
+//!     sr-call <our device id> [--no-audio] [--levels] [--mic <id>] [--speaker <id>]
+//!     sr-call --devices          (prints the microphones and speakers, one "devices" line, and exits)
 //!
 //! In:  {"cmd":"call","peer":"<aci>","call_id":1,"video":false}
 //!      {"cmd":"proceed","call_id":1,"hide_ip":false,"ice":[{"username":"","password":"","hostname":"","urls":["turn:…"]}]}
 //!      {"cmd":"accept","call_id":1}
 //!      {"cmd":"hangup"}                       (ends the call; declines one that is ringing)
 //!      {"cmd":"mute","on":true}
+//!      {"cmd":"mic","id":"…"} | {"cmd":"speaker","id":"…"}          (switch devices during a call)
 //!      {"cmd":"signal","from":"<aci>","device":1,"call_id":1,"age_ms":0,"their_key":"<hex>","our_key":"<hex>","msg":{…}}
 //!      {"cmd":"video","w":640,"h":360,"fps":30} | {"cmd":"snapshot","path":"…"}     (a generated picture; a received frame saved)
 //!      {"cmd":"quit"}
 //! Out: {"ev":"ready","device":1}
+//!      {"ev":"devices","inputs":[{"id":"…","name":"…"}],"outputs":[…],"input":"<id in use>","output":"…","default_input":"…","default_output":"…"}
 //!      {"ev":"signal","to":"<aci>","to_device":null,"call_id":1,"msg":{…}}
 //!      {"ev":"state","peer":"<aci>","call_id":1,"state":"incoming|outgoing|ringing|connecting|connected|ended|rejected|concluded","media":"audio","reason":"RemoteHangup"}
 //!      {"ev":"remote_audio","on":true} | {"ev":"remote_video","on":true} | {"ev":"route","relayed":false}
@@ -51,7 +54,7 @@ use ringrtc::{
     webrtc::{
         media::{AudioTrack, VideoFrame, VideoPixelFormat, VideoSink, VideoSource, VideoTrack},
         peer_connection::AudioLevel,
-        peer_connection_factory::{self as pcf, IceServer, PeerConnectionFactory},
+        peer_connection_factory::{self as pcf, AudioDeviceList, IceServer, PeerConnectionFactory},
         peer_connection_observer::NetworkRoute,
     },
 };
@@ -85,7 +88,9 @@ struct Endpoint {
 struct State {
     device: DeviceId,
     /// Kept for the life of the endpoint (its tracks and devices).
-    _pcf: PeerConnectionFactory,
+    pcf: PeerConnectionFactory,
+    /// The devices in use (their ids), as switched during the call.
+    choice: Choice,
     call_manager: CallManager<NativePlatform>,
     audio_track: AudioTrack,
     video_track: VideoTrack,
@@ -135,16 +140,20 @@ fn save_png(path: &PathBuf, w: u32, h: u32, rgba: &[u8]) -> std::result::Result<
 }
 
 impl Endpoint {
-    /// `audio`: open the default microphone and speakers (a call without them still connects).
-    fn start(device: DeviceId, audio: bool, levels: bool, stopper: &Stopper) -> Result<Self> {
+    /// `audio`: open a microphone and speakers (`choice`'s when they're there, else the
+    /// system's; a call without any still connects).
+    fn start(device: DeviceId, audio: bool, levels: bool, choice: Choice, stopper: &Stopper) -> Result<Self> {
         let actor = Actor::start("endpoint".to_string(), stopper.clone(), move |actor| {
             let endpoint = Endpoint { device, actor: actor.clone() };
             // Real sockets (not the simulated network of RingRTC's own example).
             let mut pcf = PeerConnectionFactory::new(&pcf::AudioConfig::default(), false, "", None)?;
             // Devices before the call, as RingRTC's example does. None found (no microphone,
             // say) is said and the call goes on without.
-            if audio && let Err(e) = ringrtc::bin::utils::audio::set_default_audio_devices(&mut pcf) {
-                emit(json!({"ev": "error", "what": format!("audio devices: {e}")}));
+            if audio {
+                match use_devices(&mut pcf, &choice) {
+                    Ok(list) => emit(list),
+                    Err(e) => emit(json!({"ev": "error", "what": format!("audio devices: {e}")})),
+                }
             }
             let platform = NativePlatform::new(pcf.clone(), Box::new(endpoint.clone()), true, Box::new(endpoint.clone()), Box::new(endpoint.clone()));
             let call_manager = CallManager::new(platform, http::DelegatingClient::new(endpoint))?;
@@ -153,10 +162,63 @@ impl Endpoint {
             let video_track = pcf.create_outgoing_video_track(&video_source)?;
             audio_track.set_enabled(audio);
             video_track.set_enabled(false);
-            Ok(State { device, _pcf: pcf, call_manager, audio_track, video_track, video_source, sink: Sink { frames: Arc::default() }, levels, actor, sending: None })
+            Ok(State { device, pcf, choice, call_manager, audio_track, video_track, video_source, sink: Sink { frames: Arc::default() }, levels, actor, sending: None })
         })?;
         Ok(Endpoint { device, actor })
     }
+}
+
+/// The microphone and speakers asked for (their RingRTC ids); `None` is the system's.
+#[derive(Clone, Default)]
+struct Choice {
+    mic: Option<String>,
+    speaker: Option<String>,
+}
+
+/// The devices, once the system has listed them (it may take a moment after start).
+fn device_lists(pcf: &mut PeerConnectionFactory) -> Result<(AudioDeviceList, AudioDeviceList)> {
+    let some = |l: &AudioDeviceList| !l.list.is_empty() || l.default.default_for_voip().is_some();
+    let start = std::time::Instant::now();
+    loop {
+        let (outputs, inputs) = (pcf.get_audio_playout_devices(), pcf.get_audio_recording_devices());
+        if let (Ok(o), Ok(i)) = (&outputs, &inputs)
+            && some(o)
+            && some(i)
+        {
+            return Ok((i.clone(), o.clone()));
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            return Ok((inputs?, outputs?));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The "devices" event: what there is, what is in use, and the system's defaults.
+fn devices(pcf: &mut PeerConnectionFactory, choice: &Choice) -> Result<Value> {
+    let (inputs, outputs) = device_lists(pcf)?;
+    let list = |l: &AudioDeviceList| l.list.iter().map(|d| json!({"id": d.unique_id, "name": d.name})).collect::<Vec<_>>();
+    let default = |l: &AudioDeviceList| l.default.default_for_voip().map(|d| d.unique_id);
+    let in_use = |l: &AudioDeviceList, want: &Option<String>| want.clone().filter(|id| l.list.iter().any(|d| &d.unique_id == id)).or_else(|| default(l));
+    Ok(json!({
+        "ev": "devices",
+        "inputs": list(&inputs), "outputs": list(&outputs),
+        "input": in_use(&inputs, &choice.mic), "output": in_use(&outputs, &choice.speaker),
+        "default_input": default(&inputs), "default_output": default(&outputs),
+    }))
+}
+
+/// Open the chosen microphone and speakers, or the system's when those aren't there (unplugged
+/// since they were picked). Says what's in use.
+fn use_devices(pcf: &mut PeerConnectionFactory, choice: &Choice) -> Result<Value> {
+    let listed = devices(pcf, choice)?;
+    let (input, output) = (listed["input"].as_str(), listed["output"].as_str());
+    let (Some(input), Some(output)) = (input, output) else {
+        return Err(anyhow::anyhow!("no microphone or no speakers"));
+    };
+    pcf.set_audio_playout_device_by_id(output, 0)?;
+    pcf.set_audio_recording_device_by_id(input, 0)?;
+    Ok(listed)
 }
 
 impl State {
@@ -190,6 +252,17 @@ impl State {
                 if let Ok(mut connection) = self.call_manager.active_connection() {
                     connection.update_sender_status(signaling::SenderStatus { audio_enabled: Some(!on), ..Default::default() })?;
                 }
+            }
+            "mic" | "speaker" => {
+                let id = c["id"].as_str().unwrap_or("").to_string();
+                if c["cmd"] == "mic" {
+                    self.pcf.set_audio_recording_device_by_id(&id, 0)?;
+                    self.choice.mic = Some(id);
+                } else {
+                    self.pcf.set_audio_playout_device_by_id(&id, 0)?;
+                    self.choice.speaker = Some(id);
+                }
+                emit(devices(&mut self.pcf, &self.choice)?);
             }
             "signal" => self.received(c)?,
             "video" => {
@@ -378,9 +451,20 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
-    let device = args.iter().find_map(|a| a.parse::<DeviceId>().ok()).unwrap_or(1);
+    let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    if flag("--devices") {
+        // Only the lists: nothing is opened.
+        let listed = PeerConnectionFactory::new(&pcf::AudioConfig::default(), false, "", None).and_then(|mut pcf| devices(&mut pcf, &Choice::default()));
+        match listed {
+            Ok(event) => emit(event),
+            Err(e) => emit(json!({"ev": "error", "what": format!("devices: {e}")})),
+        }
+        return;
+    }
+    let device = args.first().and_then(|a| a.parse::<DeviceId>().ok()).unwrap_or(1);
+    let choice = Choice { mic: value("--mic"), speaker: value("--speaker") };
     let stopper = Stopper::new();
-    let endpoint = match Endpoint::start(device, !flag("--no-audio"), flag("--levels"), &stopper) {
+    let endpoint = match Endpoint::start(device, !flag("--no-audio"), flag("--levels"), choice, &stopper) {
         Ok(endpoint) => endpoint,
         Err(e) => {
             emit(json!({"ev": "error", "what": format!("start: {e}")}));

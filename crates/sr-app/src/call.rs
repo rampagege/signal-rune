@@ -108,6 +108,52 @@ pub struct IceServer {
     pub urls: Vec<String>,
 }
 
+/// A microphone or speakers, as the helper lists them. `id` is the system's (it stays the same
+/// across restarts, so a choice can be kept).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+}
+
+/// The microphones and speakers there are, the ones in use, and the system's own.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Devices {
+    pub inputs: Vec<Device>,
+    pub outputs: Vec<Device>,
+    pub input: Option<String>,
+    pub output: Option<String>,
+    pub default_input: Option<String>,
+    pub default_output: Option<String>,
+}
+
+impl Devices {
+    /// Ones with a name (the system lists a nameless one or two): the ones to offer.
+    pub fn named(list: &[Device]) -> impl Iterator<Item = &Device> {
+        list.iter().filter(|d| !d.name.trim().is_empty())
+    }
+
+    /// What the helper lists without a call (`sr-call --devices`); a few seconds at most.
+    /// Run off the main thread.
+    pub fn list() -> Result<Devices, String> {
+        let program = Helper::program().ok_or("no sr-call")?;
+        let out = std::process::Command::new(program).arg("--devices").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
+        let line = String::from_utf8_lossy(&out.stdout);
+        match serde_json::from_str::<HelperEvent>(line.lines().next().unwrap_or("")) {
+            Ok(HelperEvent::Devices(d)) => Ok(d),
+            Ok(HelperEvent::Error { what }) => Err(what),
+            _ => Err("no answer".into()),
+        }
+    }
+}
+
+/// The microphone and speakers to use (ids from [`Devices`]); `None` is the system's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Choice {
+    pub mic: Option<String>,
+    pub speaker: Option<String>,
+}
+
 /// To the helper (a JSON line on its stdin).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "cmd", rename_all = "lowercase")]
@@ -117,6 +163,9 @@ pub enum Command {
     Accept { call_id: u64 },
     Hangup,
     Mute { on: bool },
+    /// Switch to another microphone or speakers during the call.
+    Mic { id: String },
+    Speaker { id: String },
     Signal { from: String, device: u32, call_id: u64, age_ms: u64, their_key: String, our_key: String, msg: Signal },
     Quit,
 }
@@ -144,6 +193,8 @@ pub enum HelperEvent {
     State { peer: String, call_id: u64, state: Step, media: Option<Media>, reason: Option<String> },
     RemoteAudio { on: bool },
     Route { relayed: bool },
+    /// The devices there are and the ones in use (at start, and after a switch).
+    Devices(Devices),
     Error { what: String },
     /// The helper process is gone (its stdout closed).
     Gone {},
@@ -178,13 +229,19 @@ impl Helper {
         None
     }
 
-    /// Start the helper for this device; its events arrive on `events`, each followed by `wake`.
-    pub fn start(device: u32, audio: bool, events: Sender<HelperEvent>, wake: impl Fn() + Send + 'static) -> std::io::Result<Helper> {
+    /// Start the helper for this device, with `choice`'s devices; its events arrive on
+    /// `events`, each followed by `wake`.
+    pub fn start(device: u32, audio: bool, choice: &Choice, events: Sender<HelperEvent>, wake: impl Fn() + Send + 'static) -> std::io::Result<Helper> {
         let program = Self::program().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "sr-call"))?;
         let mut command = std::process::Command::new(program);
         command.arg(device.to_string()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
         if !audio {
             command.arg("--no-audio");
+        }
+        for (flag, id) in [("--mic", &choice.mic), ("--speaker", &choice.speaker)] {
+            if let Some(id) = id {
+                command.arg(flag).arg(id);
+            }
         }
         let mut child = command.spawn()?;
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
@@ -263,6 +320,12 @@ pub struct Call {
     pub reason: Option<String>,
     /// Never let the other side learn this machine's address (not a contact, or the setting).
     pub hide_ip: bool,
+    /// When it began (placed, or the offer sent), in Unix milliseconds: the call log's time.
+    pub started_ms: u64,
+    /// It connected at some point.
+    pub answered: bool,
+    /// We turned it away while it rang.
+    pub declined: bool,
     /// The helper asked to go on (it reported `incoming` or `outgoing`); done once relays are in.
     wants_proceed: bool,
     proceeded: bool,
@@ -271,7 +334,8 @@ pub struct Call {
 impl Call {
     /// A call as it would be at `phase`, for snapshot scenes.
     pub fn demo(peer: &str, incoming: bool, phase: Phase) -> Call {
-        Call { peer: peer.to_string(), call_id: 1, incoming, media: Media::Audio, phase, muted: false, relayed: Some(false), reason: None, hide_ip: false, wants_proceed: true, proceeded: true }
+        let answered = matches!(phase, Phase::Connected { .. });
+        Call { peer: peer.to_string(), call_id: 1, incoming, media: Media::Audio, phase, muted: false, relayed: Some(false), reason: None, hide_ip: false, started_ms: crate::model::now_millis(), answered, declined: false, wants_proceed: true, proceeded: true }
     }
 }
 
@@ -286,6 +350,31 @@ pub enum Do {
     Changed,
     /// Something to tell the person.
     Notice(String),
+    /// The call is over: put it in the chat and the call logs of our other devices.
+    Log(Record),
+}
+
+/// A finished call, as Signal's call log keeps it (`CallEvent`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Record {
+    pub peer: String,
+    pub call_id: u64,
+    /// Unix milliseconds.
+    pub started_ms: u64,
+    pub incoming: bool,
+    pub media: Media,
+    /// It connected; otherwise missed (theirs) or unanswered (ours).
+    pub accepted: bool,
+}
+
+impl Record {
+    /// What the call log gets for `call`, ended for `reason`; nothing for one another of our
+    /// devices took (that device logs it) or one never placed.
+    fn of(call: &Call, reason: &str) -> Option<Record> {
+        let elsewhere = call.incoming && matches!(reason, "RemoteHangupAccepted" | "RemoteHangupDeclined");
+        let never_placed = !call.incoming && reason == "NoRelay";
+        (!elsewhere && !never_placed).then(|| Record { peer: call.peer.clone(), call_id: call.call_id, started_ms: call.started_ms, incoming: call.incoming, media: call.media, accepted: call.answered })
+    }
 }
 
 /// How old an offer may be and still ring (an older one is a missed call, already in the chat).
@@ -297,6 +386,8 @@ pub const ENDED_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 #[derive(Default)]
 pub struct Calls {
     pub call: Option<Call>,
+    /// The helper's devices during the call (for switching them).
+    pub devices: Option<Devices>,
     helper: Option<Helper>,
     events: Option<Receiver<HelperEvent>>,
     relays: Option<Vec<IceServer>>,
@@ -312,7 +403,8 @@ impl Calls {
             return vec![Do::Notice(trf!("无法开始通话：{e}", "Can't start the call: {e}"))];
         }
         let call_id = rand::random::<u64>() >> 1;
-        self.call = Some(Call { peer: peer.to_string(), call_id, incoming: false, media, phase: Phase::Starting, muted: false, relayed: None, reason: None, hide_ip, wants_proceed: false, proceeded: false });
+        let started_ms = crate::model::now_millis();
+        self.call = Some(Call { peer: peer.to_string(), call_id, incoming: false, media, phase: Phase::Starting, muted: false, relayed: None, reason: None, hide_ip, started_ms, answered: false, declined: false, wants_proceed: false, proceeded: false });
         self.relays = None;
         self.tell(Command::Call { peer: peer.to_string(), call_id, video: media == Media::Video });
         vec![Do::Prepare, Do::Changed]
@@ -349,7 +441,8 @@ impl Calls {
             if let Err(e) = self.ensure_helper(start) {
                 return vec![Do::Notice(trf!("有来电，但无法接听：{e}", "A call came in, but it can't be taken: {e}"))];
             }
-            self.call = Some(Call { peer: from.to_string(), call_id, incoming: true, media: *media, phase: Phase::Starting, muted: false, relayed: None, reason: None, hide_ip, wants_proceed: false, proceeded: false });
+            let started_ms = crate::model::now_millis().saturating_sub(age_ms);
+            self.call = Some(Call { peer: from.to_string(), call_id, incoming: true, media: *media, phase: Phase::Starting, muted: false, relayed: None, reason: None, hide_ip, started_ms, answered: false, declined: false, wants_proceed: false, proceeded: false });
             self.relays = None;
             out.extend([Do::Prepare, Do::Changed]);
         }
@@ -389,6 +482,8 @@ impl Calls {
             return Vec::new();
         }
         call.phase = Phase::Connecting;
+        // Answered here: it has the call screen, and the log says so even if it fails to connect.
+        call.answered = true;
         let call_id = call.call_id;
         self.tell(Command::Accept { call_id });
         vec![Do::Changed]
@@ -396,11 +491,18 @@ impl Calls {
 
     /// Hang up, or decline a call that is ringing.
     pub fn hangup(&mut self) -> Vec<Do> {
-        if self.call.as_ref().is_none_or(|c| matches!(c.phase, Phase::Ended { .. })) {
-            return Vec::new();
+        let Some(call) = self.call.as_mut().filter(|c| !matches!(c.phase, Phase::Ended { .. })) else { return Vec::new() };
+        if call.incoming && matches!(call.phase, Phase::Starting | Phase::Ringing) {
+            call.declined = true;
         }
         self.tell(Command::Hangup);
         Vec::new()
+    }
+
+    /// Use another microphone (`mic`) or speakers during the call.
+    pub fn switch_device(&mut self, mic: bool, id: &str) {
+        let id = id.to_string();
+        self.tell(if mic { Command::Mic { id } } else { Command::Speaker { id } });
     }
 
     pub fn toggle_mute(&mut self) -> Vec<Do> {
@@ -416,7 +518,9 @@ impl Calls {
             Some(call) if call.call_id == call_id && !matches!(call.phase, Phase::Ended { .. }) => {
                 call.phase = Phase::Ended { at: std::time::Instant::now() };
                 call.reason = Some(reason.to_string());
-                vec![Do::Changed]
+                let mut out = vec![Do::Changed];
+                out.extend(Record::of(call, reason).map(Do::Log));
+                out
             }
             _ => Vec::new(),
         }
@@ -435,6 +539,7 @@ impl Calls {
             self.helper = None;
             self.events = None;
             self.relays = None;
+            self.devices = None;
             out.push(Do::Changed);
         }
         out
@@ -463,6 +568,7 @@ impl Calls {
                         if !matches!(call.phase, Phase::Connected { .. }) {
                             call.phase = Phase::Connected { since: std::time::Instant::now() };
                         }
+                        call.answered = true;
                         vec![Do::Changed]
                     }
                     Step::Ended | Step::Rejected => self.over(call_id, reason.as_deref().unwrap_or("")),
@@ -474,6 +580,10 @@ impl Calls {
                     call.relayed = Some(relayed);
                 }
                 Vec::new()
+            }
+            HelperEvent::Devices(devices) => {
+                self.devices = Some(devices);
+                vec![Do::Changed]
             }
             HelperEvent::Error { what } => {
                 crate::prefs::diag(&format!("call: helper: {what}"));
@@ -499,7 +609,7 @@ impl Calls {
 /// `sr-app --call-selftest` runs it, so a bundle is known to carry a helper that works.
 pub fn selftest() -> Result<String, String> {
     let program = Helper::program().ok_or("no sr-call beside this program")?;
-    let real = || |tx: Sender<HelperEvent>| Helper::start(1, false, tx, || {});
+    let real = || |tx: Sender<HelperEvent>| Helper::start(1, false, &Choice::default(), tx, || {});
     let (mut a, mut b) = (Calls::default(), Calls::default());
     let key = |name: &str| hex::encode(name);
     let started = std::time::Instant::now();
@@ -755,8 +865,73 @@ mod tests {
         c.place("them", Media::Audio, false, fake(&told));
         let tx = wire(&mut c);
         tx.send(HelperEvent::Gone {}).unwrap();
-        assert_eq!(c.poll(), vec![Do::Changed]);
+        // Placed, so it goes in the log as unanswered.
+        assert!(matches!(&c.poll()[..], [Do::Changed, Do::Log(Record { accepted: false, .. })]));
         assert_eq!(c.call.as_ref().unwrap().reason.as_deref(), Some("HelperGone"));
+    }
+
+    #[test]
+    fn a_finished_call_goes_in_the_log() {
+        // Ours, answered.
+        let (mut c, told, mut wire) = calls();
+        c.place("them", Media::Audio, false, fake(&told));
+        let tx = wire(&mut c);
+        let id = c.call.as_ref().unwrap().call_id;
+        tx.send(state(id, Step::Connected)).unwrap();
+        tx.send(state(id, Step::Ended)).unwrap();
+        let steps = c.poll();
+        let Some(Do::Log(r)) = steps.last() else { panic!("{steps:?}") };
+        assert!(!r.incoming && r.accepted && r.peer == "them" && r.call_id == id);
+        assert!(r.started_ms > 0 && r.started_ms <= crate::model::now_millis());
+
+        // Theirs, turned away while it rang: not accepted.
+        let (mut c, told, mut wire) = calls();
+        c.received("them", 1, 5, Signal::Offer { media: Media::Audio, opaque: "00".into() }, 3_000, "aa", "bb", false, fake(&told));
+        let tx = wire(&mut c);
+        tx.send(state(5, Step::Ringing)).unwrap();
+        c.poll();
+        c.hangup();
+        assert!(c.call.as_ref().unwrap().declined);
+        tx.send(HelperEvent::State { peer: "them".into(), call_id: 5, state: Step::Ended, media: None, reason: Some("LocalHangup".into()) }).unwrap();
+        let steps = c.poll();
+        let Some(Do::Log(r)) = steps.last() else { panic!("{steps:?}") };
+        assert!(r.incoming && !r.accepted);
+        // Its time is when the offer was sent.
+        assert!(crate::model::now_millis() - r.started_ms >= 3_000);
+    }
+
+    #[test]
+    fn a_call_another_of_our_devices_took_is_its_to_log() {
+        let (mut c, told, mut wire) = calls();
+        c.received("them", 1, 5, Signal::Offer { media: Media::Audio, opaque: "00".into() }, 0, "aa", "bb", false, fake(&told));
+        let tx = wire(&mut c);
+        tx.send(HelperEvent::State { peer: "them".into(), call_id: 5, state: Step::Ended, media: None, reason: Some("RemoteHangupAccepted".into()) }).unwrap();
+        assert_eq!(c.poll(), vec![Do::Changed]);
+        // One never placed (no relays to hide behind) isn't a call either.
+        let (mut c, told, mut wire) = calls();
+        c.place("them", Media::Audio, true, fake(&told));
+        let tx = wire(&mut c);
+        tx.send(state(c.call.as_ref().unwrap().call_id, Step::Outgoing)).unwrap();
+        c.poll();
+        assert_eq!(c.relays(Vec::new()), vec![Do::Changed]);
+    }
+
+    #[test]
+    fn devices_are_heard_and_switched() {
+        let line = r#"{"ev":"devices","inputs":[{"id":"mic-1","name":"Desk mic"}],"outputs":[{"id":"","name":""},{"id":"spk-1","name":"Speakers"}],"input":"mic-1","output":"spk-1","default_input":"mic-1","default_output":"spk-1"}"#;
+        let heard: HelperEvent = serde_json::from_str(line).unwrap();
+        let HelperEvent::Devices(d) = &heard else { panic!("{heard:?}") };
+        assert_eq!(Devices::named(&d.outputs).map(|d| d.id.as_str()).collect::<Vec<_>>(), ["spk-1"]);
+        let (mut c, told, mut wire) = calls();
+        c.place("them", Media::Audio, false, fake(&told));
+        let tx = wire(&mut c);
+        told.names();
+        tx.send(heard.clone()).unwrap();
+        assert_eq!(c.poll(), vec![Do::Changed]);
+        assert_eq!(c.devices.as_ref().unwrap().input.as_deref(), Some("mic-1"));
+        c.switch_device(false, "spk-1");
+        assert_eq!(told.names(), ["speaker"]);
+        assert_eq!(serde_json::to_value(Command::Mic { id: "m".into() }).unwrap(), serde_json::json!({"cmd": "mic", "id": "m"}));
     }
 
     /// Two real helpers call each other (`selftest`). Needs the helper built

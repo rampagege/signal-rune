@@ -16,6 +16,7 @@ ringrtc = { git = "https://github.com/signalapp/ringrtc", tag = "v2.76.0", featu
 serde_json = "1"
 hex = "0.4"
 log = "0.4"
+anyhow = "1"
 png = "0.17"
 
 [profile.release]

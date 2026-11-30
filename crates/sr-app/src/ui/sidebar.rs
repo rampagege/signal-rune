@@ -91,8 +91,11 @@ fn item_key(s: &State, item: &Item) -> String {
 }
 
 /// The list's width: its own beside the chat, the whole pane in a one-column window.
+/// The list's width beside the chat.
+pub const WIDTH: f32 = 320.0;
+
 fn width(side: El, s: &State) -> El {
-    if s.one_column() { side.grow(1.0).min_w(0.0) } else { side.w(320.0) }
+    if s.one_column() { side.grow(1.0).min_w(0.0) } else { side.w(WIDTH) }
 }
 
 /// Puts the list away (when there is a chat to show in its place or beside it).

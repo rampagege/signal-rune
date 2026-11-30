@@ -9,6 +9,8 @@ mod mem;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]
+mod call_tests;
+#[cfg(test)]
 mod mem_tests;
 mod backend;
 mod cache;
@@ -181,6 +183,7 @@ pub enum SettingsPage {
     Notifications,
     Appearance,
     Chats,
+    Calls,
     Privacy,
     About,
 }
@@ -467,6 +470,22 @@ pub struct State {
     call_tone: Option<(bool, rune::Player)>,
     /// What the log last said of the call (so each step is said once).
     call_logged: String,
+    /// The call fills the chat area (Signal's call screen); off, it is a pill over the chat.
+    pub call_full: bool,
+    /// The device menu over the call screen (microphone and speakers).
+    pub call_device_menu: bool,
+    /// A call waiting on the system's microphone prompt: the answer as it lands, and what it's for.
+    mic_wait: Option<(Arc<std::sync::Mutex<Option<rune::MicPermission>>>, MicFor)>,
+    /// "允许访问麦克风": a call needs the microphone and macOS has it refused.
+    pub mic_needed: bool,
+    /// Settings > Calls: the microphones and speakers, as the helper lists them (off the main
+    /// thread; `None` until asked).
+    pub call_devices: Option<Result<call::Devices, String>>,
+    call_devices_rx: Option<std::sync::mpsc::Receiver<Result<call::Devices, String>>>,
+    /// Which device list of Settings > Calls is open ("mic" or "speaker").
+    pub device_select: Option<&'static str>,
+    /// Sends kept until they went out, for "重试发送", by local id.
+    outbox: HashMap<String, Outbox>,
     /// System appearance, mirrored from the view so lazily built rows can read it.
     pub dark: std::cell::Cell<bool>,
     backend: Option<Handle>,
@@ -656,6 +675,14 @@ impl Default for State {
             calls: call::Calls::default(),
             call_tone: None,
             call_logged: String::new(),
+            call_full: true,
+            call_device_menu: false,
+            mic_wait: None,
+            mic_needed: false,
+            call_devices: None,
+            call_devices_rx: None,
+            device_select: None,
+            outbox: HashMap::new(),
             dark: std::cell::Cell::new(true),
             backend: None,
             next_local: 0,
@@ -666,11 +693,91 @@ impl Default for State {
     }
 }
 
+/// What a call waits on the microphone for: placing one to a chat, or answering.
+#[derive(Clone, Debug, PartialEq)]
+enum MicFor {
+    Place(String),
+    Answer,
+}
+
+/// What a send was, to send it again.
+#[derive(Clone)]
+enum Outgoing {
+    Text { text: String, ranges: Vec<model::WireRange>, quote: Option<Box<model::Quote>> },
+    Files { paths: Vec<std::path::PathBuf>, text: String, kind: model::SendKind },
+    Sticker(model::StickerRef),
+}
+
+/// A send kept until it went: its chat, what it was, its time once tried (a try again keeps
+/// it), the tries on a lost connection and when the next is due, and the message once it
+/// failed for good (shown again when the chat is opened again, with "重试发送").
+struct Outbox {
+    thread: String,
+    what: Outgoing,
+    ts: Option<u64>,
+    tries: u8,
+    again_at: Option<std::time::Instant>,
+    failed: Option<Msg>,
+}
+
+/// After a lost connection a send goes again by itself after these waits (about a minute in
+/// all), as Signal keeps a message "sending" through a dropped connection; then it's failed.
+const SEND_AGAIN_AFTER: [u64; 5] = [2, 4, 8, 16, 30];
+
 impl State {
     fn cmd(&self, c: Cmd) {
         if let Some(b) = &self.backend {
             let _ = b.cmds.send(c);
         }
+    }
+
+    /// Send a message, keeping what it was until it has gone (to send it again).
+    fn send_out(&mut self, thread: String, local_id: String, what: Outgoing) {
+        self.outbox.insert(local_id.clone(), Outbox { thread, what, ts: None, tries: 0, again_at: None, failed: None });
+        self.send_again(&local_id);
+    }
+
+    /// (Re)send what the outbox holds under `local_id`, at its first time if it was tried.
+    fn send_again(&mut self, local_id: &str) {
+        let Some(out) = self.outbox.get_mut(local_id) else { return };
+        out.again_at = None;
+        let (thread, local_id, ts) = (out.thread.clone(), local_id.to_string(), out.ts);
+        let cmd = match out.what.clone() {
+            Outgoing::Text { text, ranges, quote } => Cmd::Send { thread, local_id, text, ranges, quote: quote.map(|q| *q), ts },
+            Outgoing::Files { paths, text, kind } => Cmd::SendFiles { thread, local_id, paths, text, kind, ts },
+            Outgoing::Sticker(sticker) => Cmd::SendSticker { thread, local_id, sticker, ts },
+        };
+        self.cmd(cmd);
+    }
+
+    /// Sends whose next try is due go again; says when the next one is (to wake then).
+    fn send_due(&mut self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        let due: Vec<String> = self.outbox.iter().filter(|(_, o)| o.again_at.is_some_and(|at| at <= now)).map(|(id, _)| id.clone()).collect();
+        for id in due {
+            self.send_again(&id);
+        }
+        self.outbox.values().filter_map(|o| o.again_at).min().map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Whether a message that didn't go can be sent again from here.
+    pub fn can_retry(&self, m: &Msg) -> bool {
+        matches!(m.status, Status::Failed(_)) && self.outbox.get(&m.id).is_some_and(|o| o.again_at.is_none())
+    }
+
+    /// Send again a message that failed (Signal's "重试发送"), with its tries anew.
+    pub fn retry_send(&mut self, local_id: &str) {
+        let Some(out) = self.outbox.get_mut(local_id) else { return };
+        out.tries = 0;
+        out.failed = None;
+        let thread = out.thread.clone();
+        if let Some(m) = self.msgs.iter_mut().find(|m| m.id == local_id) {
+            m.status = Status::Sending;
+        }
+        if let Some(row) = self.threads.iter_mut().find(|t| t.key == thread && t.last_mine) {
+            row.last_status = Status::Sending;
+        }
+        self.send_again(local_id);
     }
 
     pub fn unlock(&mut self) {
@@ -959,8 +1066,9 @@ impl State {
     /// `calls` is being changed).
     fn call_helper(&self) -> impl FnOnce(std::sync::mpsc::Sender<call::HelperEvent>) -> std::io::Result<call::Helper> + use<> {
         let (device, waker) = (self.account.device_id, self.waker.clone());
+        let choice = call::Choice { mic: self.prefs.call_mic.clone(), speaker: self.prefs.call_speaker.clone() };
         move |events| {
-            call::Helper::start(device, true, events, move || {
+            call::Helper::start(device, true, &choice, events, move || {
                 if let Some(w) = &waker {
                     w();
                 }
@@ -981,21 +1089,131 @@ impl State {
         self.account.device_id != 0 && peer != self.account.aci && !self.is_blocked(key) && !self.is_request(key)
     }
 
-    /// Call the person of the open chat (voice).
+    /// Call the person of the open chat (voice), once the microphone may be used.
     pub fn start_call(&mut self) {
         if !self.can_call() {
             return;
         }
         let Some(key) = self.selected.clone() else { return };
-        let peer = key.trim_start_matches("c:").to_string();
-        let (hide_ip, start) = (self.call_hides_ip(&key), self.call_helper());
-        let steps = self.calls.place(&peer, call::Media::Audio, hide_ip, start);
-        self.call_do(steps);
+        self.with_mic(MicFor::Place(key));
     }
 
+    /// Answer the call that is ringing, once the microphone may be used.
     pub fn call_accept(&mut self) {
-        let steps = self.calls.accept();
-        self.call_do(steps);
+        self.with_mic(MicFor::Answer);
+    }
+
+    /// A call needs the microphone: go on when macOS allows it, ask when it hasn't been asked
+    /// (the call waits for the answer), and say how to allow it when it was refused. Without
+    /// this the call would connect and the other side hear nothing.
+    fn with_mic(&mut self, then: MicFor) {
+        use rune::MicPermission as P;
+        match rune::Recorder::permission() {
+            P::Granted => self.mic_go(then),
+            P::Undetermined => {
+                let answer = Arc::new(std::sync::Mutex::new(None));
+                let (slot, waker) = (answer.clone(), self.waker.clone());
+                rune::Recorder::request_permission(move |p| {
+                    *slot.lock().unwrap() = Some(p);
+                    if let Some(w) = &waker {
+                        w();
+                    }
+                });
+                self.mic_wait = Some((answer, then));
+            }
+            P::Denied | P::Restricted => {
+                prefs::diag("call: no microphone access");
+                self.mic_needed = true;
+            }
+        }
+    }
+
+    /// macOS answered about the microphone: go on with the call that waited, or say how to allow it.
+    fn poll_mic(&mut self) -> bool {
+        let Some((answer, _)) = &self.mic_wait else { return false };
+        let Some(p) = *answer.lock().unwrap() else { return false };
+        let Some((_, then)) = self.mic_wait.take() else { return false };
+        if p == rune::MicPermission::Granted {
+            self.mic_go(then);
+        } else {
+            self.mic_needed = true;
+        }
+        true
+    }
+
+    fn mic_go(&mut self, then: MicFor) {
+        match then {
+            MicFor::Place(key) => {
+                let peer = key.trim_start_matches("c:").to_string();
+                let (hide_ip, start) = (self.call_hides_ip(&key), self.call_helper());
+                let steps = self.calls.place(&peer, call::Media::Audio, hide_ip, start);
+                if !steps.is_empty() {
+                    self.call_full = true;
+                    self.call_device_menu = false;
+                }
+                self.call_do(steps);
+            }
+            MicFor::Answer => {
+                let steps = self.calls.accept();
+                if !steps.is_empty() {
+                    self.call_full = true;
+                    self.call_device_menu = false;
+                }
+                self.call_do(steps);
+            }
+        }
+    }
+
+    /// System Settings at Privacy & Security > Microphone.
+    pub fn open_mic_settings(&mut self) {
+        self.mic_needed = false;
+        let _ = std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone").spawn();
+    }
+
+    /// The call screen or the pill over the chat.
+    pub fn toggle_call_view(&mut self) {
+        self.call_full = !self.call_full;
+        self.call_device_menu = false;
+    }
+
+    /// Another microphone (`mic`) or speakers: for this call, and kept for the next ones.
+    pub fn pick_call_device(&mut self, mic: bool, id: &str) {
+        self.calls.switch_device(mic, id);
+        let id = Some(id.to_string());
+        self.set_prefs(|p| if mic { p.call_mic = id } else { p.call_speaker = id });
+        if let Some(Ok(d)) = &mut self.call_devices {
+            if mic { d.input = self.prefs.call_mic.clone() } else { d.output = self.prefs.call_speaker.clone() }
+        }
+    }
+
+    /// List the microphones and speakers for Settings > Calls (the helper, on another thread).
+    pub fn list_call_devices(&mut self) {
+        if self.call_devices_rx.is_some() || rune::tooling::headless_run().is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(call::Devices::list());
+            if let Some(w) = &waker {
+                w();
+            }
+        });
+        self.call_devices_rx = Some(rx);
+    }
+
+    fn poll_call_devices(&mut self) -> bool {
+        let Some(rx) = &self.call_devices_rx else { return false };
+        let Ok(mut listed) = rx.try_recv() else { return false };
+        self.call_devices_rx = None;
+        // What's chosen here, when it's still there; else the system's.
+        if let Ok(d) = &mut listed {
+            let there = |list: &[call::Device], id: &Option<String>| id.clone().filter(|id| list.iter().any(|x| &x.id == id));
+            d.input = there(&d.inputs, &self.prefs.call_mic).or(d.default_input.clone());
+            d.output = there(&d.outputs, &self.prefs.call_speaker).or(d.default_output.clone());
+        }
+        self.call_devices = Some(listed);
+        true
     }
 
     /// Hang up, or decline the call that is ringing.
@@ -1021,6 +1239,10 @@ impl State {
                 call::Do::Prepare => self.cmd(Cmd::CallPrepare),
                 call::Do::Notice(text) => self.notice = Some(text),
                 call::Do::Changed => self.call_changed(),
+                call::Do::Log(record) => {
+                    prefs::diag(&format!("call: logged ({}, {})", if record.incoming { "incoming" } else { "outgoing" }, if record.accepted { "answered" } else { "not answered" }));
+                    self.cmd(Cmd::CallLog(record));
+                }
             }
         }
         any
@@ -1030,7 +1252,11 @@ impl State {
     /// and a line in the log (what kind and which step; never who).
     fn call_changed(&mut self) {
         let call = self.calls.call.clone();
-        let tone = call.as_ref().and_then(|c| match c.phase {
+        if call.is_none() {
+            self.call_device_menu = false;
+        }
+        let sounds = self.prefs.call_sounds;
+        let tone = call.as_ref().filter(|_| sounds).and_then(|c| match c.phase {
             call::Phase::Ringing if c.incoming => Some(true),
             call::Phase::Starting | call::Phase::Ringing if !c.incoming => Some(false),
             _ => None,
@@ -2359,7 +2585,7 @@ impl State {
             row.last_status = Status::Sending;
             self.threads.insert(0, row);
         }
-        self.cmd(Cmd::SendSticker { thread, local_id, sticker: st });
+        self.send_out(thread, local_id, Outgoing::Sticker(st));
     }
 
     /// Files picked from "+": send them, with the composer text as the message body.
@@ -2661,7 +2887,7 @@ impl State {
             row.last_status = Status::Sending;
             self.threads.insert(0, row);
         }
-        self.cmd(Cmd::SendFiles { thread, local_id, paths, text, kind });
+        self.send_out(thread, local_id, Outgoing::Files { paths, text, kind });
     }
 
     /// Files into the composer, to go with the next send (as Signal stages attachments).
@@ -2724,9 +2950,9 @@ impl State {
             // Its styles go along (mentions stay as written text).
             let styles: Vec<(usize, usize, model::RangeKind)> = m.ranges.iter().filter(|r| r.kind != model::RangeKind::Mention).map(|r| (r.start, r.end, r.kind)).collect();
             let (wire, ranges) = model::compose_body(&text, &styles, &[]);
-            self.cmd(Cmd::Send { thread: thread.to_string(), local_id, text: wire, ranges, quote: None });
+            self.send_out(thread.to_string(), local_id, Outgoing::Text { text: wire, ranges, quote: None });
         } else {
-            self.cmd(Cmd::SendFiles { thread: thread.to_string(), local_id, paths, text: text.clone(), kind: model::SendKind::Files });
+            self.send_out(thread.to_string(), local_id, Outgoing::Files { paths, text: text.clone(), kind: model::SendKind::Files });
         }
         if let Some(i) = self.threads.iter().position(|t| t.key == thread) {
             let mut row = self.threads.remove(i);
@@ -2813,6 +3039,28 @@ impl State {
     }
 
     /// An attachment's bytes, if they're here (a local file, a decrypted video, or in memory).
+    /// Copy a picture from a message, whole and upright (its menu's "复制图片").
+    pub fn copy_picture(&mut self, a: &Att, tx: &mut Tx) {
+        let Some(bytes) = self.att_bytes(a) else {
+            self.notice = Some(tr!("图片还没下载完，稍后再试", "The picture hasn't downloaded yet; try again in a moment").into());
+            return;
+        };
+        match model::clipboard_picture(&bytes) {
+            Some(picture) => tx.copy_rich(rune::ClipboardContent::default().with_image(picture)),
+            None => self.notice = Some(tr!("无法复制这张图片", "Couldn't copy this picture").into()),
+        }
+    }
+
+    /// The viewer's picture: its bytes and a file name, for its menu's "图片另存为…".
+    pub fn viewer_source(&self) -> Option<(Arc<[u8]>, String)> {
+        let key = &self.viewer.as_ref()?.key;
+        let att = self.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| &a.key == key)?;
+        let bytes: Arc<[u8]> = self.att_bytes(att)?.into();
+        let ext = att.mime.rsplit('/').next().filter(|e| !e.is_empty()).unwrap_or("jpg").replace("jpeg", "jpg");
+        let name = att.name.clone().unwrap_or_else(|| format!("Signal {}.{ext}", chrono::Local::now().format("%Y-%m-%d %H.%M.%S")));
+        Some((bytes, name))
+    }
+
     fn att_bytes(&self, a: &Att) -> Option<Vec<u8>> {
         if let Some(p) = a.local.as_ref().or_else(|| self.media_files.get(&a.key)) {
             return std::fs::read(p).ok();
@@ -2846,6 +3094,8 @@ impl State {
         let Some(thread) = self.selected.clone() else { return };
         let Some(i) = self.msgs.iter().position(|m| m.id == id) else { return };
         let m = self.msgs.remove(i);
+        // A send that failed goes for good (no "重试发送" for it any more).
+        self.outbox.remove(&m.id);
         let keys: Vec<String> = m.atts.iter().map(|a| a.key.clone()).collect();
         for k in &keys {
             self.images.remove(k);
@@ -3340,7 +3590,7 @@ impl State {
             row.last_status = Status::Sending;
             self.threads.insert(0, row);
         }
-        self.cmd(Cmd::Send { thread, local_id, text: wire, ranges: wire_ranges, quote });
+        self.send_out(thread, local_id, Outgoing::Text { text: wire, ranges: wire_ranges, quote: quote.map(Box::new) });
     }
 
     fn touch_thread(&mut self, row: ThreadRow, unread: bool) {
@@ -3511,6 +3761,10 @@ impl State {
                     self.msgs_first_ts = msgs.first().map(|m| m.ts);
                     self.msgs = msgs;
                     self.msgs.extend(pending);
+                    // Sends that failed in this chat stay (with "重试发送") until they go.
+                    let mut failed: Vec<Msg> = self.outbox.values().filter(|o| o.thread == thread).filter_map(|o| o.failed.clone()).filter(|m| !self.msgs.iter().any(|x| x.id == m.id)).collect();
+                    failed.sort_by_key(|m| m.ts);
+                    self.msgs.extend(failed);
                     // Where the unread ones start: the earliest of the last N incoming.
                     if self.unread_at_open > 0 && self.unread_from.is_none() {
                         let n = self.unread_at_open as usize;
@@ -3546,9 +3800,28 @@ impl State {
                     self.select(&key);
                 }
             }
-            Event::SendResult { thread, local_id, ts, error } => {
+            Event::SendResult { thread, local_id, ts, error, lost } => {
                 // Signal counts Note to Self as read once sent.
                 let to_self = self.threads.iter().any(|t| t.key == thread && t.is_self);
+                if error.is_none() {
+                    self.outbox.remove(&local_id);
+                }
+                // The connection dropped: it stays "sending" and goes again by itself, at the
+                // same time, a few times.
+                if let Some(out) = self.outbox.get_mut(&local_id) {
+                    out.ts = Some(ts);
+                    out.again_at = None;
+                    if lost && let Some(wait) = SEND_AGAIN_AFTER.get(usize::from(out.tries)) {
+                        out.tries += 1;
+                        out.again_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(*wait));
+                        prefs::diag(&format!("send: {ts} goes again in {wait} s (try {} of {})", out.tries + 1, SEND_AGAIN_AFTER.len() + 1));
+                        if let Some(m) = self.msgs.iter_mut().find(|m| m.id == local_id) {
+                            m.ts = ts;
+                        }
+                        return;
+                    }
+                }
+                let error = error.map(|e| if lost { trf!("网络连接中断（{e}）", "The connection dropped ({e})") } else { e });
                 if let Some(m) = self.msgs.iter_mut().find(|m| m.id == local_id) {
                     m.ts = ts;
                     m.status = match error {
@@ -3556,6 +3829,9 @@ impl State {
                         None => Status::Sent,
                         Some(e) => Status::Failed(e),
                     };
+                    if let Some(out) = self.outbox.get_mut(&local_id) {
+                        out.failed = Some(m.clone());
+                    }
                     let status = m.status.clone();
                     if let Some(row) = self.threads.iter_mut().find(|t| t.key == thread) {
                         row.last_ts = ts;
@@ -3785,9 +4061,33 @@ impl State {
                     return;
                 }
                 prefs::diag(&format!("call: got {} from device {device}, {age_ms} ms old", signal.name()));
+                // With incoming calls off (Settings > Calls) one doesn't ring here; the chat
+                // still gets its line.
+                let idle = self.calls.call.as_ref().is_none_or(|c| matches!(c.phase, call::Phase::Ended { .. }));
+                if idle && !self.prefs.incoming_calls && matches!(signal, call::Signal::Offer { .. }) {
+                    prefs::diag("call: incoming calls are off here");
+                    return;
+                }
                 let (hide_ip, start) = (self.call_hides_ip(&key), self.call_helper());
                 let steps = self.calls.received(&from, device, call_id, signal, age_ms, &their_key, &our_key, hide_ip, start);
                 self.call_do(steps);
+            }
+            Event::CallLogged { thread, msg } => {
+                // The call's line: in place of the offer's when there is one (same call id),
+                // else where its time puts it. Ours; no notification.
+                if self.selected.as_deref() == Some(thread.key.as_str()) {
+                    match self.msgs.iter().position(|m| m.id == msg.id) {
+                        Some(i) => self.msgs[i] = Msg { ts: self.msgs[i].ts, ..msg },
+                        None => {
+                            let at = self.msgs.iter().rposition(|m| m.ts <= msg.ts).map_or(0, |i| i + 1);
+                            if at < self.msgs.len() {
+                                self.timeline_epoch += 1;
+                            }
+                            self.msgs.insert(at, msg);
+                        }
+                    }
+                }
+                self.touch_thread(thread, false);
             }
             Event::KeyChanged { thread, msg } => {
                 if self.selected.as_deref() == Some(thread.as_str()) && !self.msgs.iter().any(|m| m.id == msg.id) {
@@ -3923,6 +4223,9 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_picker();
             return true;
         }
+        if std::mem::take(&mut s.mic_needed) || std::mem::take(&mut s.call_device_menu) || s.device_select.take().is_some() {
+            return true;
+        }
         if s.chat_menu.take().is_some() || s.confirm_block.take().is_some() || s.msg_menu.take().is_some() || s.member_card.take().is_some() || s.confirm_delete_msg.take().is_some() || s.selecting.take().is_some() || s.info.take().is_some() || s.confirm_delete_chat.take().is_some() {
             return true;
         }
@@ -3998,6 +4301,7 @@ fn ui_items_first(s: &State) -> Option<Hit> {
 }
 
 fn setup(s: &mut State, waker: Waker) {
+    i18n::name_runes_words();
     // Headless snapshots (`--snap --scene demo`) use fixture data and never touch the store.
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
     s.waker = Some(waker.clone());
@@ -4103,6 +4407,36 @@ fn on_focus(s: &mut State, focused: bool, tx: &mut Tx) {
 }
 
 /// Fictional data for headless layout checks.
+/// Bob's chat for the call scenes: a few words, then his calls' lines (English samples; the
+/// lines are the app's own words).
+fn demo_call_chat(s: &mut State) {
+    let now = model::now_millis();
+    let at = |mins: u64| now - mins * 60_000;
+    let msg = |id: &str, mine: bool, ts: u64, body: &str, extra: model::Extra| Msg { id: id.into(), ts, sender: if mine { "Me".into() } else { "Bob".into() }, sender_aci: if mine { s.account.aci.clone() } else { "b".into() }, mine, body: body.into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Read, expire_secs: 0, notice: !matches!(extra, model::Extra::None), ranges: Vec::new(), edited: false, deleted: false, extra };
+    use model::{Extra, NoticeKind as N};
+    s.msgs = vec![
+        msg("b1", false, at(95), "Free for a quick call about Saturday?", Extra::None),
+        msg("b2", true, at(94), "Sure, calling you now", Extra::None),
+        msg("call-1", false, at(93), tr!("拨出语音通话", "Outgoing voice call"), Extra::Notice(N::CallOut)),
+        msg("call-2", false, at(40), tr!("未接语音来电", "Missed voice call"), Extra::Notice(N::MissedCall)),
+        msg("call-3", false, at(12), tr!("未接语音通话", "Unanswered voice call"), Extra::Notice(N::CallOut)),
+        msg("b3", false, at(5), "Sorry, was driving. Call me back?", Extra::None),
+    ];
+}
+
+/// Microphones and speakers for the call scenes (sample names).
+fn demo_devices() -> call::Devices {
+    let d = |id: &str, name: &str| call::Device { id: id.into(), name: name.into() };
+    call::Devices {
+        inputs: vec![d("mic-mac", "MacBook Pro Microphone"), d("mic-pods", "AirPods Pro")],
+        outputs: vec![d("spk-mac", "MacBook Pro Speakers"), d("spk-pods", "AirPods Pro"), d("spk-ext", "External Headphones")],
+        input: Some("mic-pods".into()),
+        output: Some("spk-pods".into()),
+        default_input: Some("mic-mac".into()),
+        default_output: Some("spk-mac".into()),
+    }
+}
+
 fn demo(s: &mut State) {
     // The demo group's six members; in ACI order Bob is the fourth (Signal's orange-red).
     s.members.insert("g:1".into(), ["aci-A1", "aci-A2", "aci-Alice Wang", "aci-Bob", "aci-Carol", "me"].iter().map(|aci| (aci.to_string(), aci.to_string())).collect());
@@ -4411,6 +4745,15 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
+    // Settings > Calls open (however it was reached): its devices, listed once.
+    if s.settings_open && s.settings_page == SettingsPage::Calls && s.call_devices.is_none() {
+        s.list_call_devices();
+    }
+    call_moved |= s.poll_mic() | s.poll_call_devices();
+    // Sends waiting out a dropped connection go again when due.
+    if let Some(wait) = s.send_due() {
+        tx.wake_after(wait + std::time::Duration::from_millis(20));
+    }
     let zoom_moved = s.viewer.is_some() && s.zoom.poll(tx.clock(), tx);
     let expired_now = s.expire_due(tx);
     let recording = s.poll_recording(tx) | s.poll_search(tx) | s.poll_video(tx) | s.poll_update(tx);
@@ -4560,6 +4903,31 @@ fn main() {
                 s.settings_open = true;
                 s.account = Account { device_id: 5, number: "+15550100123".into(), aci: "12345678-aaaa-bbbb-cccc-1234567890ab".into() };
                 s.apply(Event::Unlinked(Err("libsignal-service error: Websocket error: websocket upgrade failed (unexpected status code: 403 Forbidden)".into())));
+            }),
+            ("settings-calls", |s| {
+                demo(s);
+                s.settings_open = true;
+                s.settings_page = SettingsPage::Calls;
+                s.call_devices = Some(Ok(demo_devices()));
+                if std::env::var("SR_X").as_deref() == Ok("open") {
+                    s.device_select = Some("mic");
+                }
+            }),
+            ("failed", |s| {
+                // A message that didn't go, with "重试发送".
+                demo(s);
+                s.replying = None;
+                let thread = s.selected.clone().unwrap_or_default();
+                let mut m = s.msgs.iter().rev().find(|m| m.mine && !m.notice).cloned().expect("a message of mine");
+                m.id = "local-9".into();
+                m.ts = model::now_millis();
+                m.body = "Running 10 minutes late, start without me".into();
+                m.atts.clear();
+                m.quote = None;
+                m.reactions.clear();
+                m.status = Status::Failed("Network unreachable".into());
+                s.outbox.insert(m.id.clone(), Outbox { thread, what: Outgoing::Text { text: m.body.clone(), ranges: Vec::new(), quote: None }, ts: Some(m.ts), tries: 0, again_at: None, failed: Some(m.clone()) });
+                s.msgs.push(m);
             }),
             ("settings-privacy", |s| {
                 demo(s);
@@ -4756,14 +5124,34 @@ fn main() {
                         s.typing_who.insert("g:1".into(), "aci-Bob".into());
                         s.typing_in.insert("g:1".into(), ("Bob".into(), std::time::Instant::now() + std::time::Duration::from_secs(15)));
                     }
-                    // A call with Bob: coming in, placed and ringing there, and connected.
-                    "call-idle" | "call-in" | "call-out" | "call-on" => {
+                    // A call with Bob: coming in, placed and ringing there, connected (full, small,
+                    // muted, with its devices), over; his chat's call lines; the microphone refused.
+                    "call-idle" | "call-in" | "call-out" | "call-on" | "call-pill" | "call-muted" | "call-devices" | "call-ended" | "call-log" | "mic-needed" => {
+                        s.replying = None;
                         s.account.device_id = 2;
                         s.selected = Some("c:b".into());
-                        let phase = if which == "call-on" { call::Phase::Connected { since: std::time::Instant::now() - std::time::Duration::from_secs(83) } } else { call::Phase::Ringing };
-                        if which != "call-idle" {
-                            s.calls.call = Some(call::Call::demo("b", which == "call-in", phase));
+                        demo_call_chat(s);
+                        let now = std::time::Instant::now();
+                        let phase = match which.as_str() {
+                            "call-on" | "call-pill" | "call-muted" | "call-devices" => call::Phase::Connected { since: now - std::time::Duration::from_secs(192) },
+                            "call-ended" => call::Phase::Ended { at: now },
+                            _ => call::Phase::Ringing,
+                        };
+                        if !matches!(which.as_str(), "call-idle" | "call-log" | "mic-needed") {
+                            let mut c = call::Call::demo("b", which == "call-in", phase);
+                            c.muted = which == "call-muted";
+                            if which == "call-ended" {
+                                c.answered = true;
+                                c.reason = Some("RemoteHangup".into());
+                            }
+                            s.calls.call = Some(c);
                         }
+                        s.call_full = which != "call-pill";
+                        if which == "call-devices" {
+                            s.calls.devices = Some(demo_devices());
+                            s.call_device_menu = true;
+                        }
+                        s.mic_needed = which == "mic-needed";
                     }
                     // An update ready, with real notes (both languages; one shows).
                     "update" => {
