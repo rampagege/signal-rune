@@ -32,9 +32,14 @@ pub fn conversation(s: &State, k: &Kit) -> El {
         .child(badged(avatar(k, &t.key, &shown_title, t.is_self, 32.0, s.avatars.get(&t.key)), 32.0, s.badges.get(&t.key), s.dark.get()))
         .child(titles);
     let mut header = row().key("header").h(TITLEBAR).px(16.0).gap(10.0).center_y().window_drag().child(who);
+    // At the right, as in Signal: call, search this chat, and the chat's menu.
+    header = header.child(el().grow(1.0));
     if s.can_call() && s.calls.call.is_none() {
-        header = header.child(el().grow(1.0)).child(round_button(k, &icons::PHONE, tr!("语音通话", "Voice call"), false).key("call-button").on_press(|s: &mut State| s.start_call()));
+        header = header.child(round_button(k, &icons::PHONE, tr!("语音通话", "Voice call"), false).key("call-button").on_press(|s: &mut State| s.start_call()));
     }
+    header = header
+        .child(round_button(k, &icons::SEARCH, tr!("搜索此聊天 (⌘⇧F)", "Search this chat (⌘⇧F)"), false).key("chat-search").on_press(|s: &mut State| s.search_chat()))
+        .child(round_button(k, &icons::MORE, tr!("更多", "More"), s.chat_menu.is_some()).key(super::chat_menu::ANCHOR).on_press(|s: &mut State| s.open_chat_menu()));
 
     let is_group = t.is_group;
     let timeline = col().key("timeline").growth(GrowthSpec::default())
@@ -339,6 +344,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
             Extra::Notice(N::Call) => (&icons::PHONE, k.c.text_muted),
             Extra::Notice(N::MissedCall) => (&icons::PHONE, k.c.danger.fg),
             Extra::Notice(N::Poll) => (&icons::POLL, k.c.text_muted),
+            Extra::Notice(N::Identity) => (&icons::SHIELD, k.c.text_muted),
             Extra::Pin { .. } => (&icons::PIN, k.c.text_muted),
             _ => (&icons::HOURGLASS, k.c.text_muted),
         };
@@ -352,6 +358,11 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         if let Extra::Pin { target_ts, target_aci, .. } = &m.extra {
             let target = format!("{target_ts}-{target_aci}");
             line = line.role("button").label(tr!("跳到被置顶的消息", "Go to the pinned message")).on_press_tx(move |_: &mut State, tx: &mut Tx| tx.scroll_center(target.clone()));
+        }
+        // A safety number change comes with the way to look at the number, as in Signal.
+        if matches!(m.extra, Extra::Notice(N::Identity)) {
+            let view = rune_kit::Button::new(tr!("查看安全码", "View safety number")).variant(rune_kit::ButtonVariant::Neutral).on_press(|s: &mut State| s.view_safety_number()).build(&k);
+            return r.child(line).child(el().pt(4.0).pb(6.0).child(view));
         }
         return r.child(line);
     }
@@ -378,7 +389,11 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         }
         r
     };
-    let sender_line = (is_group && !m.mine && first_of_run).then(|| text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)));
+    // The sender's name over the first of their run; a click opens their card, like their face.
+    let sender_line = (is_group && !m.mine && first_of_run).then(|| {
+        let (aci, name) = (m.sender_aci.clone(), m.sender.clone());
+        text(m.sender.clone()).font(k.ty.small_medium).color(name_color(s.name_place(&m.sender_aci), dark)).role("button").on_press(move |s: &mut State| s.open_member_card(&aci, &name))
+    });
     let content = if let model::Extra::Poll(p) = &m.extra {
         let mut b = col().w(300.0).px(14.0).py(10.0).gap(8.0).radius(18.0).fill(fill);
         if let Some(n) = sender_line {
@@ -510,8 +525,12 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         // Signal's group timeline: the sender's face beside the last message of their run.
         const FACE: f32 = 28.0;
         let face = if last_of_run {
+            // Their face opens their card (message them, call them), as in Signal.
             let key = format!("c:{}", m.sender_aci);
+            let (aci, name) = (m.sender_aci.clone(), m.sender.clone());
             badged(avatar(&k, &key, &m.sender, false, FACE, s.avatars.get(&key)), FACE, s.badges.get(&key), dark)
+                .role("button").label(trf!("{} 的名片", "{}'s card", m.sender)).focusable(true)
+                .on_press(move |s: &mut State| s.open_member_card(&aci, &name))
         } else {
             el().size(FACE, FACE)
         };

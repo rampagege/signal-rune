@@ -91,6 +91,14 @@ pub struct PeoplePick {
 
 /// Signal's New chat panel, in place of the chat list: search contacts and groups, or find
 /// someone by username or phone number.
+/// The chat menu's pages: its list, or the choices of one of its entries.
+#[derive(Clone, Copy, PartialEq)]
+pub enum ChatMenu {
+    Main,
+    Timer,
+    Mute,
+}
+
 pub struct MsgMenu {
     pub id: String,
     pub x: f32,
@@ -426,6 +434,12 @@ pub struct State {
     pub status: String,
     /// A passing problem (send or sync failure), shown at the foot of the thread list.
     pub notice: Option<String>,
+    /// The open chat's menu (the ⋯ at its top right), and which of its pages shows.
+    pub chat_menu: Option<ChatMenu>,
+    /// "屏蔽 X？" for this chat.
+    pub confirm_block: Option<String>,
+    /// A group member's card, opened from their face or name in the group (their ACI and name).
+    pub member_card: Option<(String, String)>,
     /// Each member's place in the open group's name colours (`ui::member_colors`).
     pub name_places: HashMap<String, usize>,
     /// The call on screen, and its helper process while there is one.
@@ -610,6 +624,9 @@ impl Default for State {
             waker: None,
             status: tr!("启动中…", "Starting…").into(),
             notice: None,
+            chat_menu: None,
+            confirm_block: None,
+            member_card: None,
             name_places: HashMap::new(),
             calls: call::Calls::default(),
             call_tone: None,
@@ -798,6 +815,55 @@ impl State {
             }
             self.fetching.insert(a.key.clone());
             self.cmd(Cmd::Fetch { key: a.key.clone(), pointer: Box::new(p.clone()) });
+        }
+    }
+
+    /// The open chat's menu. Its timer entry needs the chat's details (the timer now, and
+    /// in a group whether we may change it), so they are asked for.
+    pub fn open_chat_menu(&mut self) {
+        let Some(key) = self.selected.clone() else { return };
+        self.close_picker();
+        self.chat_menu = Some(ChatMenu::Main);
+        if self.details.as_ref().is_none_or(|d| d.key != key) {
+            self.cmd(Cmd::Details(key));
+        }
+    }
+
+    /// Choose messages, starting with none chosen.
+    pub fn start_choosing(&mut self) {
+        self.selecting = Some(HashSet::new());
+    }
+
+    /// The open chat's media page.
+    pub fn open_media(&mut self) {
+        self.open_details();
+        self.details_page = DetailsPage::Media;
+    }
+
+    /// The open chat's safety number page (from a "safety number changed" line).
+    pub fn view_safety_number(&mut self) {
+        self.open_details();
+        self.details_page = DetailsPage::Safety;
+    }
+
+    /// Someone's card, from their face or name in a group: message them, call them, see more.
+    pub fn open_member_card(&mut self, aci: &str, name: &str) {
+        if !aci.is_empty() && aci != self.account.aci {
+            self.member_card = Some((aci.to_string(), name.to_string()));
+        }
+    }
+
+    /// From the card: their own chat, and then (`call`) a voice call or (`details`) their page.
+    pub fn member_card_go(&mut self, call: bool, details: bool) {
+        let Some((aci, name)) = self.member_card.take() else { return };
+        let key = format!("c:{aci}");
+        self.details_open = false;
+        self.open_contact(&key, &name);
+        if call {
+            self.start_call();
+        }
+        if details {
+            self.open_details();
         }
     }
 
@@ -3617,6 +3683,11 @@ impl State {
                 let steps = self.calls.received(&from, device, call_id, signal, age_ms, &their_key, &our_key, hide_ip, start);
                 self.call_do(steps);
             }
+            Event::KeyChanged { thread, msg } => {
+                if self.selected.as_deref() == Some(thread.as_str()) && !self.msgs.iter().any(|m| m.id == msg.id) {
+                    self.msgs.push(msg);
+                }
+            }
             Event::CallRelays(servers) => {
                 prefs::diag(&format!("call: {} relay server entries", servers.len()));
                 let steps = self.calls.relays(servers);
@@ -3746,7 +3817,7 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_picker();
             return true;
         }
-        if s.msg_menu.take().is_some() || s.confirm_delete_msg.take().is_some() || s.selecting.take().is_some() || s.info.take().is_some() || s.confirm_delete_chat.take().is_some() {
+        if s.chat_menu.take().is_some() || s.confirm_block.take().is_some() || s.msg_menu.take().is_some() || s.member_card.take().is_some() || s.confirm_delete_msg.take().is_some() || s.selecting.take().is_some() || s.info.take().is_some() || s.confirm_delete_chat.take().is_some() {
             return true;
         }
         if s.new_chat.is_some() {
@@ -4467,6 +4538,19 @@ fn main() {
                         s.settings_open = true;
                         s.settings_page = SettingsPage::General;
                     }
+                    // The chat's menu at the top right: its list, and the timer's choices.
+                    "chat-menu" | "chat-menu-timer" => {
+                        s.replying = None;
+                        s.account.device_id = 2;
+                        s.selected = Some("c:b".into());
+                        s.chat_menu = Some(if which == "chat-menu" { ChatMenu::Main } else { ChatMenu::Timer });
+                    }
+                    // Bob's card, as a click on his face in the group opens it.
+                    "card" => {
+                        s.replying = None;
+                        s.account.device_id = 2;
+                        s.member_card = Some(("aci-Bob".into(), "Bob".into()));
+                    }
                     // Bob is typing in the group: the bubble under the messages.
                     "typing" => {
                         s.replying = None;
@@ -4685,6 +4769,7 @@ fn main() {
                 let pinned_id = s.msgs.first().map(|m| (m.ts, m.sender_aci.clone()));
                 s.msgs.push(base("n-g", false, "Bob", "b", "Bob添加了Carol；Bob将群名改为“周末徒步群”", Extra::Notice(N::Group), true));
                 s.msgs.push(base("n-c", false, "Bob", "b", "未接语音来电", Extra::Notice(N::MissedCall), true));
+                s.msgs.push(model::key_change_line("Bob", "b", model::now_millis()));
                 if let Some((ts, aci)) = pinned_id {
                     s.msgs.push(base("n-p", false, "Bob", "b", "Bob置顶了一条消息", Extra::Pin { target_ts: ts, target_aci: aci, pinned: true, until: None }, true));
                 }

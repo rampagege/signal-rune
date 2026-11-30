@@ -363,6 +363,31 @@ pub enum NoticeKind {
     Call,
     MissedCall,
     Poll,
+    /// The person's safety number changed (sr's own line, with a way to see the number).
+    Identity,
+}
+
+/// The line a chat gets when the person's safety number changed, at `ts`.
+pub fn key_change_line(name: &str, aci: &str, ts: u64) -> Msg {
+    Msg {
+        id: format!("keychange-{ts}"),
+        ts,
+        sender: name.to_string(),
+        sender_aci: aci.to_string(),
+        mine: false,
+        body: trf!("{name}的安全码已改变", "Your safety number with {name} has changed"),
+        atts: Vec::new(),
+        quote: None,
+        preview: None,
+        reactions: Vec::new(),
+        status: Status::Received,
+        expire_secs: 0,
+        notice: true,
+        ranges: Vec::new(),
+        edited: false,
+        deleted: false,
+        extra: Extra::Notice(NoticeKind::Identity),
+    }
 }
 
 /// A poll, with every vote so far (each voter's latest).

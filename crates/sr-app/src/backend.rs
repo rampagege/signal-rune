@@ -23,8 +23,10 @@ use tokio::sync::mpsc as tmpsc;
 
 use crate::model::{self, ContactRow, Msg, Names, Status, ThreadRow, thread_key};
 
-/// Stored contents to read per thread (receipts and reactions are stored too).
+/// Stored contents to read per thread at first (receipts and reactions are stored too), and
+/// the messages an open chat should have when the thread holds that many (`read_enough`).
 const HISTORY: u64 = 1500;
+const HISTORY_MESSAGES: usize = 300;
 
 pub enum Cmd {
     Unlock { passphrase: String, remember: bool },
@@ -192,6 +194,8 @@ pub enum Event {
     Stickers { recent: Vec<model::StickerRef>, packs: Vec<model::PackView> },
     /// One sticker's image for the picker (key from `StickerRef::key`).
     StickerImage { key: String, bytes: Vec<u8> },
+    /// Someone's safety number changed: the line for their chat (shown now if it is open).
+    KeyChanged { thread: String, msg: Msg },
     /// Call signaling from `from` (an ACI), `age_ms` old, with the two accounts' identity
     /// keys (hex), which RingRTC binds the call's media keys to.
     CallSignal { from: String, device: u32, call_id: u64, signal: crate::call::Signal, age_ms: u64, their_key: String, our_key: String },
@@ -394,6 +398,12 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
     }
     // The sticker shelf loads when the picker first shows it (`Cmd::LoadStickers`).
 
+    // Everyone's identity key as it is now: the first run remembers them, later ones notice
+    // a change made while sr was closed.
+    for uuid in names.by_uuid.keys() {
+        note_key_change(&manager, &names, *uuid, &out).await;
+    }
+
     // A call's signaling goes out in the order RingRTC made it (the offer before its candidates).
     let (call_tx, mut call_rx) = tmpsc::unbounded_channel::<(String, presage::proto::CallMessage)>();
     tokio::task::spawn_local({
@@ -414,6 +424,10 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
         match cmd {
             Cmd::OpenThread(key) => {
                 if let Some(thread) = parse_key(&key) {
+                    // Their key may have changed with what we last sent them.
+                    if let Thread::Contact(id) = &thread {
+                        note_key_change(&manager, &names, id.raw_uuid(), &out).await;
+                    }
                     let msgs = history(&manager, &thread, &names).await;
                     out.send(Event::History { thread: key, msgs });
                 }
@@ -515,7 +529,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
             }
             Cmd::OpenThreadFull(key) => {
                 if let Some(thread) = parse_key(&key) {
-                    let msgs = history_limit(&manager, &thread, &names, u64::MAX).await;
+                    let msgs = with_key_changes(history_limit(&manager, &thread, &names, u64::MAX).await, &thread, &names);
                     out.send(Event::History { thread: key, msgs });
                 }
             }
@@ -1910,6 +1924,8 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: N
                         Received::QueueEmpty => out.send(Event::Status(tr!("在线 · 已同步", "Online · synced").into())),
                         Received::DecryptionError(_) => {}
                         Received::Content(content) => {
+                            // A message from someone is when their key would have changed.
+                            note_key_change(&manager, &names, content.metadata.sender.raw_uuid(), &out).await;
                             // A call's signaling goes to the call (its offer also leaves a line in the chat, below).
                             for signal in call_signals(&manager, &content).await {
                                 out.send(signal);
@@ -2040,9 +2056,10 @@ async fn thread_row(manager: &Manager<SqliteStore, Registered>, thread: &Thread,
             None => (tr!("群聊", "Group").into(), String::new(), true),
         },
     };
+    // The newest message, however many receipts were stored after it.
     let last = match last {
         Some(m) => Some(m.clone()),
-        None => history_limit(manager, thread, names, 30).await.pop(),
+        None => read_enough(30, 1, async |limit| history_read(manager, thread, names, limit).await).await.pop(),
     };
     // A chat whose newest item wasn't a message (a call, a chat update) still lists by it.
     let activity = crate::prefs::Known::load().activity.get(&thread_key(thread)).copied().unwrap_or(0);
@@ -2121,16 +2138,80 @@ async fn find(manager: &mut Manager<SqliteStore, Registered>, by: model::FindBy)
 }
 
 async fn history(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names) -> Vec<Msg> {
-    history_limit(manager, thread, names, HISTORY).await
+    with_key_changes(read_enough(HISTORY, HISTORY_MESSAGES, async |limit| history_read(manager, thread, names, limit).await).await, thread, names)
+}
+
+/// A chat's messages with sr's own lines among them: the safety number changes noticed since
+/// its oldest message here. (Not for the chat list: such a line isn't activity.)
+fn with_key_changes(mut msgs: Vec<Msg>, thread: &Thread, names: &Names) -> Vec<Msg> {
+    let (Thread::Contact(id), Some(oldest)) = (thread, msgs.first().map(|m| m.ts)) else { return msgs };
+    let key = thread_key(thread);
+    let uuid = id.raw_uuid();
+    let lines: Vec<Msg> = crate::prefs::KeyChanges::load().into_iter().filter(|(t, ts)| *t == key && *ts >= oldest).map(|(_, ts)| model::key_change_line(&names.name(&uuid), &uuid.to_string(), ts)).collect();
+    if !lines.is_empty() {
+        msgs.extend(lines);
+        msgs.sort_by_key(|m| m.ts);
+    }
+    msgs
+}
+
+/// Sees whether `uuid`'s identity key is the one sr last saw. A different one is a safety
+/// number change: a line for their chat, remembered so it shows again, and sent to the UI.
+async fn note_key_change(manager: &Manager<SqliteStore, Registered>, names: &Names, uuid: presage::libsignal_service::prelude::Uuid, out: &Out) {
+    use presage::libsignal_service::protocol::{DeviceId, IdentityKeyStore as _, ProtocolAddress};
+    use presage::store::Store as _;
+    if names.me == Some(uuid) {
+        return;
+    }
+    let Ok(device) = DeviceId::try_from(1u32) else { return };
+    let address = ProtocolAddress::new(ServiceId::Aci(uuid.into()).service_id_string(), device);
+    let Ok(Some(identity)) = manager.store().aci_protocol_store().get_identity(&address).await else { return };
+    if crate::prefs::Identities::changed(&uuid.to_string(), identity.public_key().public_key_bytes()) {
+        let ts = model::now_millis();
+        let thread = thread_key(&Thread::Contact(ServiceId::Aci(uuid.into())));
+        crate::prefs::KeyChanges::add(&thread, ts);
+        crate::prefs::diag("identity: a contact's safety number changed");
+        out.send(Event::KeyChanged { thread, msg: model::key_change_line(&names.name(&uuid), &uuid.to_string(), ts) });
+    }
+}
+
+/// A thread's newest messages: at least `want` of them when it has that many.
+///
+/// The store keeps more than messages in a thread: receipts, reactions, edits. A busy group
+/// fills each member's own chat with the receipts they send for the group's messages, so how
+/// many stored items hold `want` messages isn't known ahead. `read(limit)` gives the messages
+/// among the newest `limit` items and how many items there were; this reads four times as
+/// many until enough are messages or the thread is read whole. (Reading a fixed 30 once made
+/// a chat with over 30 receipts after its last message look empty, and drop off the list.)
+async fn read_enough(first: u64, want: usize, read: impl AsyncFn(u64) -> (Vec<Msg>, usize)) -> Vec<Msg> {
+    const MOST: u64 = 400_000;
+    let mut limit = first;
+    loop {
+        let (msgs, items) = read(limit).await;
+        if msgs.len() >= want || (items as u64) < limit || limit >= MOST {
+            if limit > first {
+                crate::prefs::diag(&format!("history: read {limit} stored items for {} message(s) (asked for {want})", msgs.len()));
+            }
+            return msgs;
+        }
+        limit = limit.saturating_mul(4);
+    }
 }
 
 /// The newest `limit` stored contents of a thread, as messages oldest first, with the
 /// reactions among them applied to the messages they target.
 async fn history_limit(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names, limit: u64) -> Vec<Msg> {
+    history_read(manager, thread, names, limit).await.0
+}
+
+/// `history_limit`, and how many stored contents there were to read (fewer than `limit` when
+/// the thread has no more).
+async fn history_read(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names, limit: u64) -> (Vec<Msg>, usize) {
     let Ok(iter) = manager.store().messages(thread, MessagesQueryParams::from(..).limit(limit)).await else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let mut contents: Vec<_> = iter.flatten().collect();
+    let items = contents.len();
     contents.reverse();
     let mut msgs = Vec::new();
     let mut reacts = Vec::new();
@@ -2236,7 +2317,7 @@ async fn history_limit(manager: &Manager<SqliteStore, Registered>, thread: &Thre
     } else {
         model::infer_old_receipts(&mut msgs, crate::prefs::linked_at());
     }
-    msgs
+    (msgs, items)
 }
 
 fn parse_key(key: &str) -> Option<Thread> {
@@ -2354,5 +2435,59 @@ mod faces {
                 c.put(INDEX, &b);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    fn message(ts: u64) -> Msg {
+        Msg { id: ts.to_string(), ts, sender: String::new(), sender_aci: String::new(), mine: false, body: "hi".into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Received, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None }
+    }
+
+    /// A thread as the store has it, oldest first: `true` is a message, `false` a receipt.
+    /// Reading its newest `limit` items gives the messages among them and how many items.
+    fn read(thread: &[bool], limit: u64, reads: &std::cell::RefCell<Vec<u64>>) -> (Vec<Msg>, usize) {
+        reads.borrow_mut().push(limit);
+        let newest = &thread[thread.len().saturating_sub(limit as usize)..];
+        (newest.iter().enumerate().filter(|(_, is_message)| **is_message).map(|(i, _)| message(i as u64)).collect(), newest.len())
+    }
+
+    fn run(thread: &[bool], first: u64, want: usize) -> (usize, Vec<u64>) {
+        let reads = std::cell::RefCell::new(Vec::new());
+        let rt = tokio::runtime::Builder::new_current_thread().build().expect("runtime");
+        let msgs = rt.block_on(read_enough(first, want, async |limit| read(thread, limit, &reads)));
+        (msgs.len(), reads.into_inner())
+    }
+
+    /// The chat that dropped off the list: one message, then the receipts a group member
+    /// sent for a day of group messages. Its newest message is still found.
+    #[test]
+    fn a_message_under_many_receipts_is_found() {
+        let mut thread = vec![true];
+        thread.extend(std::iter::repeat_n(false, 200));
+        assert_eq!(run(&thread, 30, 1), (1, vec![30, 120, 480]));
+    }
+
+    #[test]
+    fn a_chat_with_enough_messages_is_read_once() {
+        let thread = vec![true; 2000];
+        assert_eq!(run(&thread, 30, 1), (30, vec![30]));
+        assert_eq!(run(&thread, 1500, 300), (1500, vec![1500]));
+    }
+
+    #[test]
+    fn an_open_chat_gets_its_messages_from_under_receipts() {
+        // 400 messages, each followed by nine receipts: 1500 items hold 150 of them.
+        let thread: Vec<bool> = (0..4000).map(|i| i % 10 == 0).collect();
+        let (messages, reads) = run(&thread, 1500, 300);
+        assert_eq!((messages, reads), (400, vec![1500, 6000]));
+    }
+
+    #[test]
+    fn a_thread_without_messages_is_read_whole_and_no_more() {
+        assert_eq!(run(&[false; 100], 30, 1), (0, vec![30, 120]));
+        assert_eq!(run(&[], 30, 1), (0, vec![30]));
     }
 }

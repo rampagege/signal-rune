@@ -303,6 +303,63 @@ pub fn linked_at() -> u64 {
         .unwrap_or(0)
 }
 
+/// Each person's identity key as sr last saw it (a short hash of it), by ACI. A different
+/// key later means their safety number changed: they reinstalled Signal or moved to another
+/// device (or someone is in the middle), which Signal says in the chat.
+pub struct Identities;
+
+impl Identities {
+    fn file() -> std::path::PathBuf {
+        path().with_file_name("identities.json")
+    }
+
+    /// Remember `key` as `aci`'s; true when a different one was remembered before. The first
+    /// sight of someone is no change.
+    pub fn changed(aci: &str, key: &[u8]) -> bool {
+        static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+        let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = guard.get_or_insert_with(|| std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+        let (changed, save) = remember(seen, aci, key);
+        if save && let Ok(json) = serde_json::to_vec(&seen) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+        changed
+    }
+}
+
+/// `Identities::changed` on a map: (whether the key changed, whether the map did).
+fn remember(seen: &mut std::collections::HashMap<String, String>, aci: &str, key: &[u8]) -> (bool, bool) {
+    use sha2::{Digest, Sha256};
+    let hash = hex::encode(&Sha256::digest(key)[..8]);
+    match seen.insert(aci.to_string(), hash.clone()) {
+        Some(old) if old == hash => (false, false),
+        Some(_) => (true, true),
+        None => (false, true),
+    }
+}
+
+/// Safety number changes sr noticed, to show in the chats again: (thread key, when, in ms).
+/// They are sr's own lines, not Signal messages, so the store doesn't have them.
+pub struct KeyChanges;
+
+impl KeyChanges {
+    fn file() -> std::path::PathBuf {
+        path().with_file_name("key_changes.json")
+    }
+
+    pub fn load() -> Vec<(String, u64)> {
+        std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn add(thread: &str, ts: u64) {
+        let mut all = Self::load();
+        all.push((thread.to_string(), ts));
+        if let Ok(json) = serde_json::to_vec(&all) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+}
+
 /// View-once messages already opened (here, or on another device), by message id.
 pub struct ViewedOnce;
 
@@ -342,5 +399,21 @@ impl Expiry {
         if let Ok(json) = serde_json::to_vec(map) {
             let _ = std::fs::write(Self::file(), json);
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use super::remember;
+
+    #[test]
+    fn a_different_key_later_is_a_change_and_the_first_sight_is_not() {
+        let mut seen = std::collections::HashMap::new();
+        assert_eq!(remember(&mut seen, "a", b"key one"), (false, true), "first sight: remembered, no change");
+        assert_eq!(remember(&mut seen, "a", b"key one"), (false, false), "the same key again: nothing");
+        assert_eq!(remember(&mut seen, "b", b"key one"), (false, true), "someone else with it: their first");
+        assert_eq!(remember(&mut seen, "a", b"key two"), (true, true), "a's key is another now");
+        assert_eq!(remember(&mut seen, "a", b"key two"), (false, false), "said once");
+        assert!(seen.values().all(|hash| hash.len() == 16), "a short hash, not the key");
     }
 }

@@ -55,6 +55,11 @@ icon!(ONCE, "sr-once", r#"<g fill="none" stroke="currentColor" stroke-width="1.7
 icon!(HOURGLASS, "sr-hourglass", r#"<g fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4.5h10M7 19.5h10"/><path d="M8 4.5c0 4 4 4.5 4 7.5s-4 3.5-4 7.5M16 4.5c0 4-4 4.5-4 7.5s4 3.5 4 7.5"/></g>"#);
 
 icon!(PIN, "sr-pin", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4.5 19.5 9.5 16 11l-3.5 3.5.5 4-2 1-3-3-4 4M10 9.5 13 6l.5-1.5"/><path d="m8 12 4 4"/></g>"#);
+// The chat's own menu, at the top right.
+icon!(MORE, "sr-more", r#"<g fill="currentColor"><circle cx="6" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18" cy="12" r="1.7"/></g>"#);
+icon!(CHEVRON_RIGHT, "sr-chev-right", r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M9.5 6l6 6-6 6"/>"#);
+icon!(TICK, "sr-tick", r#"<path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M5.5 12.5l4.2 4.2 8.8-9.4"/>"#);
+icon!(UNREAD, "sr-unread", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 4.5c4.6 0 8 2.9 8 6.6s-3.4 6.6-8 6.6c-.9 0-1.8-.1-2.6-.3L5.5 19.5l1-3.4C5 14.9 4 13.1 4 11.1 4 7.4 7.4 4.5 12 4.5Z"/></g><circle cx="18.5" cy="5.5" r="2.8" fill="currentColor"/>"#);
 // The message menu (Telegram-like: a reaction strip over these rows).
 icon!(REPLY, "sr-reply", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 14.5 5 10l4.5-4.5"/><path d="M5 10h9a5 5 0 0 1 5 5v3.5"/></g>"#);
 icon!(FORWARD, "sr-forward", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 14.5 19 10l-4.5-4.5"/><path d="M19 10h-9a5 5 0 0 0-5 5v3.5"/></g>"#);

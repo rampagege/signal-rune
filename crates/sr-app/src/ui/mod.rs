@@ -3,6 +3,7 @@
 mod avatar;
 mod call_bar;
 mod chat;
+mod chat_menu;
 mod details;
 mod picker;
 pub use picker::STICKER_HOLD;
@@ -89,6 +90,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         video_viewer(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.viewer.is_some() {
         viewer(s, &k, cx.is_reduced_motion())
+    } else if s.screen == Screen::Main && !s.locked && s.confirm_block.is_some() {
+        chat_menu::confirm_block(s, &k)
+    } else if s.screen == Screen::Main && !s.locked && s.chat_menu.is_some() && !s.settings_open {
+        chat_menu::layer(s, &k)
+    } else if s.screen == Screen::Main && !s.locked && s.member_card.is_some() {
+        member_card(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.msg_menu.is_some() {
         msg_menu::layer(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.confirm_delete_msg.is_some() {
@@ -430,6 +437,44 @@ fn video_viewer(s: &State, k: &Kit) -> Vec<El> {
 fn dialog(k: &Kit, key: &str, panel: El, close: fn(&mut State)) -> Vec<El> {
     let backdrop = el().key(format!("{key}-backdrop")).absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.45)).on_press(move |s: &mut State| close(s));
     vec![backdrop, row().key(format!("{key}-center")).absolute(0.0, 0.0).w_full().h_full().center().child(panel.radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base).modal(false, close))]
+}
+
+/// A group member's card, as Signal shows it on their face: who they are, then a message, a
+/// voice call, or their page (nickname, safety number, blocking).
+fn member_card(s: &State, k: &Kit) -> Vec<El> {
+    let Some((aci, name)) = &s.member_card else { return Vec::new() };
+    let key = format!("c:{aci}");
+    let title = s.title_of(&key, name);
+    let face = avatar::badged(avatar::avatar(k, &key, &title, false, 88.0, s.avatars.get(&key)), 88.0, s.badges.get(&key), s.dark.get());
+    let action = |glyph: &'static rune::Icon, label: &str| {
+        col().gap(6.0).items_center().w(72.0).role("button").label(label.to_string()).focusable(true)
+            .child(el().size(56.0, 40.0).radius(20.0).center().fill(k.c.text_base.alpha(0.1)).hover(k.c.text_base.alpha(0.16)).child(icon(glyph, 22.0).color(k.c.text_base)))
+            .child(text(label.to_string()).font(k.ty.text_xsmall_medium).color(k.c.text_base))
+    };
+    let mut actions = row().gap(8.0).justify_center()
+        .child(action(&icons::CHATS, tr!("消息", "Message")).key("card-message").autofocus().on_press(|s: &mut State| s.member_card_go(false, false)));
+    if !s.is_blocked(&key) {
+        actions = actions.child(action(&icons::PHONE, tr!("语音", "Voice")).key("card-call").on_press(|s: &mut State| s.member_card_go(true, false)));
+    }
+    let more = row().h(40.0).px(10.0).gap(12.0).radius(10.0).center_y().hover(k.c.hover).role("button").label(tr!("详细资料", "Details")).focusable(true)
+        .on_press(|s: &mut State| s.member_card_go(false, true))
+        .child(icon(&icons::PERSON, 20.0).color(k.c.text_muted))
+        .child(col().gap(1.0)
+            .child(text(tr!("详细资料", "Details")).font(k.ty.ui).color(k.c.text_base))
+            .child(text(tr!("昵称、安全码、屏蔽", "Nickname, safety number, blocking")).font(k.ty.text_xsmall).color(k.c.text_muted)));
+    let close = el().size(30.0, 30.0).radius(15.0).center().fill(k.c.text_base.alpha(0.1)).hover(k.c.text_base.alpha(0.16)).role("button").label(tr!("关闭", "Close")).focusable(true)
+        .on_press(|s: &mut State| s.member_card = None)
+        .child(icon(&icons::CLOSE, 18.0).color(k.c.text_base))
+        .pin(None, Some(12.0), Some(12.0), None);
+    let panel = col().key("member-card").w(320.0).padding(20.0).pt(28.0).gap(18.0)
+        .child(col().gap(12.0).items_center()
+            .child(face)
+            .child(text(title).font(ts(22.0, 650.0)).color(k.c.text_base).truncate()))
+        .child(actions)
+        .child(el().h(1.0).w_full().fill(k.c.border_base))
+        .child(more)
+        .child(close);
+    dialog(k, "member-card", panel, |s| s.member_card = None)
 }
 
 /// A group's name and description.
