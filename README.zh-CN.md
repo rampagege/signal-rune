@@ -59,7 +59,8 @@ sr 像 Signal 官方桌面版一样，以「关联设备」的方式登录你现
 ## 发布新版本
 
 给维护者看的。改 `Cargo.toml` 里 `[workspace.package]` 的 version，写好 `docs/releases/<版本>.md`，提交后运行
-`scripts/release.sh`。应用只会安装用更新密钥签过名的安装包。密钥由 `sr-app --release-keygen` 生成，放在仓库之外；
+`scripts/release.sh`。脚本会先实测内存（`scripts/mem-check.sh`：无头滚动一个 300 张图的聊天），超出预算就不发布。
+应用只会安装用更新密钥签过名的安装包。密钥由 `sr-app --release-keygen` 生成，放在仓库之外；
 公钥在 `crates/sr-app/src/update.rs`。
 
 ## 目录

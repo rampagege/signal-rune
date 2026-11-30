@@ -65,7 +65,8 @@ keychain.
 ## Releases
 
 For maintainers. Bump `[workspace.package] version` in `Cargo.toml`, write `docs/releases/<version>.md`, commit,
-then run `scripts/release.sh`. The app installs only releases whose zip is signed with the update key
+then run `scripts/release.sh`. It publishes only a build whose memory stays within budget
+(`scripts/mem-check.sh`: a 300-photo chat scrolled through, headless). The app installs only releases whose zip is signed with the update key
 (`sr-app --release-keygen`, kept outside the repo). Its public half is in `crates/sr-app/src/update.rs`.
 
 ## Layout

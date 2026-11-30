@@ -43,6 +43,10 @@ pub enum Cmd {
     GifFetch { key: String, url: String },
     /// Download an attachment; answered with `Event::Fetched`.
     Fetch { key: String, pointer: Box<presage::proto::AttachmentPointer> },
+    /// Download an attachment into the disk cache if it isn't there, without an answer: a
+    /// chat's attachments are kept before the server drops them, but stay out of memory until
+    /// a row shows them (then `Fetch` reads the cache).
+    Prefetch { key: String, pointer: Box<presage::proto::AttachmentPointer> },
     ForgetPassphrase,
     /// Check a passphrase against the store (app lock); answered with `Event::Verified`.
     Verify(String),
@@ -370,13 +374,15 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
 
     tokio::task::spawn_local(receive_forever(manager.clone(), names.clone(), out.clone()));
     let cache = std::rc::Rc::new(crate::cache::Cache::open());
+    // Attachments downloading now (so one isn't fetched twice), and how many `Prefetch`
+    // downloads run at once (what the screen asks for doesn't queue behind a whole chat).
+    let downloading: std::rc::Rc<std::cell::RefCell<std::collections::HashSet<String>>> = Default::default();
+    let prefetch_slots = std::rc::Rc::new(tokio::sync::Semaphore::new(4));
     match chat_states(&manager).await {
         Ok((states, pinned, folders)) => out.send(Event::ChatStates(states, pinned, folders)),
         Err(e) => crate::prefs::diag(&format!("chat states: {e:#}")),
     }
-    // Fill the sticker shelf ahead of the first open (images land in the encrypted cache).
-    let sticker_keys: Vec<String> = threads(&manager, &names).await.into_iter().map(|t| t.key).collect();
-    tokio::task::spawn_local(load_stickers(manager.clone(), sticker_keys, names.clone(), out.clone(), cache.clone()));
+    // The sticker shelf loads when the picker first shows it (`Cmd::LoadStickers`).
 
     let mut manager = manager;
     let mut searching: Option<tokio::task::JoinHandle<()>> = None;
@@ -626,23 +632,42 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 }
             }
             Cmd::Fetch { key, pointer } => {
-                let (m, o, c) = (manager.clone(), out.clone(), cache.clone());
+                let (m, o, c, busy) = (manager.clone(), out.clone(), cache.clone(), downloading.clone());
                 tokio::task::spawn_local(async move {
-                    if let Some(bytes) = c.as_ref().as_ref().and_then(|c| c.get(&key)) {
+                    let cached = |key: &str| c.as_ref().as_ref().and_then(|c| c.get(key));
+                    let mut bytes = cached(&key);
+                    // A prefetch has it on the way: take what it brings.
+                    if bytes.is_none() && busy.borrow().contains(&key) {
+                        while busy.borrow().contains(&key) {
+                            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        }
+                        bytes = cached(&key);
+                    }
+                    if let Some(bytes) = bytes {
                         o.send(Event::Fetched { key, result: Ok(bytes) });
                         return;
                     }
-                    // presage checks the ciphertext digest; history-transfer pointers have none or
-                    // one for another upload. The attachment HMAC authenticates either way.
-                    let presage_first = pointer.digest.as_ref().is_some_and(|d| !d.is_empty());
-                    let mut result = if presage_first { m.get_attachment(&pointer).await.map_err(|e| e.to_string()) } else { Err(String::new()) };
-                    if result.is_err() {
-                        result = crate::transfer::download_attachment(&m, &pointer).await.map_err(|e| format!("{e:#}"));
-                    }
+                    busy.borrow_mut().insert(key.clone());
+                    let result = download(&m, &pointer).await;
                     if let (Ok(bytes), Some(c)) = (&result, c.as_ref()) {
                         c.put(&key, bytes);
                     }
+                    busy.borrow_mut().remove(&key);
                     o.send(Event::Fetched { key, result });
+                });
+            }
+            Cmd::Prefetch { key, pointer } => {
+                let (m, c, busy, slots) = (manager.clone(), cache.clone(), downloading.clone(), prefetch_slots.clone());
+                tokio::task::spawn_local(async move {
+                    let Some(c) = c.as_ref() else { return };
+                    let Ok(_slot) = slots.acquire().await else { return };
+                    if c.has(&key) || !busy.borrow_mut().insert(key.clone()) {
+                        return;
+                    }
+                    if let Ok(bytes) = download(&m, &pointer).await {
+                        c.put(&key, &bytes);
+                    }
+                    busy.borrow_mut().remove(&key);
                 });
             }
             Cmd::Gifs { seq, query, offset } => {
@@ -1680,6 +1705,18 @@ async fn load_stickers(
             out.send(Event::StickerImage { key: st.key(), bytes });
         }
     }
+}
+
+/// An attachment from the server.
+async fn download(m: &Manager<SqliteStore, Registered>, pointer: &presage::proto::AttachmentPointer) -> Result<Vec<u8>, String> {
+    // presage checks the ciphertext digest; history-transfer pointers have none or one for
+    // another upload. The attachment HMAC authenticates either way.
+    let presage_first = pointer.digest.as_ref().is_some_and(|d| !d.is_empty());
+    let mut result = if presage_first { m.get_attachment(pointer).await.map_err(|e| e.to_string()) } else { Err(String::new()) };
+    if result.is_err() {
+        result = crate::transfer::download_attachment(m, pointer).await.map_err(|e| format!("{e:#}"));
+    }
+    result
 }
 
 async fn pack_manifest(

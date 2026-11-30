@@ -2,7 +2,8 @@
 # Publish a release the app's updater accepts:
 #   1. bump [workspace.package] version in Cargo.toml, write docs/releases/<version>.md, commit;
 #   2. scripts/release.sh
-# Builds with local paths stripped from the binary, bundles and signs it ("sr release"),
+# Builds with local paths stripped from the binary, checks its memory (scripts/mem-check.sh),
+# bundles and signs it ("sr release"),
 # zips it, signs the zip with the update key (~/.config/sr-release/update.key, never in the
 # repo), tags, pushes and uploads both files to GitHub releases.
 set -euo pipefail
@@ -29,6 +30,8 @@ BIN="$CARGO_TARGET_DIR/release/sr-app"
 # (Counted, not `grep -q`: an early exit would fail `strings` and, under pipefail, the check.)
 LEAKS=$(strings "$BIN" | grep -c -e "$HOME" -e "/Users/" || true)
 if [ "$LEAKS" != "0" ]; then echo "the binary still names a local path ($LEAKS); not publishing"; exit 1; fi
+# Memory within budget (pictures and bytes follow the screen), or nothing is published.
+./scripts/mem-check.sh "$BIN"
 
 OUT="$CARGO_TARGET_DIR/out-$VERSION"
 rm -rf "$OUT"; mkdir -p "$OUT"

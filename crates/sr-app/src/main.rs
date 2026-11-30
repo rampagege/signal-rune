@@ -5,6 +5,9 @@
 
 #[macro_use]
 mod i18n;
+mod mem;
+#[cfg(test)]
+mod mem_tests;
 mod backend;
 mod cache;
 mod model;
@@ -43,8 +46,8 @@ const PHOTO_PT: f32 = 400.0;
 const GRID_PT: f32 = 132.0;
 /// Faces decode for the largest place they show (80 pt), at 2×.
 const AVATAR_PT: f32 = 96.0;
-/// Sticker picker cells, and the held preview (240 pt) a little soft.
-const STICKER_PT: f32 = 160.0;
+/// Sticker picker cells (the one held large decodes whole, and moves).
+const STICKER_PT: f32 = 80.0;
 
 /// A voice message being recorded in the composer: the recorder, and the input level sampled
 /// about twelve times a second (drawn as a waveform that scrolls in from the right).
@@ -374,10 +377,22 @@ pub struct State {
     avatars_pending: HashSet<String>,
     /// Downloaded attachment bytes by key, for opening in another app.
     pub blobs: HashMap<String, Arc<[u8]>>,
-    /// Media grid cells built this frame (`mount_images`), decoded by the next `poll`.
+    /// Cells built this frame that show a picture (`mount_images`), decoded by the next polls.
     mounted: std::cell::RefCell<HashSet<String>>,
     /// Pictures of the message rows on screen or kept built near it (`rows_visible`).
     visible: HashSet<String>,
+    /// Every attachment of those rows: the ones whose bytes stay in memory.
+    near: HashSet<String>,
+    /// Attachments already asked into the disk cache (`Cmd::Prefetch`).
+    prefetched: HashSet<String>,
+    /// Pictures asked for whose bytes aren't downloaded: not asked for again every frame.
+    undecodable: HashSet<String>,
+    /// The sticker picker's stickers as they came (WebP, small): decoded while it shows them.
+    pub sticker_bytes: HashMap<String, Arc<[u8]>>,
+    /// Whether any of them is decoded (dropped when the picker closes).
+    stickers_decoded: bool,
+    /// When the next memory line goes to the diagnostics log.
+    mem_log_at: std::time::Instant,
     pub fetching: HashSet<String>,
     pub failed: HashSet<String>,
     /// Gone from the server (history-transfer attachments older than its retention).
@@ -555,6 +570,12 @@ impl Default for State {
             blobs: HashMap::new(),
             mounted: Default::default(),
             visible: HashSet::new(),
+            near: HashSet::new(),
+            prefetched: HashSet::new(),
+            undecodable: HashSet::new(),
+            sticker_bytes: HashMap::new(),
+            stickers_decoded: false,
+            mem_log_at: std::time::Instant::now() + std::time::Duration::from_secs(60),
             fetching: HashSet::new(),
             failed: HashSet::new(),
             expired: HashSet::new(),
@@ -717,19 +738,24 @@ impl State {
         self.select(key);
     }
 
-    /// Download the visual attachments of these messages (stickers, photos) not yet cached.
+    /// A chat's attachments, as it opens and as messages arrive: downloaded into the disk cache
+    /// before the server drops them, but not loaded; a row loads what it shows
+    /// (`rows_visible`). Without a disk cache they load now: there is nowhere else to keep them.
     fn request_atts(&mut self, msgs: &[Msg]) {
         if !self.prefs.auto_download_images {
             return;
         }
-        let wanted: Vec<Att> = msgs
-            .iter()
-            .flat_map(|m| m.atts.iter().chain(m.quote.as_ref().and_then(|q| q.thumb.as_ref())).chain(m.preview.as_ref().and_then(|p| p.image.as_ref())))
-            .filter(|a| a.is_auto())
-            .cloned()
-            .collect();
+        let wanted: Vec<Att> = msgs.iter().flat_map(Msg::pictures).filter(|a| a.is_auto()).cloned().collect();
         for a in wanted {
-            self.fetch(&a);
+            if self.disk.is_none() {
+                self.fetch(&a);
+            } else if let Some(p) = &a.pointer
+                && !self.blobs.contains_key(&a.key)
+                && !self.fetching.contains(&a.key)
+                && self.prefetched.insert(a.key.clone())
+            {
+                self.cmd(Cmd::Prefetch { key: a.key.clone(), pointer: Box::new(p.clone()) });
+            }
         }
     }
 
@@ -744,30 +770,61 @@ impl State {
             return;
         }
         if let Some(p) = &a.pointer {
+            // Snapshot scenes and tests have no backend: straight from their disk cache.
+            if self.backend.is_none() {
+                if let Some(bytes) = self.disk.as_ref().and_then(|d| d.get(&a.key)) {
+                    self.apply(Event::Fetched { key: a.key.clone(), result: Ok(bytes) });
+                }
+                return;
+            }
             self.fetching.insert(a.key.clone());
             self.cmd(Cmd::Fetch { key: a.key.clone(), pointer: Box::new(p.clone()) });
         }
     }
 
-    /// Keep downloaded bytes; a picture decodes now if a row shows it (else when one does).
-    fn store_bytes(&mut self, key: String, bytes: Arc<[u8]>, visual: bool) {
-        let now = visual && (self.visible.contains(&key) || key.starts_with("local:"));
+    /// What the UI holds in memory, by kind (counts and sizes).
+    pub fn memory(&self) -> mem::Memory {
+        let decoded = |images: &HashMap<String, rune::Image>| (images.len(), images.values().map(|i| i.decoded_bytes()).sum());
+        let held = |bytes: &HashMap<String, Arc<[u8]>>| (bytes.len(), bytes.values().map(|b| b.len()).sum());
+        mem::Memory {
+            pictures: decoded(&self.images),
+            bytes: held(&self.blobs),
+            faces: decoded(&self.avatars),
+            stickers: held(&self.sticker_bytes),
+            video_frames: self.thumbs.len(),
+            gifs: self.gifs.len(),
+            messages: self.msgs.len(),
+        }
+    }
+
+    /// An attachment's bytes: those in memory, else the disk cache's (read and decrypted here).
+    fn bytes_of(&self, key: &str) -> Option<Arc<[u8]>> {
+        self.blobs.get(key).cloned().or_else(|| self.disk.as_ref()?.get(key).map(Arc::from))
+    }
+
+    /// Whether the attachment is downloaded (in memory or in the disk cache).
+    fn has_bytes(&self, key: &str) -> bool {
+        self.blobs.contains_key(key) || self.disk.as_ref().is_some_and(|d| d.has(key))
+    }
+
+    /// Keep bytes in memory, decoding them as a picture now when `decode`.
+    fn store_bytes(&mut self, key: String, bytes: Arc<[u8]>, decode: bool) {
         self.blobs.insert(key.clone(), bytes);
-        if now {
+        if decode {
             self.images.remove(&key);
             self.decode(&key);
         }
     }
 
-    /// The media grid built these cells (`grid:` and the key): the next frame decodes them.
+    /// Cells built this frame show these pictures (the media grid's `grid:` and a key, the
+    /// sticker picker's stickers): the next frames decode them.
     pub fn mount_images<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
         let mut wake = false;
         let mut mounted = self.mounted.borrow_mut();
         for k in keys {
-            if !self.images.contains_key(k) && self.blobs.contains_key(k.strip_prefix("grid:").unwrap_or(k)) {
+            if !self.images.contains_key(k) && !self.undecodable.contains(k) && mounted.insert(k.to_string()) {
                 wake = true;
             }
-            mounted.insert(k.to_string());
         }
         // Built after this frame's poll: wake for the next one, which decodes them.
         if wake && let Some(w) = &self.waker {
@@ -775,63 +832,118 @@ impl State {
         }
     }
 
-    /// The message list shows rows `range` (row `i` is message `i - 1`): decode the pictures
-    /// of those and of the rows kept built around them (about two screens either side), and
-    /// drop the others (their bytes stay, to decode again).
+    /// Decode a dozen of the cells `mount_images` was told of; true when more wait.
+    fn decode_mounted(&mut self) -> bool {
+        let batch: Vec<String> = self.mounted.borrow().iter().take(12).cloned().collect();
+        for k in &batch {
+            self.mounted.borrow_mut().remove(k);
+            if !self.images.contains_key(k) {
+                self.decode(k);
+            }
+        }
+        !self.mounted.borrow().is_empty()
+    }
+
+    /// The picker closed: its decoded stickers go (their bytes stay, to decode again).
+    fn release_picker(&mut self) {
+        if self.stickers_decoded && !self.emoji_open {
+            self.stickers_decoded = false;
+            let stickers = &self.sticker_bytes;
+            self.images.retain(|k, _| !stickers.contains_key(k.strip_prefix("big:").unwrap_or(k)));
+        }
+    }
+
+    /// The message list shows rows `range` (row `i` is message `i - 1`). What those rows and
+    /// the rows kept built around them (about two screens either side) show is loaded and
+    /// decoded; the rest of the chat's pictures, bytes and video frames are let go (the disk
+    /// cache has them). So memory follows the screen, not the chat's length.
     pub fn rows_visible(&mut self, range: std::ops::Range<usize>) -> bool {
         let n = range.len().max(1);
         let (lo, hi) = (range.start.saturating_sub(2 * n + 2), range.end + 2 * n + 2);
-        let wanted: HashSet<String> = self
-            .msgs
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| (lo..hi).contains(&(j + 1)))
-            .flat_map(|(_, m)| m.atts.iter().chain(m.quote.as_ref().and_then(|q| q.thumb.as_ref())).chain(m.preview.as_ref().and_then(|p| p.image.as_ref())))
-            .filter(|a| a.is_visual())
-            .map(|a| a.key.clone())
-            .collect();
-        if wanted == self.visible {
+        let near: Vec<Att> = self.msgs.iter().enumerate().filter(|(j, _)| (lo..hi).contains(&(j + 1))).flat_map(|(_, m)| m.pictures()).cloned().collect();
+        let keys: HashSet<String> = near.iter().map(|a| a.key.clone()).collect();
+        if keys == self.near {
             return false;
         }
-        self.visible = wanted;
-        self.sync_images();
-        true
-    }
-
-    fn sync_images(&mut self) {
-        let viewing = self.viewer.as_ref().map(|v| v.key.as_str());
-        let staged: HashSet<String> = self.staged.iter().map(|p| format!("local:{}", p.display())).collect();
-        let grid = self.details_open;
-        let (blobs, visible) = (&self.blobs, &self.visible);
-        self.images.retain(|k, _| {
-            let cell = k.starts_with("grid:");
-            let decodable = blobs.contains_key(k.strip_prefix("grid:").unwrap_or(k));
-            !decodable || visible.contains(k) || (cell && grid) || viewing == Some(k.as_str()) || staged.contains(k)
-        });
+        self.near = keys;
+        self.visible = near.iter().filter(|a| a.is_visual()).map(|a| a.key.clone()).collect();
+        self.release_media();
+        // Load what the rows show: pictures' bytes, voice notes not yet measured, and a
+        // video's first frame (from its file, when it was downloaded before).
+        if self.prefs.auto_download_images {
+            for a in near.iter().filter(|a| a.is_auto()) {
+                let file = a.local.clone().or_else(|| self.media_files.get(&a.key).cloned());
+                match a.kind {
+                    model::AttKind::Video => match file {
+                        Some(path) if !self.thumbs.contains_key(&a.key) => self.start_thumb(&a.key, &path),
+                        Some(_) => {}
+                        None => self.fetch(a),
+                    },
+                    model::AttKind::Voice if self.voice.contains_key(&a.key) => {}
+                    _ => self.fetch(a),
+                }
+            }
+        }
         let wanted: Vec<String> = self.visible.iter().filter(|k| !self.images.contains_key(*k)).cloned().collect();
         for k in wanted {
             self.decode(&k);
         }
+        // SR_MEM=1: what memory holds after each move, on stderr (`scripts/mem-check.sh`).
+        if std::env::var_os("SR_MEM").is_some() {
+            eprintln!("{}", self.memory().line());
+        }
+        true
     }
 
-    /// Decode a downloaded picture for the rows: no larger than they draw it, except stickers
-    /// and GIF or WebP images, which keep every frame.
-    fn decode(&mut self, key: &str) {
-        let Some(cache) = &self.image_cache else { return };
-        let (base, size) = match key.strip_prefix("grid:") {
-            Some(base) => (base, GRID_PT),
-            None => (key, PHOTO_PT),
+    /// Let go of what the open chat's rows no longer show: decoded pictures, and (when the
+    /// disk cache can give them back) bytes and video frames. What isn't the chat's stays:
+    /// staged files, the picker's pictures, faces.
+    fn release_media(&mut self) {
+        let chat: HashSet<&str> = self.msgs.iter().flat_map(Msg::pictures).map(|a| a.key.as_str()).collect();
+        let viewing = self.viewer.as_ref().map(|v| v.key.as_str()).or(self.video.as_ref().map(|v| v.key.as_str()));
+        let (visible, near, grid) = (&self.visible, &self.near, self.details_open);
+        self.images.retain(|k, _| match k.strip_prefix("grid:") {
+            Some(_) => grid,
+            None => !chat.contains(k.as_str()) || visible.contains(k) || viewing == Some(k.as_str()),
+        });
+        if self.disk.is_some() {
+            let keep = |k: &String| !chat.contains(k.as_str()) || near.contains(k) || k.starts_with("local:") || viewing == Some(k.as_str());
+            self.blobs.retain(|k, _| keep(k));
+            self.thumbs.retain(|k, _| keep(k));
+        }
+    }
+
+    /// Decode a picture for where it shows, no larger than it draws there: a message's picture
+    /// (stickers and GIF or WebP images whole, so they move), a media grid cell (`grid:`), a
+    /// picker sticker, or the sticker held large (`big:`, whole). False when its bytes aren't
+    /// downloaded.
+    fn decode(&mut self, key: &str) -> bool {
+        let Some(cache) = &self.image_cache else { return false };
+        let img = if let Some(base) = key.strip_prefix("grid:") {
+            self.bytes_of(base).map(|b| cache.load_scaled(b, GRID_PT, 2.0))
+        } else if let Some(base) = key.strip_prefix("big:") {
+            self.sticker_bytes.get(base).map(|b| cache.load(b.clone()))
+        } else if let Some(b) = self.sticker_bytes.get(key) {
+            self.stickers_decoded = true;
+            Some(cache.load_scaled(b.clone(), STICKER_PT, 2.0))
+        } else {
+            let whole = self.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key).is_some_and(|a| a.kind == model::AttKind::Sticker || matches!(a.mime.as_str(), "image/gif" | "image/webp"));
+            self.blobs.get(key).map(|b| if whole { cache.load(b.clone()) } else { cache.load_scaled(b.clone(), PHOTO_PT, 2.0) })
         };
-        let Some(bytes) = self.blobs.get(base).cloned() else { return };
-        let animated = self
-            .msgs
-            .iter()
-            .flat_map(|m| m.atts.iter())
-            .find(|a| a.key == base)
-            .is_some_and(|a| a.kind == model::AttKind::Sticker || matches!(a.mime.as_str(), "image/gif" | "image/webp"));
-        let img = if animated && size == PHOTO_PT { cache.load(bytes) } else { cache.load_scaled(bytes, size, 2.0) };
-        self.images.insert(key.to_string(), img);
-        self.awaiting_size.insert(key.to_string());
+        match img {
+            Some(img) => {
+                if key.starts_with("big:") {
+                    self.stickers_decoded = true;
+                }
+                self.images.insert(key.to_string(), img);
+                self.awaiting_size.insert(key.to_string());
+                true
+            }
+            None => {
+                self.undecodable.insert(key.to_string());
+                false
+            }
+        }
     }
 
     /// Click on an attachment: open it with the default app (downloading first if needed).
@@ -840,7 +952,7 @@ impl State {
             let _ = std::process::Command::new("open").arg(path).spawn();
             return;
         }
-        match self.blobs.get(&a.key).cloned() {
+        match self.bytes_of(&a.key) {
             Some(bytes) => open_bytes(&a.key, a.name.as_deref(), &a.mime, &bytes),
             None => {
                 self.open_after.insert(a.key.clone());
@@ -892,7 +1004,7 @@ impl State {
                 self.viewing_once = Some(id.to_string());
                 self.play_video(&a);
             }
-            _ if self.blobs.contains_key(&a.key) || self.images.get(&a.key).is_some_and(|i| i.is_ready()) => {
+            _ if self.has_bytes(&a.key) || self.images.get(&a.key).is_some_and(|i| i.is_ready()) => {
                 self.viewing_once = Some(id.to_string());
                 self.view_image(&a.key);
             }
@@ -1076,7 +1188,7 @@ impl State {
                 return;
             }
         }
-        match self.blobs.get(&a.key).cloned() {
+        match self.bytes_of(&a.key) {
             Some(bytes) => self.start_voice(a, &bytes),
             None => {
                 self.play_after = Some(a.key.clone());
@@ -1338,7 +1450,14 @@ impl State {
     // ---------- photo viewer ----------
 
     pub fn view_image(&mut self, key: &str) {
-        let full = self.blobs.get(key).zip(self.image_cache.as_ref()).map(|(b, cache)| cache.load(b.clone()));
+        // The whole picture, from memory or the disk cache; else it downloads and lands in `Fetched`.
+        let full = self.bytes_of(key).zip(self.image_cache.as_ref()).map(|(b, cache)| cache.load(b));
+        if full.is_none()
+            && let Some(a) = self.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key).cloned()
+        {
+            self.failed.remove(key);
+            self.fetch(&a);
+        }
         self.viewer = Some(Viewer { key: key.to_string(), quarter: 0, turned: None, full, turned_full: false });
         self.zoom.reset();
         self.emoji_open = false;
@@ -1350,7 +1469,7 @@ impl State {
             .iter()
             .filter(|m| !matches!(m.extra, model::Extra::ViewOnce { .. }))
             .flat_map(|m| m.atts.iter())
-            .filter(|a| a.kind == model::AttKind::Image && (self.blobs.contains_key(&a.key) || self.images.get(&a.key).is_some_and(|i| i.is_ready())))
+            .filter(|a| a.kind == model::AttKind::Image && (self.has_bytes(&a.key) || self.images.get(&a.key).is_some_and(|i| i.is_ready())))
             .map(|a| a.key.clone())
             .collect()
     }
@@ -1889,6 +2008,8 @@ impl State {
     pub fn open_details(&mut self) {
         let Some(key) = self.selected.clone() else { return };
         self.details_open = true;
+        // Media that wasn't downloaded last time may be now.
+        self.undecodable.clear();
         self.details_page = DetailsPage::Main;
         self.members_all = false;
         self.member_query = None;
@@ -2280,7 +2401,7 @@ impl State {
         for a in &m.atts {
             if let Some(local) = a.local.as_ref().or_else(|| self.media_files.get(&a.key)) {
                 paths.push(local.clone());
-            } else if let Some(bytes) = self.blobs.get(&a.key) {
+            } else if let Some(bytes) = self.bytes_of(&a.key) {
                 let name = a.name.clone().unwrap_or_else(|| format!("{}.{}", a.key.chars().take(12).collect::<String>(), a.mime.rsplit('/').next().unwrap_or("bin")));
                 let path = dir.join(name);
                 if std::fs::write(&path, bytes).is_ok() {
@@ -2388,7 +2509,7 @@ impl State {
         if let Some(p) = a.local.as_ref().or_else(|| self.media_files.get(&a.key)) {
             return std::fs::read(p).ok();
         }
-        self.blobs.get(&a.key).map(|b| b.to_vec())
+        self.bytes_of(&a.key).map(|b| b.to_vec())
     }
 
     /// "另存为…": a Save dialog for the attachment (downloading it first if needed).
@@ -3038,9 +3159,7 @@ impl State {
             Event::History { thread, msgs } => {
                 if self.selected.as_deref() == Some(thread.as_str()) {
                     // The chat we left: its downloads go (they're cached on disk) unless this one has them too.
-                    let keys = |msgs: &[Msg]| -> HashSet<String> {
-                        msgs.iter().flat_map(|m| m.atts.iter().chain(m.quote.as_ref().and_then(|q| q.thumb.as_ref())).chain(m.preview.as_ref().and_then(|p| p.image.as_ref()))).map(|a| a.key.clone()).collect()
-                    };
+                    let keys = |msgs: &[Msg]| -> HashSet<String> { msgs.iter().flat_map(Msg::pictures).map(|a| a.key.clone()).collect() };
                     let mut keep = keys(&msgs);
                     keep.extend(keys(&self.msgs.iter().filter(|m| m.status == Status::Sending).cloned().collect::<Vec<_>>()));
                     for k in keys(&self.msgs).difference(&keep) {
@@ -3051,6 +3170,7 @@ impl State {
                         self.gifs.remove(k);
                         self.thumbs.remove(k);
                     }
+                    self.undecodable.clear();
                     // Keep sends still in flight.
                     let pending: Vec<Msg> = self.msgs.drain(..).filter(|m| m.status == Status::Sending).collect();
                     self.request_atts(&msgs);
@@ -3178,18 +3298,23 @@ impl State {
                 self.fetching.remove(&key);
                 match result {
                     Ok(bytes) => {
-                        let visual = self
-                            .msgs
-                            .iter()
-                            .flat_map(|m| m.atts.iter().chain(m.quote.as_ref().and_then(|q| q.thumb.as_ref())).chain(m.preview.as_ref().and_then(|p| p.image.as_ref())))
-                            .any(|a| a.key == key && a.is_visual());
+                        let visual = self.msgs.iter().flat_map(Msg::pictures).any(|a| a.key == key && a.is_visual());
+                        self.undecodable.remove(&key);
+                        self.undecodable.remove(&format!("grid:{key}"));
                         let video_att = self.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key && a.kind == model::AttKind::Video).cloned();
                         if let Some(a) = video_att {
                             self.video_landed(&a, &bytes);
                             return;
                         }
                         let bytes: Arc<[u8]> = bytes.into();
-                        self.store_bytes(key.clone(), bytes.clone(), visual);
+                        // A picture decodes if a row shows it; the viewer, waiting for it, takes it whole.
+                        self.store_bytes(key.clone(), bytes.clone(), visual && self.visible.contains(&key));
+                        if let (Some(v), Some(cache)) = (&mut self.viewer, &self.image_cache)
+                            && v.key == key
+                            && v.full.is_none()
+                        {
+                            v.full = Some(cache.load(bytes.clone()));
+                        }
                         let voice_att = self.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key && a.kind == model::AttKind::Voice).cloned();
                         if let Some(a) = voice_att {
                             self.analyze_voice(&a, bytes.clone());
@@ -3326,13 +3451,9 @@ impl State {
                 self.sticker_packs = packs;
             }
             Event::StickerImage { key, bytes } => {
-                if let Some(cache) = &self.image_cache
-                    && !self.images.contains_key(&key)
-                {
-                    self.images.insert(key.clone(), cache.load_scaled(bytes, STICKER_PT, 2.0));
-                    // Redraw the picker once it decodes.
-                    self.awaiting_size.insert(key);
-                }
+                // Kept as it came; the picker decodes the ones it shows (`mount_images`).
+                self.undecodable.remove(&key);
+                self.sticker_bytes.insert(key, bytes.into());
             }
             Event::NoBadge(key) => {
                 self.badges.remove(&key);
@@ -3815,13 +3936,17 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         s.lock_now();
         return true;
     }
-    // Media grid cells built last frame decode now (the message list asks in `rows_visible`).
-    let mounted = std::mem::take(&mut *s.mounted.borrow_mut());
-    for k in mounted {
-        if !s.images.contains_key(&k) {
-            s.decode(&k);
-        }
+    // A line of what memory holds, a minute in and then every ten (when there are frames).
+    if s.mem_log_at <= std::time::Instant::now() && rune::tooling::headless_run().is_none() {
+        s.mem_log_at = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        prefs::diag(&s.memory().line());
     }
+    // Cells built last frame decode now, a dozen a frame (the media grid reads each from the
+    // disk cache); the message list asks in `rows_visible`.
+    if s.decode_mounted() {
+        tx.wake_after(std::time::Duration::from_millis(8));
+    }
+    s.release_picker();
     let mut changed_view = false;
     // An image that finished decoding gives its row a real size.
     // Avatars draw once decoded: rebuild the view when one lands.
@@ -3884,7 +4009,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     if let Some(id) = s.open_once_after.clone() {
         let key = s.msgs.iter().find(|m| m.id == id).and_then(|m| m.atts.first()).map(|a| a.key.clone());
         match key {
-            Some(k) if s.blobs.contains_key(&k) || s.images.get(&k).is_some_and(|i| i.is_ready()) => {
+            Some(k) if s.has_bytes(&k) || s.images.get(&k).is_some_and(|i| i.is_ready()) => {
                 s.open_once_after = None;
                 s.open_view_once(&id);
             }
@@ -4204,7 +4329,7 @@ fn main() {
                 s.replying = None;
                 s.forwarding = s.msgs.first().cloned();
             }),
-            // Photos that arrive as bytes only: rows on screen decode them (`mount_images`).
+            // Photos in the disk cache only (a throwaway one): the rows on screen load and decode them.
             ("photos", |s| {
                 demo(s);
                 s.replying = None;
@@ -4221,6 +4346,7 @@ fn main() {
                 if files.is_empty() {
                     files = vec![include_bytes!("../assets/demo-photo.png").to_vec().into(); 3];
                 }
+                s.disk = cache::Cache::scratch();
                 let now = model::now_millis();
                 for (i, bytes) in files.into_iter().enumerate() {
                     let i = i as u64;
@@ -4228,7 +4354,10 @@ fn main() {
                     a.key = format!("photo-{i}");
                     a.local = None;
                     a.dims = Some((640, 400));
-                    s.blobs.insert(a.key.clone(), bytes);
+                    a.pointer = Some(Default::default());
+                    if let Some(disk) = &s.disk {
+                        disk.put(&a.key, &bytes);
+                    }
                     s.msgs.push(Msg { id: format!("p{i}"), ts: now + i, sender: "Bob".into(), sender_aci: "b".into(), mine: false, body: String::new(), atts: vec![a], quote: None, preview: None, reactions: Vec::new(), status: Status::Read, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None });
                 }
             }),

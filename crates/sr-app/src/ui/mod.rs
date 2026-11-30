@@ -280,7 +280,26 @@ fn viewer(s: &State, k: &Kit, reduced_motion: bool) -> Vec<El> {
     let Some(v) = &s.viewer else { return Vec::new() };
     // The whole picture once it decodes; the row's smaller one until then.
     let full = v.full.as_ref().filter(|i| i.is_ready());
-    let Some(img) = full.or_else(|| s.images.get(&v.key).filter(|i| i.is_ready())) else { return Vec::new() };
+    let Some(img) = full.or_else(|| s.images.get(&v.key).filter(|i| i.is_ready())) else {
+        // Stepped to a picture no row has decoded: dark until it lands (Escape or a click closes).
+        let wait = el().key("viewer-wait").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.88)).center()
+            .modal(false, |s: &mut State| s.close_viewer())
+            .on_press(|s: &mut State| s.close_viewer())
+            .on_key(|s: &mut State, key: &rune::KeyEvent, _| match key.key {
+                rune::Key::Left => {
+                    s.step_view(-1);
+                    true
+                }
+                rune::Key::Right => {
+                    s.step_view(1);
+                    true
+                }
+                _ => false,
+            })
+            .focusable(true).no_focus_ring().autofocus()
+            .child(text(tr!("加载中…", "Loading…")).font(k.ty.small).color(Color::WHITE.alpha(0.7)));
+        return vec![wait];
+    };
     let px = v.turned.clone().unwrap_or_else(|| img.pixels().clone());
     let (w, h) = px.size();
     let (ww, wh) = s.window_size.get();

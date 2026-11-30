@@ -73,7 +73,10 @@ fn panel(s: &State, k: &Kit) -> El {
         .child(bar);
     if let Some(st) = &s.sticker_preview {
         // Held: the sticker large over the panel until the press lets go.
-        let big = match s.images.get(&st.key()).filter(|i| i.is_ready()) {
+        // Whole (it moves) once that decodes; the cell's small one until then.
+        let big_key = format!("big:{}", st.key());
+        s.mount_images([big_key.as_str()]);
+        let big = match s.images.get(&big_key).filter(|i| i.is_ready()).or_else(|| s.images.get(&st.key()).filter(|i| i.is_ready())) {
             Some(img) => el().size(240.0, 240.0).pixels(img.pixels()),
             None => el().size(240.0, 240.0).radius(24.0).fill(k.c.text_base.alpha(0.06)),
         };
@@ -216,7 +219,10 @@ fn line_el(s: &State, index: usize, line: &Line) -> El {
                             }
                         }
                     });
-                cell = match s.images.get(&st.key()).filter(|i| i.is_ready()) {
+                // Decoded while the picker shows it.
+                let key = st.key();
+                s.mount_images([key.as_str()]);
+                cell = match s.images.get(&key).filter(|i| i.is_ready()) {
                     Some(img) => cell.child(el().size(STK - 10.0, STK - 10.0).pixels(img.pixels())),
                     None => cell.child(el().size(STK - 24.0, STK - 24.0).radius(10.0).fill(k.c.text_base.alpha(0.06))),
                 };
@@ -368,7 +374,9 @@ fn sticker_bar(s: &State, k: &Kit) -> El {
         bar = bar.child(bar_button(k, tr!("最近使用", "Recent"), icon(&icons::CAT_RECENT, 21.0).color(k.c.text_muted), "sh-recent".into()));
     }
     for p in &s.sticker_packs {
-        let face = p.cover.as_ref().or(p.stickers.first()).and_then(|c| s.images.get(&c.key())).filter(|i| i.is_ready());
+        let cover = p.cover.as_ref().or(p.stickers.first()).map(|c| c.key());
+        s.mount_images(cover.as_deref());
+        let face = cover.as_ref().and_then(|c| s.images.get(c)).filter(|i| i.is_ready());
         let child = match face {
             Some(img) => el().size(26.0, 26.0).pixels(img.pixels()),
             None => el().size(22.0, 22.0).radius(6.0).fill(k.c.text_base.alpha(0.08)),

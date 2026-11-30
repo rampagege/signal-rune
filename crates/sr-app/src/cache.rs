@@ -13,6 +13,16 @@ const NONCE: usize = 24;
 pub struct Cache {
     dir: PathBuf,
     cipher: XChaCha20Poly1305,
+    /// A throwaway cache (`scratch`): its folder goes with it.
+    scratch: bool,
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        if self.scratch {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 }
 
 pub fn dir() -> PathBuf {
@@ -25,7 +35,22 @@ impl Cache {
         let key = crate::secrets::cache_key()?;
         let dir = dir();
         std::fs::create_dir_all(&dir).ok()?;
-        Some(Cache { dir, cipher: XChaCha20Poly1305::new(Key::from_slice(&key)) })
+        Some(Cache { dir, cipher: XChaCha20Poly1305::new(Key::from_slice(&key)), scratch: false })
+    }
+
+    /// A throwaway cache under a new key, in its own temporary folder: for snapshot scenes
+    /// and tests, which have no Keychain and must not touch the real cache.
+    pub fn scratch() -> Option<Cache> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("sr-scratch-cache-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(Cache { dir, cipher: XChaCha20Poly1305::new(&XChaCha20Poly1305::generate_key(&mut OsRng)), scratch: true })
+    }
+
+    /// Whether the cache holds `key` (the file is there; `get` still checks it decrypts).
+    pub fn has(&self, key: &str) -> bool {
+        self.path(key).exists()
     }
 
     fn path(&self, key: &str) -> PathBuf {
@@ -72,14 +97,14 @@ mod tests {
     fn round_trips_and_stores_no_plaintext() {
         let dir = std::env::temp_dir().join(format!("sr-cache-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let cache = Cache { dir: dir.clone(), cipher: XChaCha20Poly1305::new(Key::from_slice(&[7u8; 32])) };
+        let cache = Cache { dir: dir.clone(), cipher: XChaCha20Poly1305::new(Key::from_slice(&[7u8; 32])), scratch: false };
         let secret = b"a photo's bytes: not for the disk in the clear".to_vec();
         cache.put("digest-abc", &secret);
         assert_eq!(cache.get("digest-abc").as_deref(), Some(secret.as_slice()));
         assert!(cache.get("other").is_none());
         let on_disk = std::fs::read(cache.path("digest-abc")).unwrap();
         assert!(!on_disk.windows(10).any(|w| w == &secret[..10]), "ciphertext only");
-        let wrong = Cache { dir: dir.clone(), cipher: XChaCha20Poly1305::new(Key::from_slice(&[8u8; 32])) };
+        let wrong = Cache { dir: dir.clone(), cipher: XChaCha20Poly1305::new(Key::from_slice(&[8u8; 32])), scratch: false };
         assert!(wrong.get("digest-abc").is_none(), "another key can't read it");
         let _ = std::fs::remove_dir_all(dir);
     }

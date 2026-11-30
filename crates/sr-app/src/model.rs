@@ -577,6 +577,12 @@ pub fn deleted_text() -> &'static str {
 }
 
 impl Msg {
+    /// Every attachment the message's row can show: its own, its quote's thumbnail and its
+    /// link preview's image.
+    pub fn pictures(&self) -> impl Iterator<Item = &Att> {
+        self.atts.iter().chain(self.quote.as_ref().and_then(|q| q.thumb.as_ref())).chain(self.preview.as_ref().and_then(|p| p.image.as_ref()))
+    }
+
     /// One line for the thread list.
     pub fn preview(&self) -> String {
         let text = self.body.lines().next().unwrap_or_default();
