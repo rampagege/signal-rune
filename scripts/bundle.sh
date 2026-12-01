@@ -12,6 +12,15 @@ build_call_helper() {
   echo "$target/release/sr-call"
 }
 
+# Builds the on-device AI helper (helper/sr-ai: Swift, for Apple's on-device language model and
+# speech transcriber, macOS 26+) into $1 (default: its own build dir) and prints where it is.
+build_ai_helper() {
+  local out="${1:-$PWD/helper/sr-ai/build}"
+  mkdir -p "$out"
+  (cd helper/sr-ai && swiftc -O -target arm64-apple-macos26.0 -file-prefix-map "$PWD=." main.swift -o "$out/sr-ai" >&2)
+  echo "$out/sr-ai"
+}
+
 make_bundle() {
   local bin="$1" out="$2" identity="${3:-${SR_SIGN_IDENTITY:-sr release}}"
   local stage="$out/sr.app" work
@@ -21,6 +30,8 @@ make_bundle() {
   cp "$bin" "$stage/Contents/MacOS/sr"
   # Calls: the helper beside sr, where sr looks for it.
   if [ -n "${SR_CALL_HELPER:-}" ]; then cp "$SR_CALL_HELPER" "$stage/Contents/MacOS/sr-call"; fi
+  # Voice to text and summaries on this Mac: the AI helper beside sr.
+  if [ -n "${SR_AI_HELPER:-}" ]; then cp "$SR_AI_HELPER" "$stage/Contents/MacOS/sr-ai"; fi
 
   # Icon: rendered by the app itself, headless.
   "$bin" --snap "$work/icon.png" --scene icon --size 512x512 --scale 2 >/dev/null 2>&1
@@ -57,8 +68,8 @@ PLIST
   # A stable identity keeps the Keychain's "Always Allow" and the notification permission
   # across updates; without one, sign ad hoc (macOS asks again after each update).
   # The helper first (nested code is signed before what holds it), then the bundle.
-  local helper="$stage/Contents/MacOS/sr-call"
-  if security find-certificate -c "$identity" >/dev/null 2>&1 && { [ ! -f "$helper" ] || codesign --force --sign "$identity" --identifier dev.signal-rune.sr.call "$helper" >/dev/null 2>&1; } && codesign --force --deep --sign "$identity" "$stage" >/dev/null 2>&1; then
+  local helper="$stage/Contents/MacOS/sr-call" ai="$stage/Contents/MacOS/sr-ai"
+  if security find-certificate -c "$identity" >/dev/null 2>&1 && { [ ! -f "$helper" ] || codesign --force --sign "$identity" --identifier dev.signal-rune.sr.call "$helper" >/dev/null 2>&1; } && { [ ! -f "$ai" ] || codesign --force --sign "$identity" --identifier dev.signal-rune.sr.ai "$ai" >/dev/null 2>&1; } && codesign --force --deep --sign "$identity" "$stage" >/dev/null 2>&1; then
     echo "signed with: $identity"
   else
     codesign --force --deep --sign - "$stage" >/dev/null 2>&1

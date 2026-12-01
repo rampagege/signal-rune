@@ -126,6 +126,10 @@ pub enum Cmd {
     /// These disappearing messages ran out: delete them and their cached attachments.
     DeleteExpired { thread: String, items: Vec<(u64, Vec<String>)> },
     SendSticker { thread: String, local_id: String, sticker: model::StickerRef, ts: Option<u64> },
+    /// An agent reads a chat's newest `limit` messages; answered with `Event::AgentRead`.
+    AgentRead { req: u64, thread: String, limit: usize },
+    /// An agent searches these chats; answered with `Event::AgentHits`.
+    AgentSearch { req: u64, query: String, threads: Vec<String> },
 }
 
 pub enum Event {
@@ -212,6 +216,10 @@ pub enum Event {
     CallLogged { thread: ThreadRow, msg: Msg },
     /// `lost`: it failed because the connection did (dropped, timed out): worth trying again.
     SendResult { thread: String, local_id: String, ts: u64, error: Option<String>, lost: bool },
+    /// A chat read for an agent (`Cmd::AgentRead`).
+    AgentRead { req: u64, msgs: Vec<Msg> },
+    /// A search for an agent (`Cmd::AgentSearch`).
+    AgentHits { req: u64, hits: Vec<model::SearchHit> },
     /// Connection state, shown by the title when not online.
     Status(String),
     /// A passing problem worth telling (not connection state).
@@ -635,6 +643,20 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                     old.abort();
                 }
                 searching = Some(tokio::task::spawn_local(search(manager.clone(), names.clone(), seq, query, thread, out.clone())));
+            }
+            Cmd::AgentRead { req, thread, limit } => {
+                let msgs = match parse_key(&thread) {
+                    Some(th) => read_enough(HISTORY, limit, async |l| history_read(&manager, &th, &names, l).await).await,
+                    None => Vec::new(),
+                };
+                out.send(Event::AgentRead { req, msgs });
+            }
+            Cmd::AgentSearch { req, query, threads } => {
+                let (m, n, o) = (manager.clone(), names.clone(), out.clone());
+                tokio::task::spawn_local(async move {
+                    let hits = find_messages(&m, &n, &query, &threads).await;
+                    o.send(Event::AgentHits { req, hits });
+                });
             }
             Cmd::Send { thread, local_id, text, ranges, quote, ts } => {
                 let ts = ts.unwrap_or_else(model::now_millis);
@@ -1809,28 +1831,34 @@ async fn send_files(
 /// Messages containing `query` (any case), newest first, in one chat or in all: the text as
 /// shown (latest edit), leaving out deleted and expired ones.
 async fn search(manager: Manager<SqliteStore, Registered>, names: Names, seq: u64, query: String, thread: Option<String>, out: Out) {
-    const MAX: usize = 300;
-    let started = std::time::Instant::now();
     let keys: Vec<String> = match thread {
         Some(k) => vec![k],
         None => threads(&manager, &names).await.into_iter().map(|t| t.key).collect(),
     };
+    let hits = find_messages(&manager, &names, &query, &keys).await;
+    out.send(Event::SearchHits { seq, hits });
+}
+
+/// The messages in these chats containing `query`, newest first (at most 300).
+async fn find_messages(manager: &Manager<SqliteStore, Registered>, names: &Names, query: &str, keys: &[String]) -> Vec<model::SearchHit> {
+    const MAX: usize = 300;
+    let started = std::time::Instant::now();
     let starts = crate::prefs::Expiry::load();
     let now = model::now_millis();
     let (mut hits, mut scanned) = (Vec::new(), 0usize);
-    for key in &keys {
+    for key in keys {
         let Some(th) = parse_key(key) else { continue };
         let Ok(iter) = manager.store().messages(&th, MessagesQueryParams::from(..)).await else { continue };
         let mut msgs = Vec::new();
         let mut edits: HashMap<u64, (u64, String, String)> = HashMap::new();
         for c in iter.flatten() {
             scanned += 1;
-            if let Some((_, target, author, body, _)) = model::edit(&c, &names) {
+            if let Some((_, target, author, body, _)) = model::edit(&c, names) {
                 let at = c.metadata.client_timestamp.timestamp_millis() as u64;
                 if edits.get(&target).is_none_or(|(t, ..)| *t < at) {
                     edits.insert(target, (at, author, body));
                 }
-            } else if let Some((_, m)) = model::text_message(&c, &names) {
+            } else if let Some((_, m)) = model::text_message(&c, names) {
                 msgs.push(m);
             }
         }
@@ -1840,7 +1868,7 @@ async fn search(manager: Manager<SqliteStore, Registered>, names: Names, seq: u6
             {
                 m.body = body.clone();
             }
-            if !m.notice && !m.deleted && !model::expired(&m, starts.get(&m.id).copied(), now) && model::contains_folded(&m.body, &query) {
+            if !m.notice && !m.deleted && !model::expired(&m, starts.get(&m.id).copied(), now) && model::contains_folded(&m.body, query) {
                 hits.push(model::SearchHit { thread: key.clone(), id: m.id, ts: m.ts, sender: m.sender, sender_aci: m.sender_aci, mine: m.mine, body: m.body });
             }
         }
@@ -1849,7 +1877,7 @@ async fn search(manager: Manager<SqliteStore, Registered>, names: Names, seq: u6
     hits.sort_by_key(|h| std::cmp::Reverse(h.ts));
     hits.truncate(MAX);
     crate::prefs::diag(&format!("search: {} chats, {scanned} rows, {} hits, {} ms", keys.len(), hits.len(), started.elapsed().as_millis()));
-    out.send(Event::SearchHits { seq, hits });
+    hits
 }
 
 /// Installed packs come with their images; packs only met in chats (most recent first, up to a

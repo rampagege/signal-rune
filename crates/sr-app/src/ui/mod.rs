@@ -1,5 +1,7 @@
 //! Screens: unlock, link (QR), main (nav rail | thread list | conversation) and settings.
 
+mod agent;
+mod tend;
 mod avatar;
 mod calling;
 mod chat;
@@ -38,7 +40,7 @@ pub fn first_search_hit(s: &State) -> Option<(String, String, bool)> {
         sidebar::Item::Thread(i) => Some((s.threads[i].key.clone(), s.threads[i].title.clone(), false)),
         sidebar::Item::Contact(i) => Some((s.contacts[i].key.clone(), s.contacts[i].title.clone(), true)),
         sidebar::Item::Header(_) => None,
-        sidebar::Item::Hit(_) | sidebar::Item::Archived(_) => None,
+        sidebar::Item::Hit(_) | sidebar::Item::Archived(_) | sidebar::Item::Agent => None,
     })
 }
 
@@ -128,6 +130,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         msg_menu::confirm_delete(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.forwarding.is_some() {
         forward_dialog(s, &k)
+    } else if main && s.settings_open && s.agent_pick {
+        agent_chats_dialog(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.info.is_some() {
         info_dialog(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.confirm_delete_chat.is_some() {
@@ -698,6 +702,40 @@ fn info_dialog(s: &State, k: &Kit) -> Vec<El> {
     let backdrop = el().key("info-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.45))
         .on_press(|s: &mut State| s.info = None);
     vec![backdrop, row().key("info-center").absolute(0.0, 0.0).w_full().h_full().center().child(panel.modal(false, |s: &mut State| s.info = None))]
+}
+
+/// Settings → AI → "添加聊天…": chats to share with agents, ticked on and off.
+fn agent_chats_dialog(s: &State, k: &Kit) -> Vec<El> {
+    let q = s.forward_query.text.trim().to_lowercase();
+    let mut list = col().gap(2.0);
+    for t in s.threads.iter().filter(|t| q.is_empty() || s.title_of(&t.key, &t.title).to_lowercase().contains(&q)).take(80) {
+        let title = s.title_of(&t.key, &t.title);
+        let shared = s.agent_may(&t.key);
+        let key = t.key.clone();
+        list = list.child(
+            row().px(10.0).py(7.0).gap(12.0).center_y().radius(10.0).hover(k.c.hover).role("checkbox").label(title.clone()).focusable(true)
+                .on_press(move |s: &mut State| s.set_agent_chat(&key, !shared))
+                .child(avatar::avatar(k, &t.key, &title, t.is_self, 36.0, s.avatars.get(&t.key)))
+                .child(text(title).font(k.ty.ui).color(k.c.text_base).truncate().grow(1.0).min_w(0.0))
+                .child(if shared { icon(&icons::CHECK, 18.0).color(accent()) } else { el().size(18.0, 18.0) }),
+        );
+    }
+    let search = TextInput::new(&s.forward_query)
+        .placeholder(tr!("搜索会话", "Search chats"))
+        .leading_icon(&rune_kit::glyphs::SEARCH)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.forward_query)
+        .build(k)
+        .key("agent-pick-search");
+    let panel = col().key("agent-pick").w(400.0).h(520.0).padding(14.0).gap(10.0).radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base)
+        .child(row().center_y()
+            .child(text(tr!("分享给 agent 的聊天", "Chats shared with agents")).font(ts(16.0, 650.0)).color(k.c.text_base).grow(1.0))
+            .child(Button::new(tr!("完成", "Done")).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.agent_pick = false).build(k)))
+        .child(search)
+        .child(col().scroll(rune::ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).child(list));
+    let backdrop = el().key("agent-pick-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.45))
+        .on_press(|s: &mut State| s.agent_pick = false);
+    vec![backdrop, row().key("agent-pick-center").absolute(0.0, 0.0).w_full().h_full().center().child(panel)]
 }
 
 /// "转发到…": a centred chat picker with search; a click sends there.

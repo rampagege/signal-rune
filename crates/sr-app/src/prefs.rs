@@ -76,6 +76,23 @@ pub struct Prefs {
     pub marked_unread: Vec<String>,
     /// Per-chat choices made here, by thread key (over what the phone synced).
     pub chats: std::collections::HashMap<String, ChatPref>,
+    /// AI agents on this Mac may reach sr (MCP over a socket beside the store).
+    pub agent_on: bool,
+    /// They may see every chat; otherwise only `agent_chats` (thread keys).
+    pub agent_all: bool,
+    pub agent_chats: Vec<String>,
+    /// Their messages go without asking the person first.
+    pub agent_auto_send: bool,
+    /// Chats an agent looks after, by thread key.
+    pub tended: std::collections::HashMap<String, crate::tend::Tend>,
+    /// Who summarizes unread messages, and each provider's model (empty: its affordable one)
+    /// and, for "other", its address.
+    pub ai_provider: crate::ai::Provider,
+    pub ai_models: std::collections::HashMap<crate::ai::Provider, String>,
+    pub ai_base: String,
+    /// Voice messages turned into words, and by whom.
+    pub stt_on: bool,
+    pub stt: crate::ai::Stt,
 }
 
 /// Interface language: the system's (Chinese for a Chinese system, else English), or fixed.
@@ -134,6 +151,16 @@ impl Default for Prefs {
             unpins: Vec::new(),
             marked_unread: Vec::new(),
             chats: std::collections::HashMap::new(),
+            agent_on: false,
+            agent_all: false,
+            agent_chats: Vec::new(),
+            agent_auto_send: false,
+            tended: std::collections::HashMap::new(),
+            ai_provider: crate::ai::Provider::Local,
+            ai_models: std::collections::HashMap::new(),
+            ai_base: String::new(),
+            stt_on: true,
+            stt: crate::ai::Stt::Local,
         }
     }
 }

@@ -12,6 +12,24 @@ use crate::State;
 use crate::model::{self, Att, AttKind, Msg, Status, ThreadRow};
 
 pub fn conversation(s: &State, k: &Kit) -> El {
+    if s.selected.as_deref() == Some(crate::agent::KEY) {
+        return super::agent::view(s, k);
+    }
+    let chat = chat_pane(s, k);
+    match s.selected.as_deref() {
+        // The 托管 panel beside the chat (in a narrow window, in its place).
+        Some(key) if s.tend_open && !s.details_open => {
+            if s.one_column() {
+                super::tend::panel(s, k, key).w_full()
+            } else {
+                row().grow(1.0).h_full().min_w(0.0).child(chat).child(super::tend::panel(s, k, key))
+            }
+        }
+        _ => chat,
+    }
+}
+
+fn chat_pane(s: &State, k: &Kit) -> El {
     let Some(t) = s.selected.as_deref().and_then(|key| s.threads.iter().find(|t| t.key == key)) else {
         return col().grow(1.0).h_full().center().window_drag().child(text(tr!("选择一个会话", "Choose a chat")).font(k.ty.body).color(k.c.text_muted));
     };
@@ -21,9 +39,10 @@ pub fn conversation(s: &State, k: &Kit) -> El {
     let shown_title = s.title_of(&t.key, &t.title);
     let title = text(shown_title.clone()).font(crate::ui::ts(14.0, 650.0)).color(k.c.text_base).truncate();
     let mut titles = col().gap(1.0).min_w(0.0).child(if t.is_self { super::official_title(title, 15.0) } else { title });
-    if let Some((name, _)) = s.typing_in.get(&t.key) {
-        let who = if t.is_group { trf!("{name} 正在输入…", "{name} is typing…") } else { tr!("正在输入…", "typing…").to_string() };
-        titles = titles.child(text(who).font(k.ty.text_xsmall).color(accent()).truncate());
+    // Who is typing shows in the timeline's bubble (with their face in a group), not here: as
+    // Signal Desktop, whose header says nothing of it.
+    if let Some(line) = super::tend::header_line(s, k, &t.key) {
+        titles = titles.child(line);
     } else if !t.subtitle.is_empty() {
         titles = titles.child(text(t.subtitle.clone()).font(k.ty.text_xsmall).color(k.c.text_muted).truncate());
     }
@@ -73,10 +92,12 @@ pub fn conversation(s: &State, k: &Kit) -> El {
                     + m.atts.iter().filter(|a| s.thumbs.get(&a.key).is_some_and(|t| t.is_done()) || s.gifs.contains_key(&a.key)).count() * 100;
                 let busy = m.atts.iter().filter(|a| s.fetching.contains(&a.key)).count();
                 let reacts: Vec<(&str, &str)> = m.reactions.iter().map(|r| (r.emoji.as_str(), r.reactor_aci.as_str())).collect();
-                let voice: Vec<(bool, bool, u32)> = m.atts.iter().filter(|a| a.kind == AttKind::Voice).map(|a| {
+                let voice: Vec<(bool, bool, u32, u8)> = m.atts.iter().filter(|a| a.kind == AttKind::Voice).map(|a| {
                     let playing = s.playing.as_deref() == Some(a.key.as_str());
                     let t = s.players.get(&a.key).map_or(0, |p| (p.time() * 10.0) as u32);
-                    (s.voice.contains_key(&a.key), playing, t)
+                    // Its words: none yet, coming, here, or didn't come (and whether they're on).
+                    let words = if !s.prefs.stt_on { 0 } else if s.ai.texts.contains_key(&a.key) { 1 } else if s.ai.transcribing.contains(&a.key) { 2 } else if s.ai.failed.contains_key(&a.key) { 3 } else { 4 + s.prefs.stt as u8 };
+                    (s.voice.contains_key(&a.key), playing, t, words)
                 }).collect();
                 let fk = format!("c:{}", m.sender_aci);
                 let face = (s.avatars.get(&fk).is_some_and(|i| i.is_ready()), s.badges.get(&fk).is_some_and(|b| b.dark.is_ready()));
@@ -86,13 +107,19 @@ pub fn conversation(s: &State, k: &Kit) -> El {
                 // Choosing messages: a check circle before each, a click toggles it.
                 let chosen = s.selecting.as_ref().filter(|_| !m.notice).map(|sel| sel.contains(&m.id));
                 let unread = s.unread_from.as_ref().filter(|(id, _)| *id == m.id).map(|(_, n)| *n);
+                // The summary under the unread line: open, and how far along.
+                let summary = unread.and(s.ai.summary.as_ref()).filter(|x| s.selected.as_deref() == Some(x.thread.as_str())).map(|x| (x.open, match &x.state {
+                    crate::ai::SummaryState::Working => 0usize,
+                    crate::ai::SummaryState::Done(p) => 1 + p.len(),
+                    crate::ai::SummaryState::Failed(_) => usize::MAX,
+                }));
                 // Votes (each new vote counts higher), a poll's end, a view-once being opened.
                 let extra_sig: u64 = match &m.extra {
                     model::Extra::Poll(p) => p.votes.iter().map(|v| u64::from(v.3) * 31 + v.2.iter().map(|o| u64::from(*o) + 1).sum::<u64>()).sum::<u64>() * 2 + u64::from(p.ended),
                     model::Extra::ViewOnce { viewed } => 1 + u64::from(*viewed),
                     _ => 0,
                 };
-                memo(&m.id, (dark, tag(&m.status), new_day, first_of_run, last_of_run, face, ready, busy, scale, reacts, voice, (text_state, flashed, unread, extra_sig, chosen, crate::i18n::en(), s.name_place(&m.sender_aci))), || {
+                memo(&m.id, (dark, tag(&m.status), new_day, first_of_run, last_of_run, face, ready, busy, scale, reacts, voice, (text_state, flashed, unread, extra_sig, chosen, crate::i18n::en(), s.name_place(&m.sender_aci), summary)), || {
                     let row = message(s, m, is_group, dark, new_day, first_of_run, last_of_run, unread);
                     let row = if flashed { row.fill(accent().alpha(0.16)) } else { row };
                     match chosen {
@@ -285,6 +312,60 @@ fn pin_bar(s: &State, k: &Kit) -> Option<El> {
         bar = bar.child(text(format!("{}/{count}", i + 1)).font(k.ty.text_xsmall).color(k.c.text_muted));
     }
     Some(bar)
+}
+
+/// The "N 条未读" line, with "总结" (enough unread for one to help) and, once asked, the
+/// summary under it: its points, each going to the message it comes from.
+fn unread_line(s: &State, k: &Kit, n: u32) -> El {
+    use crate::ai::SummaryState;
+    let summary = s.ai.summary.as_ref().filter(|x| s.selected.as_deref() == Some(x.thread.as_str()));
+    if n < 3 && summary.is_none() {
+        return row_divider(k, trf!("{n} 条未读消息", "{n} unread"));
+    }
+    let open = summary.is_some_and(|x| x.open);
+    let label = if open { tr!("收起总结", "Hide summary") } else { tr!("总结", "Summarize") };
+    let button = row().px(10.0).h(24.0).gap(5.0).radius(12.0).center_y().fill(k.c.bg_button_neutral).hover(k.c.hover).role("button").label(label).focusable(true)
+        .on_press(move |s: &mut State| match s.ai.summary.as_mut().filter(|x| Some(x.thread.as_str()) == s.selected.as_deref()) {
+            Some(x) if !matches!(x.state, SummaryState::Failed(_)) => {
+                x.open = !x.open;
+                s.timeline_epoch += 1;
+            }
+            _ => s.summarize_unread(),
+        })
+        .child(icon(&icons::LIST, 12.0).color(k.c.text_base))
+        .child(text(label).font(k.ty.text_xsmall_medium).color(k.c.text_base));
+    let line = row().w_full().pt(6.0).pb(10.0).gap(12.0).center_y()
+        .child(el().h(1.0).grow(1.0).fill(k.c.border_base))
+        .child(text(trf!("{n} 条未读消息", "{n} unread")).font(k.ty.text_xsmall_medium).color(k.c.text_muted))
+        .child(button)
+        .child(el().h(1.0).grow(1.0).fill(k.c.border_base));
+    let Some(x) = summary.filter(|x| x.open) else { return line };
+    let mut card = col().w_full().max_w(560.0).gap(10.0).padding(14.0).radius(14.0).fill(k.c.bg_base)
+        .child(row().gap(8.0).center_y()
+            .child(text(tr!("要点", "Key points")).font(k.ty.small_medium).color(k.c.text_base).grow(1.0))
+            .child(text(trf!("{} 生成，可能有错", "By {}; may be wrong", x.by)).font(k.ty.text_xsmall).color(k.c.text_muted)));
+    match &x.state {
+        SummaryState::Working => card = card.child(text(tr!("正在总结…", "Summarizing…")).font(k.ty.small).color(k.c.text_muted)),
+        SummaryState::Failed(e) => card = card.child(text(trf!("没总结成：{e}", "Couldn't summarize: {e}")).font(k.ty.small).color(k.c.danger.fg).wrap_anywhere()),
+        SummaryState::Done(points) => {
+            for p in points {
+                let mut item = row().w_full().gap(8.0).items_start()
+                    .child(text("•").font(k.ty.small).color(k.c.text_muted))
+                    .child(text(p.text.clone()).font(k.ty.small).color(k.c.text_base).wrap().grow(1.0).min_w(0.0).selectable(true));
+                if let Some(id) = p.msg.clone() {
+                    let label = tr!("跳到", "Go to");
+                    item = item.child(el().px(8.0).py(2.0).radius(8.0).hover(k.c.hover).role("button").label(label).focusable(true)
+                        .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                            tx.scroll_center(id.clone());
+                            s.flash = Some((id.clone(), std::time::Instant::now()));
+                        })
+                        .child(text(label).font(k.ty.text_xsmall_medium).color(accent())));
+                }
+                card = card.child(item);
+            }
+        }
+    }
+    col().w_full().items_center().child(line).child(card.mb(8.0))
 }
 
 fn row_divider(k: &Kit, label: String) -> El {
@@ -523,6 +604,14 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
     if !m.reactions.is_empty() {
         block = block.child(reactions(s, &k, m));
     }
+    // Sent by an agent for us: said so here (only here; the other side sees our message).
+    if m.mine
+        && let Some(who) = s.selected.as_deref().and_then(|key| s.agent.sent_by(key, m.ts))
+    {
+        block = block.child(row().gap(4.0).center_y().px(4.0)
+            .child(icon(&icons::BOT, 12.0).color(k.c.text_muted))
+            .child(text(trf!("{who} 代发", "Sent by {who}")).font(k.ty.text_xsmall).color(k.c.text_muted)));
+    }
     let block = if m.mine { block.items_end() } else { block.items_start() };
 
     let mut r = col().w_full().px(20.0).pt(if first_of_run { 8.0 } else { 2.0 });
@@ -530,7 +619,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
         r = r.child(row().w_full().justify_center().py(10.0).child(text(model::day_label(m.ts)).font(k.ty.text_xsmall_medium).color(k.c.text_muted)));
     }
     if let Some(n) = unread {
-        r = r.child(row_divider(&k, trf!("{n} 条未读消息", "{n} unread")));
+        r = r.child(unread_line(s, &k, n));
     }
     let line = row().w_full();
     if m.mine {
@@ -922,7 +1011,39 @@ fn voice_player(s: &State, k: &Kit, a: &Att, fg: Color, meta: Option<El>) -> El 
     if let Some(meta) = meta {
         labels = labels.child(meta);
     }
-    col().gap(2.0).child(row().gap(10.0).center_y().child(button).child(wave)).child(labels)
+    let player = col().gap(2.0).child(row().gap(10.0).center_y().child(button).child(wave)).child(labels);
+    match voice_words(s, k, a, fg) {
+        Some(words) => player.child(words.pt(4.0)),
+        None => player,
+    }
+}
+
+/// Under a voice message: its words; or that they're coming, didn't come, or (through xAI,
+/// which hears only what it's asked to) "转文字".
+fn voice_words(s: &State, k: &Kit, a: &Att, fg: Color) -> Option<El> {
+    if !s.prefs.stt_on || s.expired.contains(&a.key) {
+        return None;
+    }
+    if let Some(words) = s.ai.texts.get(&a.key) {
+        return Some(text(words.clone()).font(k.ty.small).color(fg.alpha(0.92)).wrap().selectable(true).max_w(420.0));
+    }
+    if s.ai.transcribing.contains(&a.key) {
+        return Some(text(tr!("正在转文字…", "Transcribing…")).font(k.ty.text_xsmall).color(fg.alpha(0.7)));
+    }
+    let failed = s.ai.failed.get(&a.key);
+    if failed.is_none() && s.prefs.stt == crate::ai::Stt::Local {
+        return None;
+    }
+    let att = a.clone();
+    let label = if failed.is_some() { tr!("重新转文字", "Transcribe again") } else { tr!("转文字", "Transcribe") };
+    let mut line = row().gap(8.0).center_y()
+        .child(row().px(8.0).h(22.0).radius(11.0).center_y().fill(fg.alpha(0.14)).hover(fg.alpha(0.22)).role("button").label(label).focusable(true)
+            .on_press(move |s: &mut State| s.ask_transcript(&att))
+            .child(text(label).font(k.ty.text_xsmall_medium).color(fg)));
+    if let Some(e) = failed {
+        line = line.child(text(trf!("没转成：{e}", "Didn't work: {e}")).font(k.ty.text_xsmall).color(fg.alpha(0.7)).truncate().min_w(0.0));
+    }
+    Some(line)
 }
 
 /// Voice, video and files: a card; a click downloads and opens it with the default app.

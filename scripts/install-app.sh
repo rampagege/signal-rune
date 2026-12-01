@@ -12,6 +12,8 @@ WORK="$(mktemp -d)"
 source scripts/bundle.sh
 SR_CALL_HELPER="$(build_call_helper)"
 export SR_CALL_HELPER
+SR_AI_HELPER="$(build_ai_helper)"
+export SR_AI_HELPER
 make_bundle target/release/sr-app "$WORK"
 STAGE="$WORK/sr.app"
 

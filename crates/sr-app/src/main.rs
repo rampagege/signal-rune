@@ -12,6 +12,9 @@ mod list_tests;
 mod call_tests;
 #[cfg(test)]
 mod mem_tests;
+mod agent;
+mod ai;
+mod tend;
 mod backend;
 mod cache;
 mod call;
@@ -185,6 +188,7 @@ pub enum SettingsPage {
     Chats,
     Calls,
     Privacy,
+    Ai,
     About,
 }
 
@@ -205,6 +209,36 @@ pub enum Screen {
 
 pub struct State {
     pub screen: Screen,
+    /// AI agents on this Mac (MCP): the socket, and what they did and asked (the Agent chat).
+    pub agent: agent::Agent,
+    /// Settings → AI: the chat picker for sharing chats with agents is open.
+    pub agent_pick: bool,
+    /// Which agent's connect line Settings → AI shows (0: Claude Code).
+    pub agent_tab: usize,
+    /// Chats an agent looks after: new messages waiting, runs going on.
+    pub tender: tend::Tender,
+    /// The Agent chat: the entry whose details are out, and the rows of squares listed whole
+    /// (by their first entry).
+    pub agent_open: Option<u64>,
+    pub agent_listed: HashSet<u64>,
+    /// The open chat's 托管 panel is out, with its instructions being edited.
+    pub tend_open: bool,
+    pub tend_note: TextEdit,
+    /// Whether Antigravity has sr among its MCP servers (checked when it's picked to look after a chat).
+    pub agy_sr: Option<Result<bool, String>>,
+    /// Settings → AI: the agents on this Mac and whether sr is connected to them; why a
+    /// connect didn't work; the hand-made commands shown.
+    pub clis: Vec<(agent::Cli, agent::CliState)>,
+    pub cli_note: Option<String>,
+    pub agent_manual: bool,
+    /// Voice to text and unread summaries: results, jobs, the summary shown.
+    pub ai: ai::Ai,
+    /// Settings → AI: the key, model and address being typed for the chosen provider.
+    pub ai_key_edit: TextEdit,
+    pub ai_model_edit: TextEdit,
+    pub ai_base_edit: TextEdit,
+    /// The xAI key for voice to text through Grok (when summaries go elsewhere).
+    pub stt_key_edit: TextEdit,
     pub passphrase: TextEdit,
     /// Second entry when creating a store.
     pub confirm: TextEdit,
@@ -502,6 +536,23 @@ impl Default for State {
         let (update_tx, update_rx) = std::sync::mpsc::channel();
         State {
             screen: Screen::Starting,
+            agent: agent::Agent::default(),
+            agent_pick: false,
+            agent_tab: 0,
+            tender: tend::Tender::default(),
+            agent_open: None,
+            agent_listed: HashSet::new(),
+            tend_open: false,
+            tend_note: TextEdit::new(""),
+            agy_sr: None,
+            clis: Vec::new(),
+            cli_note: None,
+            agent_manual: false,
+            ai: ai::Ai::default(),
+            ai_key_edit: TextEdit::new(""),
+            ai_model_edit: TextEdit::new(""),
+            ai_base_edit: TextEdit::new(""),
+            stt_key_edit: TextEdit::new(""),
             passphrase: TextEdit::new(""),
             confirm: TextEdit::new(""),
             new_store: false,
@@ -733,6 +784,15 @@ impl State {
 
     /// Send a message, keeping what it was until it has gone (to send it again).
     fn send_out(&mut self, thread: String, local_id: String, what: Outgoing) {
+        self.send_out_as(thread, local_id, what, true);
+    }
+
+    /// `mine`: the person sent it (so what waited for an agent there is theirs now); not an
+    /// agent's reply.
+    fn send_out_as(&mut self, thread: String, local_id: String, what: Outgoing, mine: bool) {
+        if mine {
+            self.tend_handled(&thread);
+        }
         self.outbox.insert(local_id.clone(), Outbox { thread, what, ts: None, tries: 0, again_at: None, failed: None });
         self.send_again(&local_id);
     }
@@ -826,6 +886,8 @@ impl State {
         if let Some(old) = self.selected.clone() {
             self.stash_draft(&old);
         }
+        self.tend_open = false;
+        self.tend_handled(key);
         // The group's name colours from the members last known; the list is asked for again below.
         self.name_places = self.members.get(key).map(|m| ui::member_colors(m.iter().map(|(aci, _)| aci))).unwrap_or_default();
         self.composer = composer_edit(self.drafts.get(key).cloned().unwrap_or_default());
@@ -866,6 +928,10 @@ impl State {
         self.clear_notified(key);
         self.composer.focused = true;
         self.suggest = None;
+        if key == agent::KEY {
+            self.agent_seen();
+            return;
+        }
         // A group's members ahead of its messages: their order colours the senders' names.
         if key.starts_with("g:") && !self.members.contains_key(key) {
             self.cmd(Cmd::Members(key.to_string()));
@@ -2680,9 +2746,10 @@ impl State {
         if let Some((h, full, since)) = &mut self.jump_to {
             if self.selected.as_deref() != Some(h.thread.as_str()) || since.elapsed() > std::time::Duration::from_secs(20) {
                 self.jump_to = None;
-            } else if self.msgs.iter().any(|m| m.id == h.id) {
-                tx.scroll_center(h.id.clone());
-                self.flash = Some((h.id.clone(), std::time::Instant::now()));
+            } else if let Some(id) = self.msgs.iter().find(|m| m.id == h.id || (h.mine && m.mine && m.ts == h.ts)).map(|m| m.id.clone()) {
+                // (Our own message by its time too: one sent here may carry another row id.)
+                tx.scroll_center(id.clone());
+                self.flash = Some((id, std::time::Instant::now()));
                 self.jump_to = None;
                 changed = true;
             } else {
@@ -3721,6 +3788,12 @@ impl State {
                     }
                 }
             },
+            Event::AgentRead { req, msgs } => {
+                self.agent_read(req, msgs);
+            }
+            Event::AgentHits { req, hits } => {
+                self.agent_hits(req, hits);
+            }
             Event::SearchHits { seq, hits } => {
                 if seq == self.search_seq {
                     self.hits = hits;
@@ -3788,6 +3861,8 @@ impl State {
                 }
                 let seen = open && self.focused && !self.locked && !self.settings_open;
                 let key = thread.key.clone();
+                self.transcribe_for_tend(&key, &msg);
+                self.tend_incoming(&key, &msg);
                 if !msg.mine && !seen {
                     self.post_notification(&thread, &msg);
                 }
@@ -3805,6 +3880,7 @@ impl State {
                 let to_self = self.threads.iter().any(|t| t.key == thread && t.is_self);
                 if error.is_none() {
                     self.outbox.remove(&local_id);
+                    self.agent_send_result(&local_id, ts, None);
                 }
                 // The connection dropped: it stays "sending" and goes again by itself, at the
                 // same time, a few times.
@@ -3822,6 +3898,9 @@ impl State {
                     }
                 }
                 let error = error.map(|e| if lost { trf!("网络连接中断（{e}）", "The connection dropped ({e})") } else { e });
+                if let Some(e) = &error {
+                    self.agent_send_result(&local_id, ts, Some(e));
+                }
                 if let Some(m) = self.msgs.iter_mut().find(|m| m.id == local_id) {
                     m.ts = ts;
                     m.status = match error {
@@ -3918,9 +3997,15 @@ impl State {
                         {
                             v.full = Some(cache.load(bytes.clone()));
                         }
+                        // Asked for words ("转文字"), or a looked-after chat's voice message.
+                        if let Some((a, asked)) = self.ai.after_fetch.remove(&key) {
+                            self.blobs.entry(key.clone()).or_insert_with(|| bytes.clone());
+                            self.transcribe_voice(&a, bytes.clone(), asked);
+                        }
                         let voice_att = self.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key && a.kind == model::AttKind::Voice).cloned();
                         if let Some(a) = voice_att {
                             self.analyze_voice(&a, bytes.clone());
+                            self.transcribe_voice(&a, bytes.clone(), false);
                             if self.play_after.as_deref() == Some(key.as_str()) {
                                 self.play_after = None;
                                 self.start_voice(&a, &bytes);
@@ -4223,7 +4308,7 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_picker();
             return true;
         }
-        if std::mem::take(&mut s.mic_needed) || std::mem::take(&mut s.call_device_menu) || s.device_select.take().is_some() {
+        if std::mem::take(&mut s.mic_needed) || std::mem::take(&mut s.call_device_menu) || s.device_select.take().is_some() || std::mem::take(&mut s.agent_pick) {
             return true;
         }
         if s.chat_menu.take().is_some() || s.confirm_block.take().is_some() || s.msg_menu.take().is_some() || s.member_card.take().is_some() || s.confirm_delete_msg.take().is_some() || s.selecting.take().is_some() || s.info.take().is_some() || s.confirm_delete_chat.take().is_some() {
@@ -4235,6 +4320,10 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.details_open {
             s.details_open = false;
+            return true;
+        }
+        if s.tend_open && !s.settings_open {
+            s.tend_open = false;
             return true;
         }
         if s.settings_open {
@@ -4361,6 +4450,8 @@ fn setup(s: &mut State, waker: Waker) {
     if let Some(json) = s.disk.as_ref().and_then(|d| d.get("drafts")) {
         s.drafts = serde_json::from_slice(&json).unwrap_or_default();
     }
+    s.agent.load(s.disk.as_ref());
+    s.agent_listen();
     s.backend = Some(backend::start(waker, s.prefs.app_lock));
     s.cmd(Cmd::LoadProfile);
     s.update_next = Some(std::time::Instant::now() + std::time::Duration::from_secs(30));
@@ -4425,6 +4516,27 @@ fn demo_call_chat(s: &mut State) {
 }
 
 /// Microphones and speakers for the call scenes (sample names).
+/// What Claude Code did in the demo's chats (the `agent` scene).
+fn demo_agent(s: &mut State) {
+    use agent::{SendState, What};
+    let min = 60_000;
+    let now = model::now_millis();
+    let at = |ago: u64| now - ago * min;
+    let e = |id: u64, ago: u64, what: What| agent::Entry { id, at: at(ago), client: "Claude Code".into(), what };
+    s.agent.log = vec![
+        e(1, 30, What::Connected),
+        e(2, 29, What::Listed),
+        e(3, 28, What::Read { chat: "g:1".into(), title: "Weekend Hikers".into(), count: 40 }),
+        e(4, 27, What::Searched { query: "trail map".into(), hits: 3 }),
+        e(5, 25, What::Send { chat: "c:a".into(), title: "Alice Wang".into(), text: "8:00 at the north gate. Bring water, the trail has no shop.".into(), state: SendState::Sent { auto: false, ts: at(25) }, tended: false, run: None }),
+        e(6, 20, What::Tended { chat: "g:1".into(), title: "Weekend Hikers".into(), new: 2, sent: 0, secs: 18, said: "No reply needed: they were only confirming the time.".into(), error: None, seen: vec!["[2026-12-01 10:02] Chen: So 8:00 at the north gate then?".into(), "[2026-12-01 10:03] Bob: Yes, 8:00".into()], note: "Answer questions about Saturday's hike. If unsure, don't reply.".into(), model: "haiku".into(), running: false }),
+        e(7, 12, What::Tended { chat: "g:1".into(), title: "Weekend Hikers".into(), new: 1, sent: 0, secs: 3, said: String::new(), error: Some("Not logged in · Please run /login".into()), seen: vec!["[2026-12-01 10:10] Dana: Can anyone pick me up?".into()], note: String::new(), model: "haiku".into(), running: false }),
+        e(9, 3, What::Tended { chat: "g:1".into(), title: "Weekend Hikers".into(), new: 2, sent: 1, secs: 14, said: "Chen asked about the meeting time; I answered from the plan in the chat.".into(), error: None, seen: vec!["[2026-12-01 10:40] Chen: @Me what time do we meet on Saturday?".into(), "[2026-12-01 10:40] Chen: and do we need to bring lunch?".into()], note: "Answer questions about Saturday's hike (time, place, what to bring). If unsure, don't reply; tell me.".into(), model: "haiku".into(), running: false }),
+        e(8, 2, What::Send { chat: "g:1".into(), title: "Weekend Hikers".into(), text: "8:00 at the north gate. Bring water, the trail has no shop.".into(), state: SendState::Waiting, tended: true, run: Some(9) }),
+    ];
+    s.agent.connected.insert("Claude Code".into(), 1);
+}
+
 fn demo_devices() -> call::Devices {
     let d = |id: &str, name: &str| call::Device { id: id.into(), name: name.into() };
     call::Devices {
@@ -4638,7 +4750,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         }
     }
     // Muted chats stay out of the Dock count, as in Signal.
-    let unread: u32 = if s.prefs.dock_badge { s.threads.iter().filter(|t| !s.is_muted(&t.key)).map(|t| t.unread).sum() } else { 0 };
+    let unread: u32 = if s.prefs.dock_badge { s.threads.iter().filter(|t| !s.is_muted(&t.key)).map(|t| t.unread).sum::<u32>() + if s.prefs.agent_on { s.agent.waiting() } else { 0 } } else { 0 };
     if unread != s.last_badge {
         s.last_badge = unread;
         shell::set_badge(unread);
@@ -4773,7 +4885,18 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     if let Some(due) = s.clock_due {
         tx.wake_after(std::time::Duration::from_millis(due - now_ms + 50));
     }
-    let mut changed = !ready.is_empty() || avatar_landed || preview_changed || zoom_moved || expired_now || recording || changed_view || call_moved || ticked;
+    // Agents' calls, and sends that waited for the person long enough.
+    let (agent_moved, agent_next) = s.poll_agent();
+    if let Some(wait) = agent_next {
+        tx.wake_after(wait + std::time::Duration::from_millis(20));
+    }
+    // Chats an agent looks after: runs due, runs done.
+    let (tend_moved, tend_next) = s.poll_tend();
+    if let Some(wait) = tend_next {
+        tx.wake_after(wait + std::time::Duration::from_millis(20));
+    }
+    let agent_moved = agent_moved | tend_moved | s.poll_ai();
+    let mut changed = !ready.is_empty() || avatar_landed || preview_changed || zoom_moved || expired_now || recording || changed_view || call_moved || ticked || agent_moved;
     for k in ready {
         s.awaiting_size.remove(&k);
     }
@@ -4823,6 +4946,13 @@ fn main() {
         (Some("--release-keygen"), _) => Some(update::release::keygen()),
         (Some("--release-sign"), Some(file)) => Some(update::release::sign(std::path::Path::new(file))),
         // The call helper beside this program: two of them call each other (no Signal, no microphone).
+        // What an AI agent starts (`claude mcp add sr -- <this program> mcp`): MCP on stdin and
+        // stdout, the calls handed to the running sr.
+        (Some("mcp"), _) => Some(agent::serve_stdio()),
+        // Start an agent as a hosting run would, on a prompt that touches nothing.
+        (Some("--tend-probe"), Some(which)) => Some(tend::probe(which).map(|r| println!("{r}"))),
+        // Voice to text and a summary on this Mac, as sr does them.
+        (Some("--ai-probe"), Some(audio)) => Some(ai::probe(audio).map(|r| println!("{r}"))),
         (Some("--call-selftest"), _) => Some(call::selftest().map(|line| println!("{line}")).map_err(|e| anyhow::anyhow!("call-selftest: {e}"))),
         // An update the Keychain needn't ask about (see `secrets`): the build that is leaving
         // gives the secrets to the one at this path, which is started to take them.
@@ -4911,6 +5041,80 @@ fn main() {
                 s.call_devices = Some(Ok(demo_devices()));
                 if std::env::var("SR_X").as_deref() == Ok("open") {
                     s.device_select = Some("mic");
+                }
+            }),
+            ("settings-ai", |s| {
+                // Settings → AI with agents on, two chats shared (SR_X=pick: the chat picker).
+                demo(s);
+                s.settings_open = true;
+                s.settings_page = SettingsPage::Ai;
+                s.prefs.agent_on = true;
+                s.prefs.agent_chats = vec!["c:a".into(), "g:1".into()];
+                s.agent_pick = std::env::var("SR_X").as_deref() == Ok("pick");
+                // The agents on this Mac, as a Mac with all three might have them.
+                s.clis = vec![
+                    (agent::Cli::Claude, agent::CliState { installed: true, connected: true }),
+                    (agent::Cli::Codex, agent::CliState { installed: true, connected: false }),
+                    (agent::Cli::Agy, agent::CliState { installed: false, connected: false }),
+                ];
+                s.agent_manual = std::env::var("SR_X").as_deref() == Ok("manual");
+                // SR_X=claude: summaries through Claude (its key and model fields).
+                if std::env::var("SR_X").as_deref() == Ok("claude") {
+                    s.prefs.ai_provider = ai::Provider::Claude;
+                } else {
+                    s.ai.local = Some(Ok(String::new()));
+                }
+            }),
+            ("tend", |s| {
+                // Weekend Hikers looked after by Claude Code, its panel out (SR_X=codex: by
+                // Codex; SR_X=settings: Settings → AI's list).
+                demo(s);
+                s.prefs.agent_on = true;
+                let engine = if std::env::var("SR_X").as_deref() == Ok("codex") { tend::Engine::Codex } else { tend::Engine::ClaudeCode };
+                s.prefs.tended.insert("g:1".into(), tend::Tend { on: true, engine, note: "Answer questions about Saturday's hike (time, place, what to bring). If unsure, don't reply; tell me.".into(), auto_send: false, tier: tend::Tier::Affordable, trigger: tend::Trigger::Mentioned, gap_min: 0 });
+                demo_agent(s);
+                if std::env::var("SR_X").as_deref() == Ok("settings") {
+                    s.settings_open = true;
+                    s.settings_page = SettingsPage::Ai;
+                } else {
+                    s.open_tend("g:1");
+                }
+            }),
+            ("agent", |s| {
+                // The Agent chat: what Claude Code did, a send it was let through, one waiting
+                // (SR_X=empty: nothing yet; SR_X=sent: the sent message in Alice's chat).
+                demo(s);
+                s.prefs.agent_on = true;
+                s.prefs.agent_chats = vec!["c:a".into(), "g:1".into()];
+                if std::env::var("SR_X").as_deref() != Ok("empty") {
+                    demo_agent(s);
+                }
+                // SR_X=square: a run's details under its square, all listed; card: a reply's details.
+                match std::env::var("SR_X").as_deref() {
+                    Ok("square") => {
+                        s.agent_open = Some(6);
+                        s.agent_listed.insert(6);
+                    }
+                    Ok("card") => s.agent_open = Some(8),
+                    // An old looked-after reply: sent, no run linked, no record of what it saw.
+                    Ok("old") => {
+                        if let Some(agent::Entry { what: agent::What::Send { state, run, .. }, .. }) = s.agent.entry(8) {
+                            *state = agent::SendState::Sent { auto: false, ts: model::now_millis() - 120_000 };
+                            *run = None;
+                        }
+                        s.agent_open = Some(8);
+                    }
+                    _ => {}
+                }
+                if std::env::var("SR_X").as_deref() == Ok("sent") {
+                    s.selected = Some("c:a".into());
+                    let ts = s.msgs.iter().rev().find(|m| m.mine).map(|m| m.ts).unwrap_or(0);
+                    if let Some(agent::Entry { what: agent::What::Send { state, chat, .. }, .. }) = s.agent.log.iter_mut().find(|e| matches!(e.what, agent::What::Send { state: agent::SendState::Sent { .. }, .. })) {
+                        *state = agent::SendState::Sent { auto: false, ts };
+                        *chat = "c:a".into();
+                    }
+                } else {
+                    s.select(agent::KEY);
                 }
             }),
             ("failed", |s| {
@@ -5307,6 +5511,30 @@ fn main() {
                 if let Some(m) = s.msgs.iter().find(|m| m.id == "m4") {
                     s.unread_from = Some((m.id.clone(), 3));
                 }
+            }),
+            ("ai", |s| {
+                // The unread line's summary (SR_X=working: still at it; failed: didn't come),
+                // and voice messages with their words.
+                demo(s);
+                s.replying = None;
+                s.ai.texts.insert("local:/demo/voice.m4a".into(), "I'm running ten minutes late. Start without me and I'll catch up at the first viewpoint.".into());
+                if let Some(m) = s.msgs.iter().find(|m| m.id == "m4") {
+                    s.unread_from = Some((m.id.clone(), 6));
+                    s.scroll_to_unread = true;
+                }
+                let thread = s.selected.clone().unwrap_or_default();
+                let at = |n: usize| s.msgs.get(n).map(|m| m.id.clone());
+                let points = vec![
+                    ai::Point { text: tr!("周六 8:00 北门集合，下午 2 点后可能下雨。", "Saturday: meet at 8:00 at the north gate; rain likely after 2 pm.").into(), msg: at(4) },
+                    ai::Point { text: tr!("Bob 会晚到半小时，路线发在了链接里。", "Bob will be half an hour late; the route is in his link.").into(), msg: at(5) },
+                    ai::Point { text: tr!("Alice 发了语音：晚十分钟，在第一个观景台追上。", "Alice's voice message: ten minutes late, catching up at the first viewpoint.").into(), msg: None },
+                ];
+                let state = match std::env::var("SR_X").as_deref() {
+                    Ok("working") => ai::SummaryState::Working,
+                    Ok("failed") => ai::SummaryState::Failed("HTTP 401: invalid x-api-key".into()),
+                    _ => ai::SummaryState::Done(points),
+                };
+                s.ai.summary = Some(ai::Summary { thread, state, by: tr!("本机", "This Mac").into(), open: true });
             }),
             ("blocked", |s| {
                 demo(s);

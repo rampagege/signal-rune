@@ -27,6 +27,12 @@ primary device.
   app lock
 - **Calls** (experimental): one-to-one voice calls, with a call screen that shrinks to a pill over the chat, the
   call log in the chat (call back, call again) and on your phone, and the microphone and speakers to use
+- **AI**: a summary of a chat's unread messages, and voice messages turned into words, on this Mac (Apple's
+  on-device models, macOS 26+) or with your own key for Claude, Grok, Muse Spark or any OpenAI-compatible service.
+  See [docs/ai.md](docs/ai.md)
+- **AI agents** (off until you turn it on): Claude Code, Codex and other agents on this Mac read the chats you
+  share with them and send for you over MCP (`sr mcp`); what they want to send waits in the Agent chat for you to
+  confirm, unless you let them send on their own (Settings → AI). See [docs/agent.md](docs/agent.md)
 - Search across chats or within one, archive, the phone's chat folders, per-chat drafts, keyboard shortcuts
 - **Appearance**: eight themes, each light and dark (or as the system is), and an accent colour; the chat list
   folds away, and a narrow window shows one column
@@ -59,6 +65,9 @@ Later versions install themselves (Settings → About → Software update), with
   Signal's relay servers, with "Always relay calls" on (Settings → Calls) and with anyone whose
   chat you haven't accepted.
 - GitHub, to check for and download updates.
+
+AI agents reach sr only from this Mac, through a socket only your account can open, and only while you allow it
+(Settings → AI). What an agent reads goes wherever that agent sends it (Claude Code, for one, sends it to its model).
 
 No telemetry. Messages, keys and downloaded attachments stay on your Mac, encrypted; videos and voice messages are
 decrypted to a temporary folder while they play, emptied at the next launch. The diagnostics log

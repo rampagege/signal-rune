@@ -55,7 +55,16 @@ pub fn layer(s: &State, k: &Kit) -> Vec<El> {
                 .child(item(k, Some(&icons::MEDIA), tr!("全部媒体", "All media"), None).on_press(|s: &mut State| {
                     s.chat_menu = None;
                     s.open_media();
-                }))
+                }));
+            // An agent looks after the chat (not Note to Self, nor a group we left).
+            if !t.is_self && !t.left {
+                let key = key.clone();
+                card = card.child(item(k, Some(&icons::BOT), tr!("托管…", "Look after…"), None).key("chat-menu-tend").on_press(move |s: &mut State| {
+                    s.chat_menu = None;
+                    s.open_tend(&key);
+                }));
+            }
+            card = card
                 .child(separator(k))
                 .child(item(k, Some(&icons::SELECT), tr!("选择消息", "Select messages"), None).on_press(|s: &mut State| {
                     s.chat_menu = None;

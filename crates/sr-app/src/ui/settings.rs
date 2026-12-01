@@ -16,6 +16,7 @@ const PAGES: &[(SettingsPage, &str, &str)] = &[
     (SettingsPage::Chats, "聊天", "Chats"),
     (SettingsPage::Calls, "通话", "Calls"),
     (SettingsPage::Privacy, "隐私与安全", "Privacy & security"),
+    (SettingsPage::Ai, "AI", "AI"),
     (SettingsPage::About, "关于", "About"),
 ];
 
@@ -80,6 +81,9 @@ fn nav(s: &State, k: &Kit) -> El {
                     if p == SettingsPage::Calls {
                         s.list_call_devices();
                     }
+                    if p == SettingsPage::Ai {
+                        s.load_ai_edits();
+                    }
                 })
                 .child(text(*label).font(k.ty.ui_medium).color(k.c.text_base)),
         );
@@ -121,6 +125,7 @@ fn detail(s: &State, k: &Kit) -> El {
         SettingsPage::Chats => chats(s, k, body),
         SettingsPage::Calls => calls(s, k, body),
         SettingsPage::Privacy => privacy(s, k, body),
+        SettingsPage::Ai => ai(s, k, body),
         SettingsPage::About => about(s, k, body),
     };
     if !s.settings_note.is_empty() {
@@ -394,6 +399,188 @@ fn privacy(s: &State, k: &Kit, body: El) -> El {
         .child(setting(k, tr!("输入状态指示", "Typing indicators"), tr!("打字时让对方看到「正在输入…」，也显示对方的输入状态。和手机同步。", "Show “typing…” while you type, and see when others type. Shared with your phone."),
             Switch::new(s.typing_indicators).on_toggle(|s: &mut State| { let (r, t) = (s.read_receipts, !s.typing_indicators); s.set_privacy(r, t) }).build(k)));
     body.child(lock).child(keychain).child(receipts)
+}
+
+/// The line that connects an agent to this sr (this program, run with `mcp`): small tabs to
+/// pick the agent (Claude Code first), its line, and a copy button.
+pub fn connect_lines(s: &State, k: &Kit) -> El {
+    let all = crate::agent::connect_commands();
+    let names: Vec<&str> = all.iter().map(|(agent, _)| *agent).collect();
+    let i = s.agent_tab.min(all.len() - 1);
+    let line = all[i].1.clone();
+    col().w_full().gap(8.0)
+        .child(row().child(SegmentedControl::new(&names, Some(i)).fit().on_pick(|s: &mut State, i, _: &mut Tx| s.agent_tab = i).build(k)))
+        .child(row().w_full().gap(10.0).center_y()
+            .child(col().grow(1.0).min_w(0.0).px(10.0).py(8.0).radius(8.0).fill(k.c.page)
+                .child(text(line.clone()).font(rune::TextStyle { family: rune::Family::SystemMono, ..k.ty.text_xsmall }).color(k.c.text_base).wrap_anywhere().selectable(true)))
+            .child(Button::new(tr!("复制", "Copy")).variant(ButtonVariant::Neutral).on_press_tx(move |_: &mut State, tx: &mut Tx| tx.copy(line.clone())).build(k)))
+}
+
+/// The two ways agents help, in a line each, so it's clear what needs doing for which.
+fn uses(k: &Kit) -> El {
+    let way = |title: &str, words: &str| col().w_full().gap(2.0)
+        .child(text(title.to_string()).font(k.ty.small_medium).color(k.c.text_base))
+        .child(text(words.to_string()).font(k.ty.text_xsmall).color(k.c.text_muted).wrap());
+    col().w_full().gap(10.0)
+        .child(way(tr!("① 托管聊天", "① Look after a chat"), tr!("有人 @你 或回复你时，sr 叫 agent 看一眼，替你回或提醒你。在那个聊天右上 ⋯ →「托管…」打开。下面有一个「已装」就能用，Claude Code 和 Codex 不用连接。", "When someone @mentions you or replies to you, sr has an agent look, and reply or tell you. Turn it on in that chat's ⋯ → Look after…. Any agent below marked installed will do; Claude Code and Codex need no connecting.")))
+        .child(way(tr!("② 在终端里用 agent", "② Use an agent in a terminal"), tr!("在 Claude Code 等里直接说「看看某某群今天聊了啥」「帮我回 Alice」。要把 sr 连到那个 agent 一次（点「连接」），然后新开一个会话。", "Ask Claude Code and the like directly: \"what did the hiking group say today\", \"reply to Alice\". Connect sr to that agent once (Connect), then start a new session.")))
+}
+
+/// The agents on this Mac: installed or not, connected or not, and "连接" for those that aren't;
+/// the commands by hand (other agents, or to copy) folded away.
+fn agents(s: &State, k: &Kit) -> El {
+    let mut c = col().w_full().gap(8.0).child(text(tr!("这台 Mac 上的 agent", "Agents on this Mac")).font(k.ty.small_medium).color(k.c.text_base));
+    if s.clis.is_empty() {
+        c = c.child(text(tr!("正在查找…", "Looking…")).font(k.ty.text_xsmall).color(k.c.text_muted));
+    }
+    for (cli, st) in &s.clis {
+        let cli = *cli;
+        let (status, color) = match (st.installed, st.connected) {
+            (false, _) => (tr!("没装", "Not installed"), k.c.text_muted.alpha(0.7)),
+            (true, true) => (tr!("已装 · 已连接", "Installed · connected"), rune::oklch(0.72, 0.15, 150.0)),
+            (true, false) if cli == crate::agent::Cli::Agy => (tr!("已装 · 没连接（托管也要连接）", "Installed · not connected (needed to look after chats too)"), k.c.warning.fg),
+            (true, false) => (tr!("已装 · 没连接（托管能用）", "Installed · not connected (looking after chats works)"), k.c.text_muted),
+        };
+        let mut line = row().w_full().gap(10.0).center_y().px(10.0).py(8.0).radius(10.0).fill(k.c.page)
+            .child(text(cli.name()).font(k.ty.ui_medium).color(if st.installed { k.c.text_base } else { k.c.text_muted }).w(120.0))
+            .child(text(status).font(k.ty.text_xsmall).color(color).grow(1.0).min_w(0.0).wrap());
+        if st.installed && !st.connected {
+            line = line.child(Button::new(tr!("连接", "Connect")).variant(ButtonVariant::Contrast).on_press(move |s: &mut State| s.connect(cli)).build(k));
+        }
+        c = c.child(line);
+    }
+    if let Some(note) = &s.cli_note {
+        c = c.child(text(note.clone()).font(k.ty.text_xsmall).color(k.c.danger.fg).wrap_anywhere());
+    }
+    let label = if s.agent_manual { tr!("收起手动连接", "Hide manual setup") } else { tr!("手动连接（其他 agent，或想自己复制命令）", "Manual setup (other agents, or to copy the command)") };
+    c = c.child(row().child(el().px(6.0).py(2.0).radius(6.0).hover(k.c.hover).role("button").label(label).focusable(true)
+        .on_press(|s: &mut State| s.agent_manual = !s.agent_manual)
+        .child(text(label).font(k.ty.text_xsmall_medium).color(super::accent()))));
+    if s.agent_manual {
+        c = c.child(connect_lines(s, k))
+            .child(text(tr!("在终端运行对应那一行；任何支持 MCP 的 agent 都能用「其他」那一行。连上后新开一个会话。", "Run the line for yours in a terminal; any MCP agent takes the Others line. Start a new session afterwards.")).font(k.ty.text_xsmall).color(k.c.text_muted).wrap());
+    }
+    c
+}
+
+/// AI features: who summarizes unread messages (this Mac, or a provider with the person's key),
+/// and whether and by whom voice messages turn into words.
+fn features(s: &State, k: &Kit) -> El {
+    use crate::ai::{Provider, Stt};
+    let p = s.prefs.ai_provider;
+    let names: Vec<&str> = Provider::ALL.iter().map(|x| x.name()).collect();
+    let mut card = card(k)
+        .child(text(tr!("未读总结和语音转文字", "Unread summaries and voice to text")).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(row().w_full().gap(12.0).center_y()
+            .child(text(tr!("总结用", "Summaries by")).font(k.ty.small).color(k.c.text_muted).w(96.0))
+            .child(SegmentedControl::new(&names, Provider::ALL.iter().position(|x| *x == p)).fit()
+                .on_pick(|s: &mut State, i, _: &mut Tx| { s.set_prefs(|x| x.ai_provider = Provider::ALL[i]); s.load_ai_edits() })
+                .build(k)));
+    let field = |label: &str, input: El| row().w_full().gap(12.0).center_y().child(text(label.to_string()).font(k.ty.small).color(k.c.text_muted).w(96.0)).child(input);
+    if p == Provider::Local {
+        let (words, color) = match &s.ai.local {
+            Some(Ok(_)) => (tr!("这台 Mac 上可用：离线、免费，消息不离开这台 Mac。模型小，偶尔会出错。", "Works on this Mac: offline, free, nothing leaves it. A small model; it can be wrong now and then.").to_string(), k.c.text_muted),
+            Some(Err(e)) => (trf!("这台 Mac 用不了本机模型（{e}）。要 macOS 26 以上并打开 Apple Intelligence；也可以改用下面的服务。", "This Mac can't run the on-device model ({e}). It needs macOS 26 or later with Apple Intelligence on; or use a service."), k.c.danger.fg),
+            None => (String::new(), k.c.text_muted),
+        };
+        if !words.is_empty() {
+            card = card.child(text(words).font(k.ty.text_xsmall).color(color).wrap());
+        }
+    } else {
+        if p == Provider::Custom {
+            card = card.child(field(tr!("地址", "Address"), TextInput::new(&s.ai_base_edit).placeholder("https://…/v1").width(Some(360.0))
+                .on_edit(|s: &mut State| &mut s.ai_base_edit).on_change(|s: &mut State, _: &mut Tx| s.save_ai_edits()).build(k)));
+        }
+        card = card
+            .child(field("API key", TextInput::new(&s.ai_key_edit).placeholder(tr!("粘贴 key", "Paste the key")).secure().width(Some(360.0))
+                .on_edit(|s: &mut State| &mut s.ai_key_edit).on_change(|s: &mut State, _: &mut Tx| s.save_ai_edits()).build(k)))
+            .child(field(tr!("模型", "Model"), TextInput::new(&s.ai_model_edit).placeholder(if p.default_model().is_empty() { tr!("模型名", "Model name") } else { p.default_model() }).width(Some(360.0))
+                .on_edit(|s: &mut State| &mut s.ai_model_edit).on_change(|s: &mut State, _: &mut Tx| s.save_ai_edits()).build(k)))
+            .child(text(trf!("点「总结」时，那个聊天的未读消息会发给 {}。不填模型就用它便宜的那个。key 存在加密缓存里。", "When you press Summarize, that chat's unread messages go to {}. With no model set, its affordable one is used. The key is kept in the encrypted cache.", p.vendor())).font(k.ty.text_xsmall).color(k.c.danger.fg).wrap());
+    }
+    card = card.child(el().h(1.0).w_full().fill(k.c.border_base))
+        .child(setting(k, tr!("语音转文字", "Voice to text"), tr!("语音消息下面显示文字；托管的 agent 也能读到。", "Voice messages show their words; agents looking after a chat read them too."),
+            Switch::new(s.prefs.stt_on).on_toggle(|s: &mut State| s.set_prefs(|p| p.stt_on = !p.stt_on)).build(k)));
+    if s.prefs.stt_on {
+        let stt = s.prefs.stt;
+        card = card.child(row().w_full().gap(12.0).center_y()
+            .child(text(tr!("转文字用", "Transcribed by")).font(k.ty.small).color(k.c.text_muted).w(96.0))
+            .child(SegmentedControl::new(&[tr!("本机", "This Mac"), "Grok"], Some(usize::from(stt == Stt::Grok))).fit()
+                .on_pick(|s: &mut State, i, _: &mut Tx| { s.set_prefs(|p| p.stt = if i == 1 { Stt::Grok } else { Stt::Local }); s.load_ai_edits() })
+                .build(k)));
+        let hint = if stt == Stt::Local {
+            tr!("收到就转，离线、免费，约 1 秒；会自动判断是中文还是英文。", "Transcribed as they arrive: offline, free, about a second; Chinese or English, it works out which.")
+        } else {
+            tr!("点语音下的「转文字」才转；那条语音会发给 xAI。", "Only when you press Transcribe under a voice message; that message goes to xAI.")
+        };
+        card = card.child(text(hint).font(k.ty.text_xsmall).color(k.c.text_muted).wrap());
+        if stt == Stt::Grok && p != Provider::Grok {
+            card = card.child(field(tr!("xAI 的 key", "xAI key"), TextInput::new(&s.stt_key_edit).placeholder(tr!("粘贴 key", "Paste the key")).secure().width(Some(360.0))
+                .on_edit(|s: &mut State| &mut s.stt_key_edit).on_change(|s: &mut State, _: &mut Tx| s.save_ai_edits()).build(k)));
+        }
+    }
+    card
+}
+
+/// AI: whether agents on this Mac may reach sr, which chats they see, and whether their
+/// messages go without asking.
+fn ai(s: &State, k: &Kit, body: El) -> El {
+    let mut access = card(k)
+        .child(setting(k, tr!("让 AI agent 帮你处理 Signal", "Let AI agents help with Signal"), tr!("用你这台 Mac 上已经在用的 Claude Code、Codex 或 Antigravity。只在这台 Mac 上，sr 开着时才行。", "With the Claude Code, Codex or Antigravity you already use on this Mac. This Mac only, while sr is open."),
+            Switch::new(s.prefs.agent_on).on_toggle(|s: &mut State| { let on = !s.prefs.agent_on; s.set_agent_on(on) }).build(k)));
+    if s.prefs.agent_on {
+        if let Some(e) = &s.agent.error {
+            access = access.child(text(trf!("没能打开连接：{e}", "Couldn't open the connection: {e}")).font(k.ty.text_xsmall).color(k.c.danger.fg).wrap_anywhere());
+        }
+        access = access.child(el().h(1.0).w_full().fill(k.c.border_base)).child(uses(k)).child(el().h(1.0).w_full().fill(k.c.border_base)).child(agents(s, k));
+    }
+    let mut body = body.child(features(s, k)).child(access);
+    if !s.prefs.agent_on {
+        return body;
+    }
+    let all = s.prefs.agent_all;
+    let mut chats = card(k)
+        .child(setting(k, tr!("能看的聊天", "Chats they see"), if all { tr!("所有聊天，包括以后新开的。", "Every chat, new ones too.") } else { tr!("只有你选的。", "Only those you pick.") },
+            SegmentedControl::new(&[tr!("选中的聊天", "Chosen chats"), tr!("全部聊天", "All chats")], Some(usize::from(all))).fit()
+                .on_pick(|s: &mut State, i, _: &mut Tx| s.set_prefs(|p| p.agent_all = i == 1))
+                .build(k)));
+    if !all {
+        let mut chips = row().w_full().gap(6.0).wrap();
+        for key in &s.prefs.agent_chats {
+            let title = s.threads.iter().find(|t| t.key == *key).map(|t| s.title_of(&t.key, &t.title)).unwrap_or_else(|| tr!("（不在列表里的聊天）", "(a chat not in the list)").into());
+            let key = key.clone();
+            let label = trf!("不再分享 {title}", "Stop sharing {title}");
+            chips = chips.child(row().gap(6.0).center_y().pl(12.0).pr(6.0).h(30.0).radius(15.0).fill(k.c.bg_button_neutral)
+                .child(text(title).font(k.ty.small).color(k.c.text_base))
+                .child(el().size(20.0, 20.0).radius(10.0).center().hover(k.c.hover).role("button").label(label.clone()).help(label).focusable(true)
+                    .on_press(move |s: &mut State| s.set_agent_chat(&key, false))
+                    .child(rune::icon(&icons::CLOSE, 12.0).color(k.c.text_muted))));
+        }
+        chips = chips.child(row().center_y().px(12.0).h(30.0).radius(15.0).border(1.0, k.c.border_base).hover(k.c.hover)
+            .role("button").label(tr!("添加聊天…", "Add chats…")).focusable(true)
+            .on_press(|s: &mut State| { s.forward_query.clear(); s.agent_pick = true })
+            .child(text(tr!("添加聊天…", "Add chats…")).font(k.ty.small).color(k.c.text_base)));
+        chats = chats.child(chips);
+    }
+    let auto = s.prefs.agent_auto_send;
+    let hint = if auto {
+        tr!("开着：agent 发的消息直接发出，不再问你。对方看到的就是你发的。", "On: what agents send goes at once, without asking you. The other side sees it as yours.")
+    } else {
+        tr!("关着：agent 要发的消息先放在 Agent 对话里，你点「发送」才发。", "Off: what agents want to send waits in the Agent chat until you press Send.")
+    };
+    let mut words = col().grow(1.0).min_w(0.0).gap(2.0)
+        .child(text(tr!("让 agent 直接发，不用我确认", "Let agents send without asking me")).font(k.ty.ui_medium).color(k.c.text_base))
+        .child(text(hint).font(k.ty.text_xsmall).color(if auto { k.c.danger.fg } else { k.c.text_muted }).wrap());
+    words = words.min_w(0.0);
+    let send = card(k).child(row().w_full().gap(16.0).center_y().child(words)
+        .child(Switch::new(auto).on_toggle(|s: &mut State| s.set_prefs(|p| p.agent_auto_send = !p.agent_auto_send)).build(k)));
+    let log = card(k).child(setting(k, tr!("Agent 对话", "Agent chat"), tr!("agent 读过什么、发过什么，都记在聊天列表最上面的 Agent 对话里。", "What agents read and sent is written in the Agent chat at the top of the list."),
+        row().gap(8.0)
+            .child(Button::new(tr!("清空记录", "Clear")).variant(ButtonVariant::Outline).on_press(|s: &mut State| s.agent.clear()).build(k))
+            .child(Button::new(tr!("打开", "Open")).variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.select(crate::agent::KEY)).build(k))));
+    let tended = super::tend::settings_card(s, k, card(k));
+    body = body.child(chats).child(send).child(tended).child(log);
+    body
 }
 
 /// Calls: whether they ring here, their sounds, the devices, and relaying (Signal Desktop's

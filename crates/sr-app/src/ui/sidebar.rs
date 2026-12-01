@@ -17,6 +17,8 @@ pub enum Item {
     Hit(usize),
     /// "已归档的聊天", with how many.
     Archived(usize),
+    /// The Agent chat (AI agents on this Mac), at the top while agent access is on.
+    Agent,
 }
 
 /// The chats as the list has them with nothing searched (indices into `State::threads`): the
@@ -44,8 +46,12 @@ pub fn items(s: &State) -> Vec<Item> {
         if s.show_archived {
             return (0..s.threads.len()).filter(|i| s.is_archived(&s.threads[*i])).map(Item::Thread).collect();
         }
-        // The chats, and the archive at the foot, as in Signal.
-        let mut out: Vec<Item> = chats(s).into_iter().map(Item::Thread).collect();
+        // The chats, and the archive at the foot, as in Signal; agents' chat on top.
+        let mut out: Vec<Item> = Vec::new();
+        if s.prefs.agent_on && s.folder.and_then(|i| s.folders.get(i)).is_none() {
+            out.push(Item::Agent);
+        }
+        out.extend(chats(s).into_iter().map(Item::Thread));
         let archived = s.threads.iter().filter(|t| s.is_archived(t)).count();
         if archived > 0 && s.folder.and_then(|i| s.folders.get(i)).is_none() {
             out.push(Item::Archived(archived));
@@ -87,6 +93,7 @@ fn item_key(s: &State, item: &Item) -> String {
         Item::Contact(i) => format!("n:{}", s.contacts[*i].key),
         Item::Hit(i) => format!("m:{}:{}", s.hits[*i].thread, s.hits[*i].id),
         Item::Archived(n) => format!("archived:{n}"),
+        Item::Agent => crate::agent::KEY.to_string(),
     }
 }
 
@@ -177,10 +184,11 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
                 Some(Item::Contact(c)) => contact_row(s, *c),
                 Some(Item::Hit(h)) => hit_row(s, *h),
                 Some(Item::Archived(n)) => archived_row(s, *n),
+                Some(Item::Agent) => super::agent::list_row(s),
                 None => el(),
             },
         )
-        .virtual_rows_version((s.search.text.clone(), s.threads.len(), s.contacts.len(), (s.pinned_keys(), s.folder), (s.hits.len(), s.hits.first().map(|h| h.ts), s.searching, s.search_in.clone()), (s.show_archived, s.threads.iter().filter(|t| s.is_archived(t)).count())));
+        .virtual_rows_version((s.search.text.clone(), s.threads.len(), s.contacts.len(), (s.pinned_keys(), s.folder), (s.hits.len(), s.hits.first().map(|h| h.ts), s.searching, s.search_in.clone()), (s.show_archived, s.threads.iter().filter(|t| s.is_archived(t)).count(), s.prefs.agent_on)));
     let mut side = width(col().key("sidebar"), s).h_full().fill(k.c.bg_base).child(header);
     if let Some(key) = &s.search_in {
         // Signal's in-chat search: the chat it's limited to, which a click leaves.
@@ -280,19 +288,23 @@ fn thread_row(s: &State, i: usize) -> El {
         (true, false) if !t.is_self => trf!("您: {}", "You: {}", t.preview),
         _ => t.preview.clone(),
     };
-    let typing = s.typing_in.get(&t.key).map(|(name, _)| if t.is_group { trf!("{name} 正在输入…", "{name} is typing…") } else { tr!("正在输入…", "typing…").to_string() });
+    let typing = s.typing_in.contains_key(&t.key);
     // An unsent draft shows instead of the last message, as in Signal ("草稿：…" in red).
     let draft = s.drafts.get(&t.key).filter(|_| !selected).map(|d| d.lines().next().unwrap_or_default().to_string());
     let mut preview = row().gap(6.0).center_y()
         .child(match (typing, draft) {
-            (Some(tx), _) => text(tx).font(PREVIEW).color(accent()).truncate().grow(1.0).min_w(0.0),
-            (None, Some(d)) => {
+            // Someone typing: Signal's three moving dots in place of the preview, no name.
+            (true, _) => {
+                let dot = |i: u8| el().size(6.0, 6.0).radius(3.0).fill(k.c.text_muted).looping(rune::LoopSpec::opacity(1.2, f64::from(i) * 0.2, 0.3, 0.95));
+                row().gap(3.0).h(18.0).center_y().grow(1.0).min_w(0.0).role("status").label(tr!("正在输入", "Typing")).child(dot(0)).child(dot(1)).child(dot(2))
+            }
+            (false, Some(d)) => {
                 let label = trf!("草稿：{d}", "Draft: {d}");
                 let cut = tr!("草稿：", "Draft: ").len();
                 text(label).font(PREVIEW).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0)
                     .spans(vec![rune::text::Span { color: Some(k.c.danger.fg), ..rune::text::Span::new(0, cut) }])
             }
-            (None, None) => text(preview_text).font(PREVIEW).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0),
+            (false, None) => text(preview_text).font(PREVIEW).color(k.c.text_muted).truncate().grow(1.0).min_w(0.0),
         });
     if t.unread > 0 {
         let badge_fill = if s.is_muted(&t.key) { k.c.text_muted } else { accent() };

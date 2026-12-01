@@ -40,6 +40,8 @@ icon!(HANGUP, "sr-hangup", r#"<path fill="currentColor" d="M2.9 13.6c5-5 13.2-5 
 icon!(PHONE_FILL, "sr-phone-fill", r#"<path fill="currentColor" d="M8.2 4.5 6 4.6C5 4.7 4.3 5.6 4.5 6.6c1.2 6.6 6.3 11.7 12.9 12.9 1 .2 1.9-.5 2-1.5l.1-2.2a1 1 0 0 0-.7-1l-3-.9a1 1 0 0 0-1 .3l-1.3 1.4a12 12 0 0 1-4.9-4.9l1.4-1.3a1 1 0 0 0 .3-1l-.9-3a1 1 0 0 0-1-.7Z"/>"#);
 icon!(MIC_OFF, "sr-mic-off", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M15 10V6.5a3 3 0 0 0-5.6-1.5M9 9v2.5a3 3 0 0 0 4.6 2.5"/><path d="M6 11.5a6 6 0 0 0 9.6 4.8M18 11.5c0 .7-.1 1.3-.3 1.9M12 17.5v3M4.5 4.5l15 15"/></g>"#);
 icon!(PIP, "sr-pip", r#"<rect x="3.5" y="5" width="17" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.7"/><rect x="12" y="11.5" width="6" height="5" rx="1" fill="currentColor"/>"#);
+icon!(LIST, "sr-list", r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M5 6.5h14M5 12h10M5 17.5h7"/>"#);
+icon!(BOT, "sr-bot", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7.5" width="16" height="11.5" rx="3"/><path d="M12 4v3.5M9 12.5h.01M15 12.5h.01M2.5 12v3M21.5 12v3"/></g>"#);
 icon!(EXPAND, "sr-expand", r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" d="M14 4.5h5.5V10M10 19.5H4.5V14M19.5 4.5l-6 6M4.5 19.5l6-6"/>"#);
 icon!(CLOSE, "sr-close", r#"<path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M7 7l10 10M17 7 7 17"/>"#);
 

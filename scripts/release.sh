@@ -38,6 +38,11 @@ SR_CALL_HELPER="$(RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$PW
 export SR_CALL_HELPER
 LEAKS=$(strings "$SR_CALL_HELPER" | grep -c -e "$HOME" || true)
 if [ "$LEAKS" != "0" ]; then echo "the call helper still names a local path ($LEAKS); not publishing"; exit 1; fi
+# The on-device AI helper (Swift), as clean of paths.
+SR_AI_HELPER="$(build_ai_helper "$CARGO_TARGET_DIR/ai")"
+export SR_AI_HELPER
+LEAKS=$(strings "$SR_AI_HELPER" | grep -c -e "$HOME" -e "/Users/" || true)
+if [ "$LEAKS" != "0" ]; then echo "the AI helper still names a local path ($LEAKS); not publishing"; exit 1; fi
 
 OUT="$CARGO_TARGET_DIR/out-$VERSION"
 rm -rf "$OUT"; mkdir -p "$OUT"
