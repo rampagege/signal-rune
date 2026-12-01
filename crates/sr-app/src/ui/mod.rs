@@ -394,7 +394,9 @@ fn viewer(s: &State, k: &Kit, reduced_motion: bool) -> Vec<El> {
         return vec![wait];
     };
     let px = v.turned.clone().unwrap_or_else(|| img.pixels().clone());
-    let (w, h) = px.size();
+    // The row's smaller picture stands in at the whole one's size, so the view doesn't grow
+    // when the whole one lands.
+    let natural = if full.is_some() { [px.size().0 as f32, px.size().1 as f32] } else { crate::model::stand_in_size(px.size(), v.size) };
     let (ww, wh) = s.window_size.get();
     // Right-click: "复制图片", "图片另存为…" (Rune's picture menu, in the interface language).
     let mut menu = rune::ImageMenu::new(img);
@@ -403,7 +405,7 @@ fn viewer(s: &State, k: &Kit, reduced_motion: bool) -> Vec<El> {
     }
     let image = el().key(format!("viewer-{}-{}", v.key, v.quarter)).pixels(&px).image_menu(menu);
     let whole = img.clone();
-    let preview = rune_kit::Preview::new(|s: &mut State| &mut s.zoom, [w as f32, h as f32], image)
+    let preview = rune_kit::Preview::new(|s: &mut State| &mut s.zoom, natural, image)
         .icons(&icons::ZOOM_OUT, &icons::ZOOM_IN)
         .labels(tr!("缩小", "Zoom out"), tr!("适合窗口", "Fit"), tr!("放大", "Zoom in"), tr!("关闭", "Close"))
         .on_close(|s: &mut State, _| s.close_viewer())

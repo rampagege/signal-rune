@@ -377,6 +377,26 @@ pub fn connection_lost(error: &str) -> bool {
     ["websocket error", "websocket closing", "service request timed out", "error sending request", "connection reset", "connection refused", "connection closed", "network is unreachable", "dns error"].iter().any(|m| e.contains(m))
 }
 
+/// A picture's size in pixels, upright (its EXIF), from its header alone.
+pub fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    use image::ImageDecoder as _;
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let (w, h) = decoder.dimensions();
+    let sideways = matches!(
+        decoder.orientation(),
+        Ok(image::metadata::Orientation::Rotate90 | image::metadata::Orientation::Rotate270 | image::metadata::Orientation::Rotate90FlipH | image::metadata::Orientation::Rotate270FlipH)
+    );
+    (w > 0 && h > 0).then_some(if sideways { (h, w) } else { (w, h) })
+}
+
+/// The size to lay a picture of `shown` pixels out at, standing in for the whole one of
+/// `whole` pixels: the same shape, as large as the whole one's longer side (never smaller).
+pub fn stand_in_size(shown: (u32, u32), whole: Option<(u32, u32)>) -> [f32; 2] {
+    let (w, h) = (shown.0.max(1) as f32, shown.1.max(1) as f32);
+    let k = whole.map_or(1.0, |(ww, wh)| ww.max(wh) as f32 / w.max(h)).max(1.0);
+    [w * k, h * k]
+}
+
 /// A picture's bytes as the clipboard takes them: decoded, turned upright (its EXIF), RGBA.
 pub fn clipboard_picture(bytes: &[u8]) -> Option<rune::ClipboardImage> {
     use image::ImageDecoder as _;
@@ -1792,5 +1812,29 @@ mod picture_tests {
         assert_eq!(super::clipboard_picture(&turned).expect("a jpeg").size(), (20, 40));
 
         assert!(super::clipboard_picture(b"not a picture").is_none());
+    }
+}
+
+#[cfg(test)]
+mod viewer_size_tests {
+    use super::{picture_size, stand_in_size};
+
+    #[test]
+    fn stand_in_takes_the_whole_size() {
+        // The row's 800 × 450 stands in for a 4000 × 2250 photo: laid out at the photo's size.
+        assert_eq!(stand_in_size((800, 450), Some((4000, 2250))), [4000.0, 2250.0]);
+        // Turned a quarter: same longer side, the shown shape.
+        assert_eq!(stand_in_size((450, 800), Some((4000, 2250))), [2250.0, 4000.0]);
+        // The message said it the other way round (before its EXIF): the longer side still holds.
+        assert_eq!(stand_in_size((800, 450), Some((2250, 4000))), [4000.0, 2250.0]);
+        // Unknown, or no larger: as shown.
+        assert_eq!(stand_in_size((800, 450), None), [800.0, 450.0]);
+        assert_eq!(stand_in_size((800, 450), Some((400, 225))), [800.0, 450.0]);
+    }
+
+    #[test]
+    fn picture_size_reads_the_header() {
+        assert_eq!(picture_size(include_bytes!("../assets/demo-photo.png")), Some((320, 180)));
+        assert_eq!(picture_size(b"not a picture"), None);
     }
 }

@@ -9,6 +9,8 @@ mod mem;
 #[cfg(test)]
 mod list_tests;
 #[cfg(test)]
+mod paste_tests;
+#[cfg(test)]
 mod call_tests;
 #[cfg(test)]
 mod mem_tests;
@@ -45,6 +47,8 @@ pub struct Viewer {
     pub full: Option<rune::Image>,
     /// Whether `turned` was made from `full`.
     pub turned_full: bool,
+    /// The whole picture's size in pixels, so the row's smaller one stands in at it.
+    pub size: Option<(u32, u32)>,
 }
 
 /// Pictures in messages decode no larger than a bubble draws them (360 pt), at 2×; the viewer
@@ -300,6 +304,9 @@ pub struct State {
     pub selected: Option<String>,
     pub msgs: Vec<Msg>,
     pub composer: TextEdit,
+    /// The text of the composer's last copy or cut, so pasting it back keeps its formatting
+    /// (Signal's own clipboard form) while a paste from elsewhere brings only its words.
+    pub composer_copy: Option<String>,
     /// The message the next send replies to.
     pub replying: Option<Msg>,
     /// Our message the composer is editing (its text replaces the old on send).
@@ -598,6 +605,7 @@ impl Default for State {
             selected: None,
             msgs: Vec::new(),
             composer: composer_edit(""),
+            composer_copy: None,
             replying: None,
             editing: None,
             revealed: HashSet::new(),
@@ -2042,14 +2050,22 @@ impl State {
 
     pub fn view_image(&mut self, key: &str) {
         // The whole picture, from memory or the disk cache; else it downloads and lands in `Fetched`.
-        let full = self.bytes_of(key).zip(self.image_cache.as_ref()).map(|(b, cache)| cache.load(b));
+        let bytes = self.bytes_of(key);
+        let att = self.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key).cloned();
+        // Its size from the file's header, else from the message.
+        let size = bytes
+            .as_deref()
+            .and_then(model::picture_size)
+            .or_else(|| att.as_ref().and_then(|a| a.local.as_ref()).and_then(|p| std::fs::read(p).ok()).and_then(|b| model::picture_size(&b)))
+            .or_else(|| att.as_ref().and_then(|a| a.dims));
+        let full = bytes.zip(self.image_cache.as_ref()).map(|(b, cache)| cache.load(b));
         if full.is_none()
-            && let Some(a) = self.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key).cloned()
+            && let Some(a) = att
         {
             self.failed.remove(key);
             self.fetch(&a);
         }
-        self.viewer = Some(Viewer { key: key.to_string(), quarter: 0, turned: None, full, turned_full: false });
+        self.viewer = Some(Viewer { key: key.to_string(), quarter: 0, turned: None, full, turned_full: false, size });
         self.zoom.reset();
         self.emoji_open = false;
     }
@@ -2286,6 +2302,27 @@ impl State {
     pub fn new_chat_open(&mut self, key: &str, title: &str) {
         self.new_chat = None;
         self.open_contact(key, title);
+    }
+
+    /// A paste into the composer, as Signal does it: files or a picture wait to be sent; text
+    /// copied from the composer pastes back with its formatting; text from anywhere else
+    /// pastes as words only (its colours, sizes and lists stay behind). `true` when taken.
+    pub fn paste_into_composer(&mut self, content: &rune::ClipboardContent) -> bool {
+        if !content.files().is_empty() {
+            self.stage(content.files());
+            return true;
+        }
+        if let Some(img) = content.image() {
+            self.stage_png(img.png());
+            return true;
+        }
+        if content.html().is_none() || content.has_own_pills() || self.composer_copy.as_deref() == Some(content.text()) {
+            return false;
+        }
+        if !content.text().is_empty() {
+            self.composer.paste(content.text());
+        }
+        true
     }
 
     /// A paste with no text field focused: files or a picture go to the open chat's composer.
@@ -3314,6 +3351,12 @@ impl State {
     }
 
     pub fn composer_changed(&mut self) {
+        // Colour is only the app's own inks for spoiler and monospace; any other (dropped in,
+        // or pasted from elsewhere) goes.
+        if self.composer.marks().iter().any(|m| matches!(&m.mark, rune::Mark::Color(c) if !c.eq_ignore_ascii_case(SPOILER_INK) && !c.eq_ignore_ascii_case(MONO_INK))) {
+            let marks = self.composer.marks().iter().filter(|m| !matches!(&m.mark, rune::Mark::Color(c) if !c.eq_ignore_ascii_case(SPOILER_INK) && !c.eq_ignore_ascii_case(MONO_INK))).cloned().collect();
+            self.composer.set_marks(marks);
+        }
         let Some(thread) = self.selected.clone() else { return };
         self.stash_draft(&thread);
         self.update_suggest();
@@ -3996,6 +4039,7 @@ impl State {
                             && v.full.is_none()
                         {
                             v.full = Some(cache.load(bytes.clone()));
+                            v.size = model::picture_size(&bytes).or(v.size);
                         }
                         // Asked for words ("转文字"), or a looked-after chat's voice message.
                         if let Some((a, asked)) = self.ai.after_fetch.remove(&key) {
@@ -4273,9 +4317,14 @@ fn composer_ranges(edit: &TextEdit, len: usize) -> (Vec<(usize, usize, model::Ra
 }
 
 /// The composer's text model: rich, with the marks Signal can send (⌘B, ⌘I, and the app's
-/// chords for strikethrough, monospace and spoiler), and pills for @mentions.
+/// chords for strikethrough, monospace and spoiler), and pills for @mentions. No lists,
+/// headings or quotes: Signal can't send them.
 pub fn composer_edit(text: impl Into<String>) -> TextEdit {
-    TextEdit::new(text).rich().allow_marks([rune::Mark::Bold, rune::Mark::Italic, rune::Mark::Strike, rune::Mark::Code]).allow_color(true)
+    TextEdit::new(text)
+        .rich()
+        .allow_marks([rune::Mark::Bold, rune::Mark::Italic, rune::Mark::Strike, rune::Mark::Code])
+        .allow_color(true)
+        .allow_blocks([rune::Block::Paragraph])
 }
 
 /// A snapshot fixture file in the crate, found at run time (`cargo` sets the manifest dir;
@@ -5409,7 +5458,8 @@ fn main() {
                 demo(s);
                 s.replying = None;
                 let quarter = std::env::var("SR_VIEW_TURN").ok().and_then(|q| q.parse().ok()).unwrap_or(0);
-                s.viewer = Some(Viewer { key: "demo-photo".into(), quarter, turned: None, full: None, turned_full: false });
+                // The row's 320 px picture standing in for a 1600 px one that's still decoding.
+                s.viewer = Some(Viewer { key: "demo-photo".into(), quarter, turned: None, full: None, turned_full: false, size: Some((1600, 900)) });
             }),
             ("forward", |s| {
                 demo(s);

@@ -1212,18 +1212,12 @@ fn composer(s: &State, k: &Kit) -> El {
         .width(None)
         .on_edit(|s: &mut State| &mut s.composer)
         .on_submit(|s: &mut State, _: &mut Tx| s.send())
-        // A pasted picture or file waits in the composer, as in Signal. (On the builder: it
-        // reaches the inner editor only from here, not from the built El.)
-        .on_input_paste(|s: &mut State, content: &rune::ClipboardContent, _: &mut Tx| {
-            if !content.files().is_empty() {
-                s.stage(content.files());
-                true
-            } else if let Some(img) = content.image() {
-                s.stage_png(img.png());
-                true
-            } else {
-                false
-            }
+        // Pastes as in Signal: files wait to be sent, text from elsewhere comes as words only.
+        // (On the builder: these reach the inner editor only from here, not from the built El.)
+        .on_input_paste(|s: &mut State, content: &rune::ClipboardContent, _: &mut Tx| s.paste_into_composer(content))
+        .on_input_copy(|s: &mut State, _cut, _: &mut Tx| {
+            s.composer_copy = Some(s.composer.selected().to_owned());
+            None
         })
         .build(k)
         .key("composer");
