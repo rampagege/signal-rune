@@ -198,7 +198,7 @@ fn account(s: &State, k: &Kit, body: El) -> El {
             .child(info(k, tr!("设备编号", "Device ID"), if s.account.device_id > 0 { s.account.device_id.to_string() } else { "—".into() }))
             .child(info(k, tr!("手机号", "Phone number"), masked(&s.account.number)))
             .child(info(k, tr!("账号 ID", "Account ID"), s.account.aci.clone()))
-            .child(info(k, tr!("连接", "Connection"), s.status.clone())),
+            .child(info(k, tr!("连接", "Connection"), if s.unlinked { tr!("未连接：这台 Mac 已不再关联", "Unlinked: this Mac is no longer linked").into() } else { s.status.clone() })),
     )
     .child(
         card(k)

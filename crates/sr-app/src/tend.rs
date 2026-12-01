@@ -823,13 +823,13 @@ mod tests {
         s.tend_incoming("g:1", &msg(1, "Chen", "chatter"));
         assert!(!s.tender.waiting["g:1"].called, "chatter waits");
         let mut at = msg(2, "Chen", "@Jay are you coming?");
-        at.ranges = vec![model::TextRange { start: 0, end: 4, kind: model::RangeKind::Mention }];
+        at.ranges = vec![model::TextRange { start: 0, end: 4, kind: model::RangeKind::Mention, mention: None }];
         assert!(s.is_to_me(&at));
         let mut reply = msg(3, "Bob", "yes");
         reply.quote = Some(model::Quote { target_ts: 9, target_aci: "me-aci".into(), author: "Me".into(), text: "?".into(), label: false, thumb: None });
         assert!(s.is_to_me(&reply));
         let mut other = msg(4, "Bob", "@Chen hi");
-        other.ranges = vec![model::TextRange { start: 0, end: 5, kind: model::RangeKind::Mention }];
+        other.ranges = vec![model::TextRange { start: 0, end: 5, kind: model::RangeKind::Mention, mention: None }];
         assert!(!s.is_to_me(&other));
         s.tend_incoming("g:1", &at);
         assert!(s.tender.waiting["g:1"].called);

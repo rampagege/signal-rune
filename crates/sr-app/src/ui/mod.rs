@@ -136,6 +136,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         info_dialog(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.confirm_delete_chat.is_some() {
         confirm_delete(s, &k)
+    } else if main && s.relink_ask {
+        relink_dialog(&k)
     } else if s.screen == Screen::Main && !s.locked && s.group_edit.is_some() {
         group_edit_dialog(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.people_pick.is_some() {
@@ -648,6 +650,22 @@ fn confirm_delete(s: &State, k: &Kit) -> Vec<El> {
     let backdrop = el().key("confirm-backdrop").absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.45))
         .on_press(|s: &mut State| s.confirm_delete_chat = None);
     vec![backdrop, row().key("confirm-center").absolute(0.0, 0.0).w_full().h_full().center().child(panel.modal(false, |s: &mut State| s.confirm_delete_chat = None))]
+}
+
+/// From the "未连接" notice: relinking here starts over (the server has let this device go).
+/// Signal asks whether to bring the phone's history; here the phone offers that when it
+/// scans the code.
+fn relink_dialog(k: &Kit) -> Vec<El> {
+    let panel = col().key("relink").w(380.0).padding(20.0).gap(12.0)
+        .child(text(tr!("重新关联这台 Mac？", "Relink this Mac?")).font(ts(16.0, 650.0)).color(k.c.text_base).wrap())
+        .child(text(tr!(
+            "这台 Mac 已经不在你的账号上了（比如账号换到了另一部手机，或者手机上移除了它）。重新关联：现在的消息记录归档到 _Archive（不删除），sr 重启后显示二维码，用手机扫码；扫码时手机可以把消息记录转过来。",
+            "This Mac isn't on your account any more (the account moved to another phone, say, or the phone removed it). To relink: the messages here are archived to _Archive (not deleted), and sr restarts to show a code for your phone to scan; the phone can transfer your message history then."
+        )).font(k.ty.small).color(k.c.text_muted).wrap())
+        .child(row().gap(8.0).justify_end().pt(6.0)
+            .child(Button::new(tr!("取消", "Cancel")).variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.relink_ask = false).build(k))
+            .child(Button::new(tr!("重新关联", "Relink")).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.relink_now()).build(k).autofocus()));
+    dialog(k, "relink", panel, |s: &mut State| s.relink_ask = false)
 }
 
 /// "信息": when the message was sent, and (ours) who has it and who has read it.

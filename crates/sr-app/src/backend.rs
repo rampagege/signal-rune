@@ -116,7 +116,8 @@ pub enum Cmd {
     /// A chat's whole history (to reach an old search result).
     OpenThreadFull(String),
     /// Replace the text of our message sent at `target`.
-    Edit { thread: String, target: u64, text: String },
+    /// An edit of our message sent at `target`: its new words, with Signal's ranges.
+    Edit { thread: String, target: u64, text: String, ranges: Vec<model::WireRange> },
     /// Delete our message sent at `target` for everyone.
     DeleteForEveryone { thread: String, target: u64 },
     /// Delete messages here only.
@@ -156,6 +157,9 @@ pub enum Event {
     Keychain { saved: bool, error: Option<String>, quiet: bool },
     Verified(bool),
     Unlinked(Result<(), String>),
+    /// The server refused this device (another phone took the account, or the phone removed
+    /// it): it has to be linked again. Not reconnecting.
+    Deauthorized,
     /// Unlinked for a fresh link: restart the app.
     Relaunch,
     Typing { thread: String, name: String, aci: String, started: bool },
@@ -804,12 +808,21 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                     let _ = send_typing(&mut manager, &thread, started).await;
                 }
             }
-            Cmd::Edit { thread, target, text } => {
+            Cmd::Edit { thread, target, text, ranges } => {
                 let ts = model::now_millis();
-                let edit = presage::proto::EditMessage {
-                    target_sent_timestamp: Some(target),
-                    data_message: Some(DataMessage { body: Some(text), timestamp: Some(ts), ..Default::default() }),
+                let t = parse_key(&thread);
+                // As Signal sends an edit: the message as it went (its pictures, quote, link
+                // preview, timer) with the new words.
+                let original = match &t {
+                    Some(t) => manager.store().message(t, target).await.ok().flatten(),
+                    None => None,
                 };
+                let was = original.as_ref().and_then(|c| model::data_message_of(c, &names)).map(|(dm, _)| dm.clone());
+                let group = match &t {
+                    Some(Thread::Group(key)) => Some((*key, manager.store().group(*key).await.ok().flatten().map(|g| g.revision))),
+                    _ => None,
+                };
+                let edit = presage::proto::EditMessage { target_sent_timestamp: Some(target), data_message: Some(edited(was, text, &ranges, ts, group)) };
                 let r = match parse_key(&thread) {
                     Some(Thread::Contact(id)) => manager.send_message(id, edit, ts).await.map(|_| ()).map_err(|e| e.to_string()),
                     Some(Thread::Group(key)) => manager.send_message_to_group(&key, edit, ts).await.map(|_| ()).map_err(|e| e.to_string()),
@@ -953,10 +966,28 @@ async fn unlink(manager: &Manager<SqliteStore, Registered>) -> Result<(), String
     }
 }
 
+/// An edit's message, as Signal sends one: the message as it went (its pictures, quote, link
+/// preview, timer) with the new words. In a group it carries the group's context, which
+/// presage adds to a plain message only: without it members take the edit for a 1:1 message
+/// and never apply it.
+fn edited(was: Option<DataMessage>, text: String, ranges: &[model::WireRange], ts: u64, group: Option<([u8; 32], Option<u32>)>) -> DataMessage {
+    let mut data = was.unwrap_or_default();
+    // A link preview stays while its link does.
+    data.preview.retain(|p| p.url.as_deref().is_some_and(|u| text.contains(u)));
+    data.body = Some(text);
+    data.body_ranges = ranges.iter().map(wire_range).collect();
+    data.timestamp = Some(ts);
+    // The old long text would stand in for the new words.
+    data.attachments.retain(|a| a.content_type.as_deref() != Some("text/x-signal-plain"));
+    data.group_v2 = group.map(|(key, revision)| presage::libsignal_service::content::GroupContextV2 { master_key: Some(key.to_vec()), revision, group_change: None });
+    data
+}
+
 /// How a send went; a failure says whether the connection was to blame (and goes in the log,
 /// without what was sent or to whom).
 fn send_result(thread: String, local_id: String, ts: u64, error: Option<String>) -> Event {
-    let lost = error.as_deref().is_some_and(model::connection_lost);
+    // Refused as a device (unlinked) isn't a dropped connection: trying again won't help.
+    let lost = error.as_deref().is_some_and(|e| model::connection_lost(e) && !model::deauthorized(e));
     if let Some(e) = &error {
         crate::prefs::diag(&format!("send: {ts} failed{}: {e}", if lost { " (connection)" } else { "" }));
     }
@@ -2145,7 +2176,16 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: N
                 crate::prefs::diag("receive: stream ended");
                 out.send(Event::Status(tr!("连接断开，正在重连…", "Disconnected, reconnecting…").into()));
             }
-            Err(e) => out.send(Event::Status(trf!("连接失败：{e}，{}s 后重试", "Couldn't connect: {e}; retrying in {}s", backoff.as_secs()))),
+            Err(e) => {
+                // Refused as a device, not a network failure: as Signal Desktop does, stop
+                // and ask for a relink.
+                if model::deauthorized(&explain(&e)) {
+                    crate::prefs::diag("receive: the server refused this device (unlinked); not reconnecting");
+                    out.send(Event::Deauthorized);
+                    return;
+                }
+                out.send(Event::Status(trf!("连接失败：{e}，{}s 后重试", "Couldn't connect: {e}; retrying in {}s", backoff.as_secs())));
+            }
         }
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -2695,5 +2735,45 @@ mod history_tests {
     fn a_thread_without_messages_is_read_whole_and_no_more() {
         assert_eq!(run(&[false; 100], 30, 1), (0, vec![30, 120]));
         assert_eq!(run(&[], 30, 1), (0, vec![30]));
+    }
+}
+
+#[cfg(test)]
+mod edit_message_tests {
+    use super::*;
+    use presage::proto::{AttachmentPointer, Preview};
+
+    fn ptr(mime: &str) -> AttachmentPointer {
+        AttachmentPointer { content_type: Some(mime.into()), ..Default::default() }
+    }
+
+    /// The message as it went, with new words: its picture, quote and timer stay; the old long
+    /// text and a preview whose link is gone don't; a group's edit names its group.
+    #[test]
+    fn an_edit_is_the_message_with_new_words() {
+        let was = DataMessage {
+            body: Some("see https://a.example and https://b.example".into()),
+            timestamp: Some(1),
+            attachments: vec![ptr("image/jpeg"), ptr("text/x-signal-plain")],
+            preview: vec![Preview { url: Some("https://a.example".into()), ..Default::default() }, Preview { url: Some("https://b.example".into()), ..Default::default() }],
+            quote: Some(presage::proto::data_message::Quote { id: Some(7), ..Default::default() }),
+            expire_timer: Some(3600),
+            ..Default::default()
+        };
+        let bold = model::WireRange { start: 0, len: 3, style: Some(model::RangeKind::Bold), mention: None };
+        let key = [9u8; 32];
+        let dm = edited(Some(was), "see https://b.example".into(), &[bold], 2, Some((key, Some(4))));
+        assert_eq!(dm.body.as_deref(), Some("see https://b.example"));
+        assert_eq!(dm.timestamp, Some(2));
+        assert_eq!(dm.body_ranges.len(), 1);
+        assert_eq!(dm.attachments.iter().map(|a| a.content_type.clone().unwrap_or_default()).collect::<Vec<_>>(), ["image/jpeg"]);
+        assert_eq!(dm.preview.iter().map(|p| p.url.clone().unwrap_or_default()).collect::<Vec<_>>(), ["https://b.example"]);
+        assert_eq!(dm.quote.and_then(|q| q.id), Some(7));
+        assert_eq!(dm.expire_timer, Some(3600));
+        let g = dm.group_v2.expect("a group's edit names its group");
+        assert_eq!((g.master_key.as_deref(), g.revision), (Some(&key[..]), Some(4)));
+        // In a 1:1 chat, or with the original gone from the store: the words, no group.
+        let dm = edited(None, "hi".into(), &[], 3, None);
+        assert_eq!((dm.body.as_deref(), dm.timestamp, dm.group_v2.is_none()), (Some("hi"), Some(3), true));
     }
 }

@@ -377,6 +377,14 @@ pub fn connection_lost(error: &str) -> bool {
     ["websocket error", "websocket closing", "service request timed out", "error sending request", "connection reset", "connection refused", "connection closed", "network is unreachable", "dns error"].iter().any(|m| e.contains(m))
 }
 
+/// Whether the server refused this device's own connection (HTTP 401 or 403 on the
+/// authenticated websocket): it was unlinked, as Signal Desktop takes it. Not any 403 (a group
+/// we left answers 403 too), only the socket's.
+pub fn deauthorized(error: &str) -> bool {
+    let e = error.to_lowercase();
+    e.contains("websocket upgrade failed") && (e.contains("status code: 401") || e.contains("status code: 403"))
+}
+
 /// A picture's size in pixels, upright (its EXIF), from its header alone.
 pub fn picture_size(bytes: &[u8]) -> Option<(u32, u32)> {
     use image::ImageDecoder as _;
@@ -481,6 +489,8 @@ pub struct TextRange {
     pub start: usize,
     pub end: usize,
     pub kind: RangeKind,
+    /// A mention's person (their ACI), so an edit can put the mention back as it was.
+    pub mention: Option<String>,
 }
 
 /// A body range as Signal sends it: UTF-16 offsets into the body, a style or a mention.
@@ -565,7 +575,7 @@ pub fn styled_body(dm: &DataMessage, names: &Names) -> (String, Vec<TextRange>) 
     if dm.body_ranges.is_empty() {
         return (raw, Vec::new());
     }
-    let mut mentions: HashMap<u32, String> = HashMap::new();
+    let mut mentions: HashMap<u32, (String, Uuid)> = HashMap::new();
     for r in &dm.body_ranges {
         let uuid = match &r.associated_value {
             Some(AssociatedValue::MentionAci(a)) => a.parse::<Uuid>().ok(),
@@ -573,7 +583,7 @@ pub fn styled_body(dm: &DataMessage, names: &Names) -> (String, Vec<TextRange>) 
             _ => None,
         };
         if let (Some(u), Some(start)) = (uuid, r.start) {
-            mentions.insert(start, names.name(&u));
+            mentions.insert(start, (names.name(&u), u));
         }
     }
     let mut out = String::with_capacity(raw.len());
@@ -583,11 +593,11 @@ pub fn styled_body(dm: &DataMessage, names: &Names) -> (String, Vec<TextRange>) 
     for ch in raw.chars() {
         at.push((u16i, out.len()));
         match mentions.get(&u16i) {
-            Some(name) if ch == '\u{FFFC}' => {
+            Some((name, aci)) if ch == '\u{FFFC}' => {
                 let start = out.len();
                 out.push('@');
                 out.push_str(name);
-                ranges.push(TextRange { start, end: out.len(), kind: RangeKind::Mention });
+                ranges.push(TextRange { start, end: out.len(), kind: RangeKind::Mention, mention: Some(aci.to_string()) });
             }
             _ => out.push(ch),
         }
@@ -608,7 +618,7 @@ pub fn styled_body(dm: &DataMessage, names: &Names) -> (String, Vec<TextRange>) 
         let start = r.start.unwrap_or(0);
         let (a, b) = (byte_at(start), byte_at(start + r.length.unwrap_or(0)));
         if b > a {
-            ranges.push(TextRange { start: a, end: b, kind });
+            ranges.push(TextRange { start: a, end: b, kind, mention: None });
         }
     }
     (out, ranges)

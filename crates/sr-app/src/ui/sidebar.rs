@@ -105,6 +105,34 @@ fn width(side: El, s: &State) -> El {
     if s.one_column() { side.grow(1.0).min_w(0.0) } else { side.w(WIDTH) }
 }
 
+/// Signal's notices above the list: unlinked (a click offers a relink), the connection down
+/// (it reconnects by itself; the error on hover), or something under way (a history import).
+fn conn_banner(s: &State, k: &Kit) -> Option<El> {
+    use crate::ConnNote;
+    let note = s.conn_note()?;
+    let notice = |glyph: &'static rune::Icon, title: &str, line: &str| {
+        let ink = Color::BLACK.alpha(0.88);
+        row().key("conn-note").mx(12.0).mb(8.0).px(12.0).py(10.0).gap(10.0).radius(10.0).fill(rune::oklch(0.88, 0.16, 95.0)).items_start()
+            .child(icon(glyph, 20.0).color(ink))
+            .child(col().gap(2.0).grow(1.0).min_w(0.0)
+                .child(text(title.to_string()).font(k.ty.small_medium).color(ink))
+                .child(text(line.to_string()).font(k.ty.text_xsmall).color(ink.alpha(0.75)).wrap()))
+    };
+    Some(match note {
+        ConnNote::Unlinked => {
+            let line = tr!("点击将 sr 与你的手机重新关联，以便继续收发消息。", "Click to relink sr to your phone to continue messaging.");
+            notice(&icons::UNLINK, tr!("未连接", "Unlinked"), line)
+                .role("button").label(format!("{} {line}", tr!("未连接", "Unlinked"))).focusable(true)
+                .hover(rune::oklch(0.84, 0.16, 95.0))
+                .on_press(|s: &mut State| s.relink_ask = true)
+        }
+        ConnNote::Down(raw) => notice(&icons::OFFLINE, tr!("已断开连接", "Disconnected"), tr!("检查网络连接状态，sr 会自动重连。", "Check your network connection; sr reconnects by itself."))
+            .role("status").help(raw.to_string()),
+        ConnNote::Other(raw) => row().key("conn-note").mx(12.0).mb(8.0).px(12.0).py(8.0).radius(10.0).fill(k.c.layer_01).role("status")
+            .child(text(raw.to_string()).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0)),
+    })
+}
+
 /// Puts the list away (when there is a chat to show in its place or beside it).
 fn hide_button(s: &State, k: &Kit) -> El {
     if s.selected.is_none() {
@@ -120,8 +148,6 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
     if let Some(n) = &s.new_chat {
         return new_chat(s, n, k);
     }
-    // Like Signal: nothing next to the title while connected or starting; a warning while not.
-    let warning = s.conn_warning();
     let header = row().h(TITLEBAR).px(20.0).gap(8.0).center_y().window_drag();
     let header = if s.show_archived {
         header.pl(10.0)
@@ -133,10 +159,7 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         header.child(text(tr!("聊天", "Chats")).font(crate::ui::ts(17.0, 700.0)).color(k.c.text_base))
     };
     let header = header
-        .child(match warning {
-            Some(w) => text(w.to_string()).font(k.ty.text_xsmall).color(k.c.warning.fg).truncate().grow(1.0).min_w(0.0),
-            None => el().grow(1.0),
-        })
+        .child(el().grow(1.0))
         .child(hide_button(s, k))
         .child(
             el().key("compose").size(30.0, 30.0).radius(8.0).center().hover(k.c.hover).role("button").label(tr!("新聊天", "New chat")).help(tr!("新聊天 (⌘N)", "New chat (⌘N)")).focusable(true)
@@ -190,6 +213,9 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
         )
         .virtual_rows_version((s.search.text.clone(), s.threads.len(), s.contacts.len(), (s.pinned_keys(), s.folder), (s.hits.len(), s.hits.first().map(|h| h.ts), s.searching, s.search_in.clone()), (s.show_archived, s.threads.iter().filter(|t| s.is_archived(t)).count(), s.prefs.agent_on)));
     let mut side = width(col().key("sidebar"), s).h_full().fill(k.c.bg_base).child(header);
+    if let Some(note) = conn_banner(s, k) {
+        side = side.child(note);
+    }
     if let Some(key) = &s.search_in {
         // Signal's in-chat search: the chat it's limited to, which a click leaves.
         let title = s.threads.iter().find(|t| t.key == *key).map(|t| s.title_of(&t.key, &t.title)).unwrap_or_default();

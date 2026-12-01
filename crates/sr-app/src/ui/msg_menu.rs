@@ -81,7 +81,7 @@ fn acts(s: &State, m: &Msg) -> Vec<Act> {
     if !m.atts.is_empty() {
         v.extend([Act::Open, Act::Save]);
     }
-    if fresh(m) && m.atts.is_empty() && !m.body.is_empty() {
+    if s.can_edit(m) {
         v.push(Act::Edit);
     }
     if !m.deleted {

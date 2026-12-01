@@ -11,6 +11,8 @@ mod list_tests;
 #[cfg(test)]
 mod paste_tests;
 #[cfg(test)]
+mod edit_tests;
+#[cfg(test)]
 mod call_tests;
 #[cfg(test)]
 mod mem_tests;
@@ -276,6 +278,10 @@ pub struct State {
     /// Unlinking failed (the server couldn't be reached or refused): relinking on this Mac is
     /// offered, armed by a first click.
     pub unlink_failed: bool,
+    /// The server refused this device: the chat list says so, and a click offers a relink.
+    pub unlinked: bool,
+    /// Asking whether to relink now (from the list's notice).
+    pub relink_ask: bool,
     pub relink_here_armed: bool,
     pub focused: bool,
     /// Headless `--scene icon`: render the app icon only.
@@ -586,6 +592,8 @@ impl Default for State {
             unlink_armed: false,
             relink_armed: false,
             unlink_failed: false,
+            unlinked: false,
+            relink_ask: false,
             relink_here_armed: false,
             focused: true,
             icon_mode: false,
@@ -1031,10 +1039,28 @@ impl State {
     /// What shows beside the chat list's title: as in Signal, nothing while connected or still
     /// starting up; the status while something is wrong (disconnected, can't connect), or a
     /// first link's progress.
-    pub fn conn_warning(&self) -> Option<&str> {
+    /// What the chat list tells about the connection, as Signal's notices above it: unlinked,
+    /// the connection down, or something else under way (a history import). Nothing while
+    /// connected or starting.
+    pub fn conn_note(&self) -> Option<ConnNote<'_>> {
+        if self.unlinked {
+            return Some(ConnNote::Unlinked);
+        }
         let s = self.status.as_str();
         let fine = s.is_empty() || s == starting_status() || s.starts_with("在线") || s.starts_with("Online");
-        (!fine).then_some(s)
+        if fine {
+            return None;
+        }
+        let down = ["连接失败", "连接断开", "Couldn't connect", "Disconnected"].iter().any(|p| s.starts_with(p));
+        Some(if down { ConnNote::Down(s) } else { ConnNote::Other(s) })
+    }
+
+    /// From the list's notice: archive the store and relink on this Mac (the server has
+    /// already let this device go, so there's nothing to tell it).
+    pub fn relink_now(&mut self) {
+        self.relink_ask = false;
+        self.cmd(Cmd::RelinkHere);
+        self.status = tr!("正在重启…", "Restarting…").into();
     }
 
     pub fn one_column(&self) -> bool {
@@ -2308,6 +2334,10 @@ impl State {
     /// copied from the composer pastes back with its formatting; text from anywhere else
     /// pastes as words only (its colours, sizes and lists stay behind). `true` when taken.
     pub fn paste_into_composer(&mut self, content: &rune::ClipboardContent) -> bool {
+        // An edit changes words only (Signal hides attaching while editing).
+        if self.editing.is_some() && (!content.files().is_empty() || content.image().is_some()) {
+            return true;
+        }
         if !content.files().is_empty() {
             self.stage(content.files());
             return true;
@@ -3069,13 +3099,46 @@ impl State {
         self.notice = Some(trf!("已转发到「{}」", "Forwarded to “{}”", self.threads.iter().find(|t| t.key == thread).map(|t| self.title_of(&t.key, &t.title)).unwrap_or_default()));
     }
 
-    /// Edit our message: its text into the composer; the next send replaces it.
+    /// Edit our message: its words into the composer, with their formatting and mentions; the
+    /// next send replaces it. A draft waits until the edit is done.
     pub fn start_edit(&mut self, id: &str) {
         let Some(m) = self.msgs.iter().find(|m| m.id == id).cloned() else { return };
         self.replying = None;
-        self.composer = composer_edit(m.body.clone());
+        self.composer = composer_from(&m.body, &m.ranges);
+        self.composer.set_caret(self.composer.text.len());
         self.composer.focused = true;
         self.editing = Some(m);
+    }
+
+    /// The edit is done (sent or cancelled): the chat's draft, if any, comes back.
+    pub fn end_edit(&mut self) {
+        self.editing = None;
+        let draft = self.selected.as_ref().and_then(|k| self.drafts.get(k)).cloned().unwrap_or_default();
+        self.composer = composer_edit(draft);
+        self.composer.set_caret(self.composer.text.len());
+        self.composer.focused = true;
+    }
+
+    /// Signal's rule for editing: ours, sent, not deleted, with words, and within a day (in
+    /// Note to Self, any time). A message with pictures or files edits its words.
+    pub fn can_edit(&self, m: &Msg) -> bool {
+        let to_self = self.selected.as_ref().is_some_and(|k| self.threads.iter().any(|t| &t.key == k && t.is_self));
+        m.mine
+            && !m.deleted
+            && !m.notice
+            && !m.body.is_empty()
+            && !matches!(m.status, Status::Sending | Status::Failed(_))
+            && (to_self || model::now_millis().saturating_sub(m.ts) < 24 * 3600 * 1000)
+    }
+
+    /// ↑ in an empty composer: edit our last message that can be, as in Signal.
+    fn edit_last(&mut self) -> bool {
+        if !self.composer.text.is_empty() || self.composer.is_composing() || !self.staged.is_empty() || self.replying.is_some() || self.editing.is_some() {
+            return false;
+        }
+        let Some(id) = self.msgs.iter().rev().find(|m| self.can_edit(m)).map(|m| m.id.clone()) else { return false };
+        self.start_edit(&id);
+        true
     }
 
     pub fn delete_for_everyone(&mut self, id: &str) {
@@ -3358,7 +3421,10 @@ impl State {
             self.composer.set_marks(marks);
         }
         let Some(thread) = self.selected.clone() else { return };
-        self.stash_draft(&thread);
+        // An edit's words aren't the chat's draft (that one waits until the edit is done).
+        if self.editing.is_none() {
+            self.stash_draft(&thread);
+        }
         self.update_suggest();
         let now = std::time::Instant::now();
         self.last_keystroke = Some(now);
@@ -3615,6 +3681,10 @@ impl State {
         if self.suggest_key(key) {
             return true;
         }
+        let bare = !key.mods.cmd && !key.mods.shift && !key.mods.alt && !key.mods.ctrl;
+        if key.key == rune::Key::Up && bare && self.edit_last() {
+            return true;
+        }
         if !self.prefs.cmd_enter_sends || key.key != rune::Key::Enter {
             return false;
         }
@@ -3631,6 +3701,30 @@ impl State {
     pub fn send(&mut self) {
         let text = self.composer.text.trim_end().to_string();
         let Some(thread) = self.selected.clone() else { return };
+        if let Some(e) = self.editing.clone() {
+            // An edit (it can't empty the message): the bubble takes the new words at once; the
+            // edit goes out as Signal's EditMessage, with its styles and mentions.
+            if text.trim().is_empty() {
+                return;
+            }
+            let (styles, mentions) = composer_ranges(&self.composer, text.len());
+            let shown = shown_ranges(&styles, &mentions);
+            // Nothing changed: nothing to send (Signal greys Send out).
+            if text != e.body.trim_end() || !same_ranges(&shown, &e.ranges) {
+                let (wire, wire_ranges) = model::compose_body(&text, &styles, &mentions);
+                if let Some(m) = self.msgs.iter_mut().find(|m| m.id == e.id) {
+                    m.body = text.clone();
+                    m.ranges = shown;
+                    m.edited = true;
+                }
+                if let Some(t) = self.threads.iter_mut().find(|t| t.key == thread && t.last_ts == e.ts) {
+                    t.preview = text.lines().next().unwrap_or_default().to_string();
+                }
+                self.cmd(Cmd::Edit { thread, target: e.ts, text: wire, ranges: wire_ranges });
+            }
+            self.end_edit();
+            return;
+        }
         if text.trim().is_empty() && self.staged.is_empty() {
             return;
         }
@@ -3640,17 +3734,6 @@ impl State {
         if !self.staged.is_empty() {
             let files = std::mem::take(&mut self.staged);
             self.send_files(files);
-            return;
-        }
-        if let Some(e) = self.editing.take() {
-            // An edit: the bubble takes the new text at once; the edit goes out as an EditMessage.
-            if let Some(m) = self.msgs.iter_mut().find(|m| m.id == e.id) {
-                m.body = text.clone();
-                m.ranges.clear();
-                m.edited = true;
-            }
-            self.composer.clear();
-            self.cmd(Cmd::Edit { thread, target: e.ts, text });
             return;
         }
         self.next_local += 1;
@@ -3670,8 +3753,7 @@ impl State {
         // Styles and mentions: shown here as written, sent as Signal encodes them.
         let (styles, mentions) = composer_ranges(&self.composer, text.len());
         let (wire, wire_ranges) = model::compose_body(&text, &styles, &mentions);
-        let mut shown: Vec<model::TextRange> = styles.iter().map(|(s, e, k)| model::TextRange { start: *s, end: *e, kind: *k }).collect();
-        shown.extend(mentions.iter().map(|(s, e, _)| model::TextRange { start: *s, end: *e, kind: model::RangeKind::Mention }));
+        let shown = shown_ranges(&styles, &mentions);
         self.msgs.push(Msg {
             id: local_id.clone(),
             ts: model::now_millis(),
@@ -3940,7 +4022,18 @@ impl State {
                         return;
                     }
                 }
-                let error = error.map(|e| if lost { trf!("网络连接中断（{e}）", "The connection dropped ({e})") } else { e });
+                if error.as_deref().is_some_and(model::deauthorized) {
+                    self.unlinked = true;
+                }
+                let error = error.map(|e| {
+                    if model::deauthorized(&e) {
+                        tr!("这台 Mac 已不再关联，重新关联后才能发送", "This Mac is no longer linked; relink it to send").into()
+                    } else if lost {
+                        trf!("网络连接中断（{e}）", "The connection dropped ({e})")
+                    } else {
+                        e
+                    }
+                });
                 if let Some(e) = &error {
                     self.agent_send_result(&local_id, ts, Some(e));
                 }
@@ -4255,6 +4348,10 @@ impl State {
                 self.typing_indicators = typing;
             }
             Event::Status(s) => self.status = s,
+            Event::Deauthorized => {
+                self.unlinked = true;
+                self.status.clear();
+            }
             Event::Notice(n) => self.notice = Some(n),
         }
     }
@@ -4316,6 +4413,47 @@ fn composer_ranges(edit: &TextEdit, len: usize) -> (Vec<(usize, usize, model::Ra
     (styles, mentions)
 }
 
+/// A message's words back in the composer, as they were written: styles as the composer
+/// marks them (monospace and spoiler as their inks) and mentions as pills.
+pub fn composer_from(body: &str, ranges: &[model::TextRange]) -> TextEdit {
+    use model::RangeKind as K;
+    let mut edit = composer_edit(body);
+    let marks = ranges
+        .iter()
+        .filter(|r| r.start < r.end && r.end <= body.len() && body.is_char_boundary(r.start) && body.is_char_boundary(r.end))
+        .filter_map(|r| {
+            let mark = match r.kind {
+                K::Bold => rune::Mark::Bold,
+                K::Italic => rune::Mark::Italic,
+                K::Strike => rune::Mark::Strike,
+                K::Mono => rune::Mark::Color(MONO_INK.into()),
+                K::Spoiler => rune::Mark::Color(SPOILER_INK.into()),
+                K::Mention => rune::Mark::Pill(r.mention.clone()?),
+            };
+            Some(rune::MarkRange::new(r.start..r.end, mark))
+        })
+        .collect();
+    edit.set_marks(marks);
+    edit
+}
+
+/// The composer's styles and mentions as a message shows them.
+fn shown_ranges(styles: &[(usize, usize, model::RangeKind)], mentions: &[(usize, usize, String)]) -> Vec<model::TextRange> {
+    let mut shown: Vec<model::TextRange> = styles.iter().map(|(s, e, k)| model::TextRange { start: *s, end: *e, kind: *k, mention: None }).collect();
+    shown.extend(mentions.iter().map(|(s, e, aci)| model::TextRange { start: *s, end: *e, kind: model::RangeKind::Mention, mention: Some(aci.clone()) }));
+    shown
+}
+
+/// The same styles and mentions, in whatever order.
+fn same_ranges(a: &[model::TextRange], b: &[model::TextRange]) -> bool {
+    let key = |r: &model::TextRange| (r.start, r.end, format!("{:?}", r.kind), r.mention.clone());
+    let mut a: Vec<_> = a.iter().map(key).collect();
+    let mut b: Vec<_> = b.iter().map(key).collect();
+    a.sort();
+    b.sort();
+    a == b
+}
+
 /// The composer's text model: rich, with the marks Signal can send (⌘B, ⌘I, and the app's
 /// chords for strikethrough, monospace and spoiler), and pills for @mentions. No lists,
 /// headings or quotes: Signal can't send them.
@@ -4357,7 +4495,7 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_picker();
             return true;
         }
-        if std::mem::take(&mut s.mic_needed) || std::mem::take(&mut s.call_device_menu) || s.device_select.take().is_some() || std::mem::take(&mut s.agent_pick) {
+        if std::mem::take(&mut s.mic_needed) || std::mem::take(&mut s.call_device_menu) || s.device_select.take().is_some() || std::mem::take(&mut s.agent_pick) || std::mem::take(&mut s.relink_ask) {
             return true;
         }
         if s.chat_menu.take().is_some() || s.confirm_block.take().is_some() || s.msg_menu.take().is_some() || s.member_card.take().is_some() || s.confirm_delete_msg.take().is_some() || s.selecting.take().is_some() || s.info.take().is_some() || s.confirm_delete_chat.take().is_some() {
@@ -4975,6 +5113,15 @@ fn open_bytes(key: &str, name: Option<&str>, mime: &str, bytes: &[u8]) {
 }
 
 /// The status before the backend's first word (shown in Settings, not as a warning).
+/// What the chat list says about the connection (see `State::conn_note`).
+#[derive(Debug, PartialEq)]
+pub enum ConnNote<'a> {
+    Unlinked,
+    /// Down, retrying by itself: the status, with its error.
+    Down(&'a str),
+    Other(&'a str),
+}
+
 pub fn starting_status() -> &'static str {
     tr!("启动中…", "Starting…")
 }
@@ -5090,6 +5237,26 @@ fn main() {
                 s.call_devices = Some(Ok(demo_devices()));
                 if std::env::var("SR_X").as_deref() == Ok("open") {
                     s.device_select = Some("mic");
+                }
+            }),
+            ("editing", |s| {
+                // Our last message that can be edited, back in the composer (as ↑ does).
+                demo(s);
+                s.drafts.insert(s.selected.clone().unwrap_or_default(), s.composer.text.clone());
+                if let Some(id) = s.msgs.iter().rev().find(|m| s.can_edit(m)).map(|m| m.id.clone()) {
+                    s.start_edit(&id);
+                }
+            }),
+            ("unlinked", |s| {
+                // The server refused this device: the notice above the list (SR_X=ask: its
+                // relink question; SR_X=down: the connection down instead).
+                demo(s);
+                match std::env::var("SR_X").as_deref() {
+                    Ok("down") => s.status = "连接失败：libsignal-service error: Websocket error: connection reset，4s 后重试".into(),
+                    x => {
+                        s.unlinked = true;
+                        s.relink_ask = x == Ok("ask");
+                    }
                 }
             }),
             ("settings-ai", |s| {
@@ -5445,7 +5612,7 @@ fn main() {
                     use model::{RangeKind as K, TextRange as R};
                     let body = "@Alice 周六 粗体 斜体 代码 剧透内容".to_string();
                     let at = |w: &str| { let i = body.find(w).unwrap(); (i, i + w.len()) };
-                    let r = |w: &str, kind| { let (start, end) = at(w); R { start, end, kind } };
+                    let r = |w: &str, kind| { let (start, end) = at(w); R { start, end, kind, mention: None } };
                     let ranges = vec![r("@Alice", K::Mention), r("粗体", K::Bold), r("斜体", K::Italic), r("代码", K::Mono), r("剧透内容", K::Spoiler)];
                     s.msgs.push(Msg { id: "f1".into(), ts: now - 1400, sender: "Bob".into(), sender_aci: "b".into(), mine: false, body: body.clone(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Received, expire_secs: 0, notice: false, ranges, edited: true, deleted: false, extra: model::Extra::None });
                     s.msgs.push(Msg { id: "d1".into(), ts: now - 1300, sender: "我".into(), sender_aci: "me".into(), mine: true, body: model::deleted_text().into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Read, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: true, extra: model::Extra::None });

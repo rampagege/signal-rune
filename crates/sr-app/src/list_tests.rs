@@ -33,17 +33,38 @@ fn no_chat_open_shows_the_list() {
     assert!(!s.list_shown(), "put away beside an open chat");
 }
 
-/// Starting up and connected: nothing beside the title. Trouble: the status, as a warning.
+/// Starting up and connected: no notice. The connection down, something under way, or
+/// unlinked (over everything else): each its own.
 #[test]
-fn only_trouble_shows_beside_the_title() {
+fn only_trouble_gets_a_notice() {
     let mut s = State::default();
-    assert_eq!(s.conn_warning(), None, "starting up");
+    assert_eq!(s.conn_note(), None, "starting up");
     for fine in ["在线", "在线 · 已同步", "Online", "Online · synced", ""] {
         s.status = fine.into();
-        assert_eq!(s.conn_warning(), None, "{fine}");
+        assert_eq!(s.conn_note(), None, "{fine}");
     }
     s.status = "连接断开，正在重连…".into();
-    assert_eq!(s.conn_warning(), Some("连接断开，正在重连…"));
+    assert_eq!(s.conn_note(), Some(ConnNote::Down("连接断开，正在重连…")));
+    s.status = "Couldn't connect: x; retrying in 4s".into();
+    assert!(matches!(s.conn_note(), Some(ConnNote::Down(_))));
+    s.status = "已导入 120 条历史消息（3 个会话）".into();
+    assert!(matches!(s.conn_note(), Some(ConnNote::Other(_))));
+    s.unlinked = true;
+    assert_eq!(s.conn_note(), Some(ConnNote::Unlinked));
+}
+
+/// Only the server refusing this device's own socket means unlinked; a dropped connection,
+/// or a group's 403, doesn't.
+#[test]
+fn unlinked_is_the_sockets_refusal() {
+    use crate::model::{connection_lost, deauthorized};
+    let refused = "libsignal-service error: Websocket error: websocket upgrade failed (unexpected status code: 403 Forbidden)";
+    assert!(deauthorized(refused));
+    assert!(deauthorized(&refused.replace("403 Forbidden", "401 Unauthorized")));
+    assert!(!deauthorized("libsignal-service error: Websocket error: websocket upgrade failed (connection reset)"));
+    assert!(!deauthorized("Unexpected response: HTTP 403: group"));
+    assert!(!deauthorized("Authorization failed"));
+    assert!(connection_lost(refused), "it reads as a websocket error, so the retry check has to ask this first");
 }
 
 /// Tests (and headless runs) never reach the person's files: what sits beside the store is

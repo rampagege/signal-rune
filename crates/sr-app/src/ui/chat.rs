@@ -1224,7 +1224,8 @@ fn composer(s: &State, k: &Kit) -> El {
     let pill = row().grow(1.0).min_w(0.0).px(14.0).py(6.0).radius(18.0).fill(k.c.bg_button_neutral).center_y().child(field);
     let emoji = round_button(k, &icons::SMILE, tr!("表情", "Emoji"), s.emoji_open).key(super::picker::ANCHOR).on_press(|s: &mut State| s.toggle_picker());
     let attach = round_button(k, &icons::PLUS, tr!("发送附件", "Attach"), false).on_press_tx(|_: &mut State, tx: &mut Tx| choose_files(tx));
-    let mut bar = row().px(12.0).py(12.0).gap(8.0).center_y().child(emoji).child(pill).child(attach);
+    // Editing changes words only: no attaching then, as in Signal.
+    let mut bar = row().px(12.0).py(12.0).gap(8.0).center_y().child(emoji).child(pill).children(s.editing.is_none().then_some(attach));
     if !s.composer.text.trim().is_empty() || !s.staged.is_empty() {
         bar = bar.child(send_button(|s: &mut State| s.send()));
     } else if s.editing.is_none() {
@@ -1270,10 +1271,7 @@ fn composer(s: &State, k: &Kit) -> El {
                     .child(text(tr!("编辑消息", "Editing message")).font(k.ty.small_medium).color(k.c.text_base))
                     .child(text(e.body.clone()).font(k.ty.small).color(k.c.text_muted).truncate()))
                 .child(el().size(24.0, 24.0).radius(12.0).center().hover(k.c.hover).role("button").label(tr!("取消编辑", "Cancel editing")).focusable(true)
-                    .on_press(|s: &mut State| {
-                        s.editing = None;
-                        s.composer.clear();
-                    })
+                    .on_press(|s: &mut State| s.end_edit())
                     .child(text("✕").font(k.ty.small).color(k.c.text_muted))),
         );
     }
