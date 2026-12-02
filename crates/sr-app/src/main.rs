@@ -4948,14 +4948,15 @@ fn on_focus(s: &mut State, focused: bool, tx: &mut Tx) {
     }
 }
 
-/// The README's picture (`readme` scene): the hiking group with what sr shows today, a shared
-/// photo with reactions, a voice note, a sticker; the list with a video call's line.
-/// Sample words in English in either language; the app's own words follow it.
+/// The README's picture (`readme` scene): back to the hiking group after a while, its unread
+/// messages summed up by AI above them, a voice note in words, the chat looked after by Claude
+/// Code (which has a reply waiting in the Agent chat), a shared photo with reactions; the list
+/// with a video call's line. Sample words in English in either language; the app's own words
+/// (and the summary, which follows the app's language) follow it.
 fn demo_readme(s: &mut State) {
     demo(s);
     s.replying = None;
     s.composer = composer_edit("");
-    s.members.insert("g:1".into(), ["aci-A1", "aci-A2", "aci-Alice Wang", "aci-Bob", "aci-Carol", "me"].iter().map(|aci| (aci.to_string(), aci.to_string())).collect());
     let now = model::now_millis();
     let min = 60_000;
     let row = |key: &str, title: &str, members: Option<u32>, ago: u64, preview: &str, mine: bool, status: Status, unread: u32| ThreadRow {
@@ -4976,7 +4977,7 @@ fn demo_readme(s: &mut State) {
         left: false,
     };
     s.threads = vec![
-        row("g:1", "Weekend Hikers", Some(6), min, "See you at 8 at the north gate 👋", true, Status::Read, 0),
+        row("g:1", "Weekend Hikers", Some(6), 3 * min, "Carol: What time do we meet on Saturday?", false, Status::Received, 0),
         row("c:a", "Alice Wang", None, 12 * min, "Bringing the trail map 🧭", false, Status::Received, 2),
         row("c:b", "Bob", None, 48 * min, tr!("拨出视频通话", "Outgoing video call"), false, Status::Received, 0),
         row("c:me", tr!("备忘录", "Note to Self"), None, 95 * min, "Packing list: water, headlamp, snacks", true, Status::Read, 0),
@@ -4984,6 +4985,10 @@ fn demo_readme(s: &mut State) {
         row("c:c", "Carol Diaz", None, 26 * 60 * min, "Thanks for the photos!", false, Status::Received, 0),
     ];
     s.selected = Some("g:1".into());
+    // Looked after by Claude Code, which has a reply waiting (the Agent chat, first in the list).
+    s.prefs.agent_on = true;
+    s.prefs.tended.insert("g:1".into(), tend::Tend { on: true, engine: tend::Engine::ClaudeCode, note: "Answer questions about Saturday's hike (time, place, what to bring). If unsure, don't reply; tell me.".into(), auto_send: false, tier: tend::Tier::Affordable, trigger: tend::Trigger::Mentioned, gap_min: 0 });
+    demo_agent(s);
     let msg = |id: &str, ago: u64, sender: &str, body: &str, status: Status| {
         let mine = sender == "me";
         Msg {
@@ -5007,40 +5012,42 @@ fn demo_readme(s: &mut State) {
         }
     };
     s.disk = cache::Cache::scratch();
-    let put = |s: &State, key: &str, bytes: &[u8]| {
-        if let Some(disk) = &s.disk {
-            disk.put(key, bytes);
-        }
-    };
-    let att = |key: &str, file: &str, size: usize, dims: (u32, u32), kind: model::AttKind| {
+    let att = |key: &str, file: &str, size: usize, dims: Option<(u32, u32)>, kind: model::AttKind| {
         let mut a = Att::from_path(std::path::Path::new(file), size);
         a.key = key.into();
         a.local = None;
-        a.dims = Some(dims);
+        a.dims = dims;
         a.pointer = Some(Default::default());
         a.kind = kind;
         a
     };
     let react = |emoji: &str, who: &str| model::Reaction { emoji: emoji.into(), reactor_aci: format!("aci-{who}"), reactor: who.into() };
 
-    let photo_png = demo_art::sunrise(640, 400);
-    put(s, "readme-photo", &photo_png);
-    let mut photo = msg("r1", 70 * min, "Bob", "Last year's view from the top. Worth the early start 🏔️", Status::Received);
-    photo.atts = vec![att("readme-photo", "/demo/summit.png", photo_png.len(), (640, 400), model::AttKind::Image)];
-    photo.reactions = vec![react("❤️", "Alice Wang"), react("❤️", "Carol"), react("🔥", "me")];
+    let photo_png = demo_art::sunrise(640, 330);
+    if let Some(disk) = &s.disk {
+        disk.put("readme-photo", &photo_png);
+    }
+    let mut photo = msg("r1", 40 * min, "Bob", "Last year's view from the top 🏔️", Status::Received);
+    photo.atts = vec![att("readme-photo", "/demo/summit.png", photo_png.len(), Some((640, 330)), model::AttKind::Image)];
+    photo.reactions = vec![react("❤️", "Alice Wang"), react("❤️", "Carol"), react("🔥", "Carol")];
 
-    let mut voice = msg("r3", 9 * min, "me", "", Status::Read);
-    voice.atts = vec![att("readme-voice", "/demo/voice.m4a", 48_000, (0, 0), model::AttKind::Voice)];
-    voice.atts[0].dims = None;
+    let mut voice = msg("r2", 20 * min, "Alice Wang", "", Status::Received);
+    voice.atts = vec![att("readme-voice", "/demo/voice.m4a", 48_000, None, model::AttKind::Voice)];
     s.voice.insert("readme-voice".into(), voice::VoiceInfo { bars: demo_art::voice_bars(voice::BARS), duration: 14.0 });
+    s.ai.texts.insert("readme-voice".into(), "I'm running ten minutes late. Start without me and I'll catch up at the first viewpoint.".into());
 
-    let sticker_png = demo_art::summit_sticker(320);
-    put(s, "readme-sticker", &sticker_png);
-    let mut sticker = msg("r4", 4 * min, "Carol", "", Status::Received);
-    sticker.atts = vec![att("readme-sticker", "/demo/summit-sticker.png", sticker_png.len(), (320, 320), model::AttKind::Sticker)];
+    let question = msg("r3", 3 * min, "Carol", "What time do we meet on Saturday?", Status::Received);
+    s.msgs = vec![photo, voice, question];
 
-    let last = msg("r5", min, "me", "See you at 8 at the north gate 👋", Status::Read);
-    s.msgs = vec![photo, voice, sticker, last];
+    // Away a while: the three are unread, summed up above them.
+    s.unread_from = Some(("r1".into(), 3));
+    s.scroll_to_unread = true;
+    let points = vec![
+        ai::Point { text: tr!("Bob 分享了去年在山顶拍的日出。", "Bob shared last year's sunrise from the top.").into(), msg: Some("r1".into()) },
+        ai::Point { text: tr!("Alice 会晚十分钟，在第一个观景台追上。", "Alice is ten minutes late and will catch up at the first viewpoint.").into(), msg: Some("r2".into()) },
+        ai::Point { text: tr!("Carol 问周六几点集合。", "Carol asks what time you meet on Saturday.").into(), msg: Some("r3".into()) },
+    ];
+    s.ai.summary = Some(ai::Summary { thread: "g:1".into(), state: ai::SummaryState::Done(points), by: tr!("本机", "This Mac").into(), open: true });
 }
 
 /// Fictional data for headless layout checks.

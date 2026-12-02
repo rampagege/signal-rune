@@ -1,5 +1,5 @@
 //! Pictures for the README scene, drawn here (nobody's photo, nothing downloaded): a mountain
-//! sunrise for a shared photo, and a round "summit" sticker.
+//! sunrise for a shared photo, and a voice note's bars.
 
 use image::{Rgba, RgbaImage};
 
@@ -85,66 +85,6 @@ pub fn sunrise(w: u32, h: u32) -> Vec<u8> {
             }
         }
         *px = Rgba([(c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8, 255]);
-    }
-    png(&img)
-}
-
-/// Inside the triangle `a b c` (either winding).
-fn in_triangle(p: (f32, f32), a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> bool {
-    let side = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
-    let (d1, d2, d3) = (side(a, b, p), side(b, c, p), side(c, a, p));
-    !((d1 < 0.0 || d2 < 0.0 || d3 < 0.0) && (d1 > 0.0 || d2 > 0.0 || d3 > 0.0))
-}
-
-/// One point of the sticker, in 0..1 units: its colour and cover, or nothing.
-fn sticker_at(u: f32, v: f32) -> Option<(Rgb, f32)> {
-    let d = ((u - 0.5).powi(2) + (v - 0.5).powi(2)).sqrt();
-    if d > 0.47 {
-        // A soft shadow under the white edge.
-        let s = ((u - 0.5).powi(2) + (v - 0.515).powi(2)).sqrt();
-        let a = (1.0 - smooth(0.455, 0.49, s)) * 0.35;
-        return (a > 0.0).then_some((hex(0x000000), a));
-    }
-    if d > 0.425 {
-        return Some(([1.0, 1.0, 1.0], 1.0));
-    }
-    let mut c = mix(hex(0x8fd0ff), hex(0xffe0b5), smooth(0.1, 0.75, v));
-    let sd = ((u - 0.66).powi(2) + (v - 0.36).powi(2)).sqrt();
-    if sd < 0.085 {
-        c = hex(0xffc93c);
-    }
-    let back = ((0.14, 0.80), (0.44, 0.34), (0.78, 0.80));
-    if in_triangle((u, v), back.0, back.1, back.2) {
-        c = if v < 0.46 { hex(0xf7f9ff) } else { hex(0x3f8f7f) };
-    }
-    let front = ((0.38, 0.84), (0.64, 0.47), (0.96, 0.84));
-    if in_triangle((u, v), front.0, front.1, front.2) {
-        c = if v < 0.555 { hex(0xffffff) } else { hex(0x2b6e62) };
-    }
-    if v > 0.76 {
-        c = hex(0x67b86a);
-    }
-    Some((c, 1.0))
-}
-
-/// A round sticker: two snowy peaks and the sun, white-edged, on a clear ground, as a PNG.
-pub fn summit_sticker(size: u32) -> Vec<u8> {
-    let f = size as f32;
-    let mut img = RgbaImage::new(size, size);
-    for (x, y, px) in img.enumerate_pixels_mut() {
-        // Four samples a pixel: smooth edges.
-        let (mut rgb, mut cover) = ([0.0f32; 3], 0.0f32);
-        for (dx, dy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
-            if let Some((c, a)) = sticker_at((x as f32 + dx) / f, (y as f32 + dy) / f) {
-                for i in 0..3 {
-                    rgb[i] += c[i] * a;
-                }
-                cover += a;
-            }
-        }
-        if cover > 0.0 {
-            *px = Rgba([(rgb[0] / cover * 255.0) as u8, (rgb[1] / cover * 255.0) as u8, (rgb[2] / cover * 255.0) as u8, (cover / 4.0 * 255.0) as u8]);
-        }
     }
     png(&img)
 }
