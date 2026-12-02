@@ -140,6 +140,8 @@ pub struct Att {
     /// Where to download it from; `None` for a local file we're sending.
     pub pointer: Option<AttachmentPointer>,
     pub local: Option<std::path::PathBuf>,
+    /// A sticker's pack and place in it (a click opens the pack, as in Signal).
+    pub sticker: Option<StickerRef>,
 }
 
 impl Att {
@@ -198,6 +200,7 @@ impl Att {
             },
             pointer: Some(p.clone()),
             local: None,
+            sticker: None,
         }
     }
 
@@ -221,15 +224,16 @@ impl Att {
             dims: None,
             pointer: None,
             local: Some(path.to_path_buf()),
+            sticker: None,
         }
     }
 }
 
-fn atts_of(dm: &DataMessage) -> Vec<Att> {
+pub fn atts_of(dm: &DataMessage) -> Vec<Att> {
     // A long message's full text rides as a text attachment; presage puts it in the body.
     let mut out: Vec<Att> = dm.attachments.iter().filter(|p| p.content_type() != "text/x-signal-plain").map(|p| Att::from_pointer(p, false)).collect();
     if let Some(p) = dm.sticker.as_ref().and_then(|s| s.data.as_ref()) {
-        out.push(Att::from_pointer(p, true));
+        out.push(Att { sticker: sticker_of(dm), ..Att::from_pointer(p, true) });
     }
     out
 }
@@ -1283,8 +1287,16 @@ impl StickerRef {
 pub struct PackView {
     pub id: String,
     pub title: String,
+    pub author: String,
     pub cover: Option<StickerRef>,
     pub stickers: Vec<StickerRef>,
+    /// In the account's installed packs (the picker's shelf, here and on the phone).
+    pub installed: bool,
+}
+
+/// A pack's link, as Signal's "链接" copies it (hex id and key).
+pub fn sticker_link(pack_id: &str, pack_key: &str) -> String {
+    format!("https://signal.art/addstickers#pack_id={pack_id}&pack_key={pack_key}")
 }
 
 /// The sticker in a message, if any (pack, key, id, emoji).

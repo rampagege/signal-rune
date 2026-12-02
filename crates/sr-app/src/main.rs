@@ -13,6 +13,8 @@ mod paste_tests;
 #[cfg(test)]
 mod edit_tests;
 #[cfg(test)]
+mod sticker_tests;
+#[cfg(test)]
 mod call_tests;
 #[cfg(test)]
 mod mem_tests;
@@ -38,6 +40,21 @@ use model::{Att, ContactRow, Msg, Status, ThreadRow};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use rune::{App, AppSpec, TextEdit, Titlebar, Tx, Waker};
+
+/// A sticker pack opened from a sticker in a chat (Signal's "表情包" preview): which pack,
+/// and the pack once it's here (`failed` when it couldn't be had).
+pub struct PackPreview {
+    pub id: String,
+    pub key: String,
+    pub pack: Option<model::PackView>,
+    pub failed: bool,
+    /// Its link was copied (the button says so).
+    pub copied: bool,
+    /// "移除" was pressed: asking first, as Signal does.
+    pub confirm_remove: bool,
+    /// Being installed or removed (the backend answers with `Event::PackInstalled`).
+    pub busy: bool,
+}
 
 /// The in-app photo viewer: which image, turned how many quarter turns clockwise, and the
 /// turned copy of its pixels (zoom fits the turned shape).
@@ -282,6 +299,8 @@ pub struct State {
     pub unlinked: bool,
     /// Asking whether to relink now (from the list's notice).
     pub relink_ask: bool,
+    /// The sticker pack a sticker in a chat opened.
+    pub sticker_pack: Option<PackPreview>,
     pub relink_here_armed: bool,
     pub focused: bool,
     /// Headless `--scene icon`: render the app icon only.
@@ -594,6 +613,7 @@ impl Default for State {
             unlink_failed: false,
             unlinked: false,
             relink_ask: false,
+            sticker_pack: None,
             relink_here_armed: false,
             focused: true,
             icon_mode: false,
@@ -1469,12 +1489,14 @@ impl State {
         !self.mounted.borrow().is_empty()
     }
 
-    /// The picker closed: its decoded stickers go (their bytes stay, to decode again).
+    /// The picker (or a pack's preview) closed: its decoded stickers go (their bytes stay, to
+    /// decode again). A sticker the chat shows (one just sent from the picker has the
+    /// picker's key) stays.
     fn release_picker(&mut self) {
-        if self.stickers_decoded && !self.emoji_open {
+        if self.stickers_decoded && !self.emoji_open && self.sticker_pack.is_none() {
             self.stickers_decoded = false;
-            let stickers = &self.sticker_bytes;
-            self.images.retain(|k, _| !stickers.contains_key(k.strip_prefix("big:").unwrap_or(k)));
+            let (stickers, shown) = (&self.sticker_bytes, &self.visible);
+            self.images.retain(|k, _| shown.contains(k) || !stickers.contains_key(k.strip_prefix("big:").unwrap_or(k)));
         }
     }
 
@@ -2704,7 +2726,7 @@ impl State {
         self.sticker_recent.retain(|x| *x != st);
         self.sticker_recent.insert(0, st.clone());
         self.sticker_recent.truncate(16);
-        let att = Att { key: st.key(), kind: model::AttKind::Sticker, mime: "image/webp".into(), name: None, size: 0, dims: None, pointer: None, local: None };
+        let att = Att { key: st.key(), kind: model::AttKind::Sticker, mime: "image/webp".into(), name: None, size: 0, dims: None, pointer: None, local: None, sticker: Some(st.clone()) };
         self.next_local += 1;
         let local_id = format!("local-{}", self.next_local);
         let msg = Msg { id: local_id.clone(), ts: model::now_millis(), sender: tr!("我", "Me").into(), sender_aci: self.account.aci.clone(), mine: true, body: String::new(), atts: vec![att], quote: None, preview: None, reactions: Vec::new(), status: Status::Sending, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None };
@@ -2719,6 +2741,27 @@ impl State {
             self.threads.insert(0, row);
         }
         self.send_out(thread, local_id, Outgoing::Sticker(st));
+    }
+
+    /// A sticker in a chat was clicked: its pack, as Signal shows it (from the picker's
+    /// packs at once when it's there; the backend brings it and its images either way).
+    pub fn open_sticker_pack(&mut self, st: &model::StickerRef) {
+        let pack = self.sticker_packs.iter().find(|p| p.id == st.pack_id).cloned();
+        self.sticker_pack = Some(PackPreview { id: st.pack_id.clone(), key: st.pack_key.clone(), pack, failed: false, copied: false, confirm_remove: false, busy: false });
+        let held: Vec<String> = self.sticker_bytes.keys().filter(|k| k.starts_with(&format!("stk:{}:", st.pack_id))).cloned().collect();
+        self.cmd(Cmd::StickerPack { id: st.pack_id.clone(), key: st.pack_key.clone(), held });
+    }
+
+    /// The open pack's "添加表情" (`true`) or its confirmed "移除": here and on the phone.
+    pub fn install_pack(&mut self, install: bool) {
+        let Some(pv) = self.sticker_pack.as_mut() else { return };
+        pv.confirm_remove = false;
+        if pv.busy || pv.pack.as_ref().is_none_or(|p| p.installed == install) {
+            return;
+        }
+        pv.busy = true;
+        let (id, key) = (pv.id.clone(), pv.key.clone());
+        self.cmd(Cmd::InstallPack { id, key, install });
     }
 
     /// Files picked from "+": send them, with the composer text as the message body.
@@ -4321,6 +4364,38 @@ impl State {
                 let steps = self.calls.relays(servers);
                 self.call_do(steps);
             }
+            Event::StickerPack { id, pack } => {
+                if let Some(p) = self.sticker_pack.as_mut().filter(|p| p.id == id) {
+                    p.failed = pack.is_none() && p.pack.is_none();
+                    if pack.is_some() {
+                        p.pack = pack;
+                    }
+                }
+            }
+            Event::PackInstalled { id, install, ok } => {
+                let mut shown = None;
+                if let Some(pv) = self.sticker_pack.as_mut().filter(|p| p.id == id) {
+                    pv.busy = false;
+                    if let Some(p) = pv.pack.as_mut().filter(|_| ok) {
+                        p.installed = install;
+                        shown = Some(p.clone());
+                    }
+                }
+                if !ok {
+                    self.notice = Some(if install { tr!("无法安装表情包", "Sticker pack could not be installed") } else { tr!("无法移除表情包", "Sticker pack could not be removed") }.into());
+                    return;
+                }
+                // The picker's shelf: installed packs first, then ones met in chats.
+                let pack = match self.sticker_packs.iter().position(|p| p.id == id) {
+                    Some(i) => Some(self.sticker_packs.remove(i)),
+                    None => shown.filter(|_| install),
+                };
+                if let Some(mut pack) = pack {
+                    pack.installed = install;
+                    let at = self.sticker_packs.iter().take_while(|p| p.installed).count();
+                    self.sticker_packs.insert(at, pack);
+                }
+            }
             Event::StickerImage { key, bytes } => {
                 // Kept as it came; the picker decodes the ones it shows (`mount_images`).
                 self.undecodable.remove(&key);
@@ -4495,7 +4570,7 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_picker();
             return true;
         }
-        if std::mem::take(&mut s.mic_needed) || std::mem::take(&mut s.call_device_menu) || s.device_select.take().is_some() || std::mem::take(&mut s.agent_pick) || std::mem::take(&mut s.relink_ask) {
+        if std::mem::take(&mut s.mic_needed) || std::mem::take(&mut s.call_device_menu) || s.device_select.take().is_some() || std::mem::take(&mut s.agent_pick) || std::mem::take(&mut s.relink_ask) || s.sticker_pack.as_mut().is_some_and(|p| std::mem::take(&mut p.confirm_remove)) || s.sticker_pack.take().is_some() {
             return true;
         }
         if s.chat_menu.take().is_some() || s.confirm_block.take().is_some() || s.msg_menu.take().is_some() || s.member_card.take().is_some() || s.confirm_delete_msg.take().is_some() || s.selecting.take().is_some() || s.info.take().is_some() || s.confirm_delete_chat.take().is_some() {
@@ -5373,8 +5448,37 @@ fn main() {
                 s.emoji_open = true;
                 s.picker_tab = PickerTab::Sticker;
                 let st = |id| model::StickerRef { pack_id: "demo".into(), pack_key: String::new(), id, emoji: String::new() };
-                s.sticker_packs = vec![model::PackView { id: "demo".into(), title: "示例贴纸".into(), cover: None, stickers: (0..8).map(st).collect() }];
+                s.sticker_packs = vec![model::PackView { id: "demo".into(), title: "示例贴纸".into(), author: String::new(), cover: None, stickers: (0..8).map(st).collect(), installed: true }];
                 s.sticker_preview = Some(st(2));
+            }),
+            // A sticker's pack, opened from the chat (SR_X=loading or failed for those states).
+            ("sticker-pack", |s| {
+                demo(s);
+                s.replying = None;
+                let st = |id| model::StickerRef { pack_id: "demo".into(), pack_key: "00".into(), id, emoji: if id % 3 == 0 { String::new() } else { "🙂".into() } };
+                let x = std::env::var("SR_X").ok();
+                let n = if x.as_deref() == Some("long") { 38 } else { 13 };
+                let pack = model::PackView { id: "demo".into(), title: "Sample Stickers".into(), author: "Demo Studio".into(), cover: Some(st(0)), stickers: (0..n).map(st).collect(), installed: x.as_deref() != Some("met") };
+                // Round faces in a few colours; the last two still on their way.
+                for i in 0..n - 2 {
+                    let hue = [(240, 180, 60), (90, 170, 230), (230, 110, 140), (120, 200, 120)][i as usize % 4];
+                    let img = image::RgbaImage::from_fn(160, 160, |x, y| {
+                        let (dx, dy) = (x as f32 - 80.0, y as f32 - 80.0);
+                        if dx * dx + dy * dy < 70.0 * 70.0 { image::Rgba([hue.0, hue.1, hue.2, 255]) } else { image::Rgba([0, 0, 0, 0]) }
+                    });
+                    let mut out = std::io::Cursor::new(Vec::new());
+                    let _ = img.write_to(&mut out, image::ImageFormat::Png);
+                    s.sticker_bytes.insert(st(i).key(), out.into_inner().into());
+                }
+                s.sticker_pack = Some(PackPreview {
+                    id: "demo".into(),
+                    key: "00".into(),
+                    pack: if matches!(x.as_deref(), Some("loading" | "failed")) { None } else { Some(pack) },
+                    failed: x.as_deref() == Some("failed"),
+                    copied: false,
+                    confirm_remove: x.as_deref() == Some("confirm"),
+                    busy: false,
+                });
             }),
             ("self", |s| {
                 demo(s);

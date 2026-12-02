@@ -79,6 +79,12 @@ pub enum Cmd {
     SetPrivacy { read_receipts: bool, typing: bool },
     /// Fill the sticker picker: installed packs and packs met in chats.
     LoadStickers,
+    /// One pack for its preview (a sticker in a chat was clicked): answered with
+    /// `Event::StickerPack`, then its stickers' images not in `held`.
+    StickerPack { id: String, key: String, held: Vec<String> },
+    /// Install a pack (`true`) or remove it, here and, by a sync message, on the account's
+    /// other devices (as Signal's "添加表情" and "移除" do); answered by `Event::PackInstalled`.
+    InstallPack { id: String, key: String, install: bool },
     /// A conversation's details page; answered with `Event::Details`.
     Details(String),
     /// Send a data message to a chat as it is (a vote, a poll's end, a pin); `what` names it in
@@ -209,6 +215,11 @@ pub enum Event {
     Stickers { recent: Vec<model::StickerRef>, packs: Vec<model::PackView> },
     /// One sticker's image for the picker (key from `StickerRef::key`).
     StickerImage { key: String, bytes: Vec<u8> },
+    /// A pack asked for with `Cmd::StickerPack`; `None` when it couldn't be had.
+    StickerPack { id: String, pack: Option<model::PackView> },
+    /// `Cmd::InstallPack` done: the pack is now installed or not; `ok` false when it failed
+    /// (nothing changed).
+    PackInstalled { id: String, install: bool, ok: bool },
     /// Someone's safety number changed: the line for their chat (shown now if it is open).
     KeyChanged { thread: String, msg: Msg },
     /// Call signaling from `from` (an ACI), `age_ms` old, with the two accounts' identity
@@ -883,6 +894,23 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
             Cmd::LoadStickers => {
                 let keys: Vec<String> = threads(&manager, &names).await.into_iter().map(|t| t.key).collect();
                 tokio::task::spawn_local(load_stickers(manager.clone(), keys, names.clone(), out.clone(), cache.clone()));
+            }
+            Cmd::StickerPack { id, key, held } => {
+                tokio::task::spawn_local(open_pack(manager.clone(), id, key, held, out.clone(), cache.clone()));
+            }
+            Cmd::InstallPack { id, key, install } => {
+                let (mut m, o) = (manager.clone(), out.clone());
+                tokio::task::spawn_local(async move {
+                    let result = match (hex::decode(&id), hex::decode(&key)) {
+                        (Ok(raw_id), Ok(raw_key)) if install => m.install_sticker_pack(&raw_id, &raw_key).await.map_err(|e| e.to_string()),
+                        (Ok(raw_id), Ok(raw_key)) => m.remove_sticker_pack(&raw_id, &raw_key).await.map_err(|e| e.to_string()),
+                        _ => Err("bad pack id or key".to_string()),
+                    };
+                    if let Err(e) = &result {
+                        crate::prefs::diag(&format!("sticker pack: {} failed: {e}", if install { "install" } else { "remove" }));
+                    }
+                    o.send(Event::PackInstalled { id, install, ok: result.is_ok() });
+                });
             }
             Cmd::SendSticker { thread, local_id, sticker, ts } => {
                 let ts = ts.unwrap_or_else(model::now_millis);
@@ -1912,8 +1940,8 @@ async fn find_messages(manager: &Manager<SqliteStore, Registered>, names: &Names
 }
 
 /// Installed packs come with their images; packs only met in chats (most recent first, up to a
-/// limit) are fetched from the sticker CDN and kept in the encrypted cache. Nothing is installed:
-/// installing would also install on the phone.
+/// limit) are fetched from the sticker CDN and kept in the encrypted cache. Nothing is installed
+/// here unasked: installing also installs on the phone (only a pack's "添加表情" does).
 async fn load_stickers(
     manager: Manager<SqliteStore, Registered>,
     keys: Vec<String>,
@@ -1924,12 +1952,6 @@ async fn load_stickers(
     const MET_PACKS: usize = 24;
     let mut packs: Vec<model::PackView> = Vec::new();
     let mut images: Vec<(String, Vec<u8>)> = Vec::new();
-    let view = |id: &str, key: &str, m: &presage::store::StickerPackManifest| model::PackView {
-        id: id.to_string(),
-        title: m.title.clone(),
-        cover: m.cover.as_ref().map(|c| model::StickerRef { pack_id: id.into(), pack_key: key.into(), id: c.id, emoji: c.emoji.clone().unwrap_or_default() }),
-        stickers: m.stickers.iter().map(|st| model::StickerRef { pack_id: id.into(), pack_key: key.into(), id: st.id, emoji: st.emoji.clone().unwrap_or_default() }).collect(),
-    };
     if let Ok(iter) = manager.store().sticker_packs().await {
         for pack in iter.flatten() {
             let (id, key) = (hex::encode(&pack.id), hex::encode(&pack.key));
@@ -1938,7 +1960,7 @@ async fn load_stickers(
                     images.push((format!("stk:{id}:{}", st.id), b.clone()));
                 }
             }
-            packs.push(view(&id, &key, &pack.manifest));
+            packs.push(pack_view(&id, &key, &pack.manifest, true));
         }
     }
     // Stickers in chats, newest first.
@@ -1976,7 +1998,7 @@ async fn load_stickers(
     let mut met_views = Vec::new();
     for (id, key) in &met {
         let Some(manifest) = pack_manifest(&manager, id, key, &cache).await else { continue };
-        met_views.push(view(id, key, &manifest));
+        met_views.push(pack_view(id, key, &manifest, false));
     }
     let installed = packs.len();
     packs.extend(met_views);
@@ -1990,6 +2012,56 @@ async fn load_stickers(
     wanted.extend(packs.iter().filter_map(|p| p.cover.clone().or_else(|| p.stickers.first().cloned())));
     wanted.extend(packs.iter().flat_map(|p| p.stickers.iter().cloned()));
     let mut done = std::collections::HashSet::new();
+    for st in wanted {
+        if !done.insert(st.key()) {
+            continue;
+        }
+        if let Some(bytes) = sticker_bytes(&manager, &st, &cache).await {
+            out.send(Event::StickerImage { key: st.key(), bytes });
+        }
+    }
+}
+
+fn pack_view(id: &str, key: &str, m: &presage::store::StickerPackManifest, installed: bool) -> model::PackView {
+    model::PackView {
+        id: id.to_string(),
+        title: m.title.clone(),
+        author: m.author.clone(),
+        cover: m.cover.as_ref().map(|c| model::StickerRef { pack_id: id.into(), pack_key: key.into(), id: c.id, emoji: c.emoji.clone().unwrap_or_default() }),
+        stickers: m.stickers.iter().map(|st| model::StickerRef { pack_id: id.into(), pack_key: key.into(), id: st.id, emoji: st.emoji.clone().unwrap_or_default() }).collect(),
+        installed,
+    }
+}
+
+/// A pack for its preview: installed (with its images), else from the sticker CDN (kept in
+/// the encrypted cache). Then each sticker's image the app doesn't hold, cover first.
+async fn open_pack(
+    manager: Manager<SqliteStore, Registered>,
+    id: String,
+    key: String,
+    held: Vec<String>,
+    out: Out,
+    cache: std::rc::Rc<Option<crate::cache::Cache>>,
+) {
+    let installed = match hex::decode(&id) {
+        Ok(raw) => manager.store().sticker_pack(&raw).await.ok().flatten(),
+        Err(_) => None,
+    };
+    let is_installed = installed.is_some();
+    let manifest = match installed {
+        Some(p) => Some(p.manifest),
+        None => pack_manifest(&manager, &id, &key, &cache).await,
+    };
+    let Some(manifest) = manifest else {
+        crate::prefs::diag("sticker pack: couldn't load a pack's manifest");
+        out.send(Event::StickerPack { id, pack: None });
+        return;
+    };
+    let pack = pack_view(&id, &key, &manifest, is_installed);
+    out.send(Event::StickerPack { id, pack: Some(pack.clone()) });
+    let mut wanted: Vec<model::StickerRef> = pack.cover.clone().into_iter().collect();
+    wanted.extend(pack.stickers.iter().cloned());
+    let mut done: std::collections::HashSet<String> = held.into_iter().collect();
     for st in wanted {
         if !done.insert(st.key()) {
             continue;

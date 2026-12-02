@@ -188,9 +188,17 @@ pub fn sidebar(s: &State, k: &Kit) -> El {
             }
             true
         })
-        .on_submit(|s: &mut State, _: &mut Tx| s.open_first_search_hit())
-        .build(k)
-        .key("search");
+        .on_submit(|s: &mut State, _: &mut Tx| s.open_first_search_hit());
+    // Signal's "×" also leaves a chat's search.
+    let search = super::clearable(search, &s.search, |s| &mut s.search, |s| {
+        if s.search_in.is_some() {
+            s.end_chat_search();
+        } else {
+            s.search_changed();
+        }
+    })
+    .build(k)
+    .key("search");
     let list = items(s);
     let count = list.len();
     let rows = col().key("threads").growth(GrowthSpec::default())
@@ -662,9 +670,8 @@ fn new_chat(s: &State, n: &NewChat, k: &Kit) -> El {
                     {
                         new_item_press(s, item);
                     }
-                })
-                .build(k)
-                .key("new-chat-search");
+                });
+            let search = super::clearable(search, &n.query, |s| &mut s.new_chat.as_mut().expect("new chat open").query, |_| {}).build(k).key("new-chat-search");
             let count = new_items(s).len();
             let rows = col().key("new-chat-rows").growth(GrowthSpec::default())
                 .virtual_rows(count, 56.0, |s: &State, i| new_items(s).get(i).map(|it| new_item_key(s, it)).unwrap_or_default().into(), new_item_row)

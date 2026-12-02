@@ -412,8 +412,14 @@ fn members(s: &State, k: &Kit, d: &model::Details) -> El {
     let q = s.member_query.as_ref().map(|e| e.text.trim().to_lowercase()).unwrap_or_default();
     if let Some(edit) = &s.member_query {
         list = list.child(row().px(12.0).py(6.0).child(
-            TextInput::new(edit).placeholder(tr!("搜索成员", "Search members")).leading_icon(&rune_kit::glyphs::SEARCH).width(None)
-                .on_edit(|s: &mut State| s.member_query.as_mut().expect("searching")).build(k).key("member-search"),
+            super::clearable(
+                TextInput::new(edit).placeholder(tr!("搜索成员", "Search members")).leading_icon(&rune_kit::glyphs::SEARCH).width(None).on_edit(|s: &mut State| s.member_query.as_mut().expect("searching")),
+                edit,
+                |s| s.member_query.as_mut().expect("searching"),
+                |_| {},
+            )
+            .build(k)
+            .key("member-search"),
         ));
     }
     let shown: Vec<&model::MemberRow> = d

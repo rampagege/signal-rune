@@ -916,9 +916,15 @@ fn visual(s: &State, k: &Kit, a: &Att, max_w: f32, max_h: f32, exact_w: Option<f
     let base = el().size(w, h).radius(radius).role("button").label(a.label()).focusable(true);
     let att = a.clone();
     let loaded = img.is_some();
-    // A photo opens large in the app (zoom, pan, rotate); other things open as before.
+    // A photo opens large in the app (zoom, pan, rotate); a sticker opens its pack, as in
+    // Signal; other things open as before.
     let base = base.on_press(move |s: &mut State| {
-        if !loaded {
+        if let Some(st) = &att.sticker {
+            if !loaded {
+                s.load_att(&att);
+            }
+            s.open_sticker_pack(st);
+        } else if !loaded {
             s.load_att(&att);
         } else if att.kind == AttKind::Image && s.images.get(&att.key).is_some_and(|i| i.is_ready()) {
             s.view_image(&att.key);

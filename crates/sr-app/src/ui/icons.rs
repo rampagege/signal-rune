@@ -15,6 +15,9 @@ icon!(NOTE, "sr-note", r#"<rect x="6" y="4" width="12" height="16" rx="2.5" fill
 icon!(SEND, "sr-send", r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 18.5V6M6.5 11.5 12 6l5.5 5.5"/>"#);
 icon!(ALERT, "sr-alert", r#"<circle cx="12" cy="12" r="9" fill="currentColor"/><path fill="none" stroke="white" stroke-width="2" stroke-linecap="round" d="M12 7.5v5.5M12 16.5v.1"/>"#);
 // A chain link broken apart: this Mac isn't linked any more.
+icon!(LINK, "sr-link", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.6 7.4 12.2 5.8a3.6 3.6 0 0 1 5.1 5.1l-1.6 1.6"/><path d="M13.4 16.6l-1.6 1.6a3.6 3.6 0 0 1-5.1-5.1l1.6-1.6"/><path d="M9.5 14.5l5-5"/></g>"#);
+// A circle with a bar: take away (Signal's "minus-circle").
+icon!(MINUS_CIRCLE, "sr-minus-circle", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M8 12h8"/></g>"#);
 icon!(UNLINK, "sr-unlink", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.6 7.4 12.2 5.8a3.6 3.6 0 0 1 5.1 5.1l-1.6 1.6"/><path d="M13.4 16.6l-1.6 1.6a3.6 3.6 0 0 1-5.1-5.1l1.6-1.6"/><path d="M5 5l2 2M17 17l2 2M8.5 3.5v2M3.5 8.5h2M15.5 20.5v-2M20.5 15.5h-2"/></g>"#);
 // Waves with a stroke through: no connection.
 icon!(OFFLINE, "sr-offline", r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4.2 9.6a11.2 11.2 0 0 1 15.6 0M7.2 12.9a6.8 6.8 0 0 1 9.6 0M10.3 16.1a2.4 2.4 0 0 1 3.4 0"/><path d="M4.5 4.5l15 15"/></g>"#);

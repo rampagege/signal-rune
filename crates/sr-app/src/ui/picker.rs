@@ -4,7 +4,7 @@
 use std::sync::OnceLock;
 
 use rune::{Color, Drag, El, GrowthSpec, Phase, ScrollSpec, Tx, col, el, icon, row, text};
-use rune_kit::{Kit, Placement, TextInput, popover};
+use rune_kit::{Button, ButtonVariant, Kit, Placement, TextInput, popover};
 
 use super::icons;
 use crate::model::StickerRef;
@@ -56,9 +56,8 @@ fn panel(s: &State, k: &Kit) -> El {
         .leading_icon(&rune_kit::glyphs::SEARCH)
         .width(None)
         .on_edit(|s: &mut State| &mut s.emoji_query)
-        .on_change(|s: &mut State, _: &mut Tx| s.picker_query_changed())
-        .build(k)
-        .key("picker-search");
+        .on_change(|s: &mut State, _: &mut Tx| s.picker_query_changed());
+    let search = super::clearable(search, &s.emoji_query, |s| &mut s.emoji_query, State::picker_query_changed).build(k).key("picker-search");
     let (body, bar) = match s.picker_tab {
         PickerTab::Emoji => (emoji_body(s), emoji_bar(s, k)),
         PickerTab::Sticker => (sticker_body(s, k), sticker_bar(s, k)),
@@ -447,4 +446,112 @@ fn gif_bar(s: &State, k: &Kit) -> El {
         );
     }
     bar
+}
+
+// ---------- A pack's preview ----------
+
+const PACK_CELL: f32 = 72.0;
+const PACK_GAP: f32 = 10.0;
+const PACK_PER_ROW: usize = 5;
+
+/// Signal's "表情包" preview, from a sticker in a chat: the pack's cover, title, author and
+/// count, its link to copy, and every sticker in it (a placeholder until each one lands).
+pub fn pack_dialog(s: &State, k: &Kit) -> Vec<El> {
+    let Some(pv) = &s.sticker_pack else { return Vec::new() };
+    // Signal's header floats: no title shown, the close button over the top right corner.
+    let close = el().size(30.0, 30.0).radius(15.0).center().fill(k.c.text_base.alpha(0.1)).hover(k.c.text_base.alpha(0.16)).role("button").label(tr!("关闭", "Close")).focusable(true)
+        .on_press(|s: &mut State| s.sticker_pack = None)
+        .child(icon(&icons::CLOSE, 18.0).color(k.c.text_base))
+        .pin(None, Some(12.0), Some(12.0), None);
+    let note = |t: &str, c: Color| row().w_full().justify_center().py(24.0).child(text(t.to_string()).font(k.ty.small).color(c).wrap());
+    let body = match &pv.pack {
+        None if pv.failed => note(tr!("无法打开表情包。请在检查网络连接后重试。", "Error opening sticker pack. Check your internet connection and try again."), k.c.danger.fg),
+        None => note(tr!("正在载入…", "Loading…"), k.c.text_muted),
+        Some(p) => pack_body(s, k, p, pv.copied),
+    };
+    // The whole body scrolls in a panel no taller than the window leaves.
+    let mut panel = col().key("sticker-pack").label(tr!("表情包", "Sticker Pack")).w(PACK_PER_ROW as f32 * (PACK_CELL + PACK_GAP) - PACK_GAP + 48.0).max_h(680.0).shrink().min_h(0.0)
+        .child(col().key("sticker-pack-scroll").scroll(ScrollSpec { stick_bottom: false }).shrink().min_h(0.0).child(body.px(24.0).pt(48.0).pb(20.0)));
+    // A pack not installed: "添加表情" installs it (here and on the phone).
+    if pv.pack.as_ref().is_some_and(|p| !p.installed) {
+        let add = Button::new(if pv.busy { tr!("正在添加…", "Adding…") } else { tr!("添加表情", "Add Stickers") })
+            .variant(ButtonVariant::Contrast).disabled(pv.busy)
+            .on_press(|s: &mut State| s.install_pack(true)).build(k);
+        panel = panel.child(row().w_full().justify_end().px(24.0).pt(4.0).pb(20.0).child(add));
+    }
+    let mut out = super::dialog_with(k, "sticker-pack", panel.child(close), |s| s.sticker_pack = None, true);
+    if pv.confirm_remove {
+        out.extend(confirm_remove(k));
+    }
+    out
+}
+
+/// "移除" asks first, in Signal's words: the pack may not come back without its message.
+fn confirm_remove(k: &Kit) -> Vec<El> {
+    let no = |s: &mut State| {
+        if let Some(pv) = s.sticker_pack.as_mut() {
+            pv.confirm_remove = false;
+        }
+    };
+    let buttons = row().gap(8.0).justify_end().pt(6.0)
+        .child(Button::new(tr!("取消", "Cancel")).variant(ButtonVariant::Neutral).on_press(no).build(k))
+        .child(Button::new(tr!("卸载", "Uninstall")).variant(ButtonVariant::Danger).on_press(|s: &mut State| s.install_pack(false)).build(k));
+    let panel = col().key("confirm-pack").w(380.0).padding(20.0).gap(12.0)
+        .child(text(tr!("如果您没有原始信息，可能无法重新安装此表情包。", "You may not be able to re-install this sticker pack if you no longer have the source message.")).font(k.ty.ui).color(k.c.text_base).wrap())
+        .child(buttons);
+    super::dialog(k, "confirm-pack", panel, no)
+}
+
+fn pack_body(s: &State, k: &Kit, p: &crate::model::PackView, copied: bool) -> El {
+    let keys: Vec<String> = p.cover.iter().chain(p.stickers.iter()).map(StickerRef::key).collect();
+    s.mount_images(keys.iter().map(String::as_str));
+    let picture = |st: &StickerRef, size: f32| match s.images.get(&st.key()).filter(|i| i.is_ready()) {
+        Some(img) => el().size(size, size).pixels(img.pixels()),
+        None => el().size(size, size).radius(8.0).fill(k.c.text_base.alpha(0.06)),
+    };
+    let mut out = col().w_full().items_center();
+    if let Some(c) = p.cover.as_ref().or(p.stickers.first()) {
+        out = out.child(picture(c, 80.0).mb(16.0));
+    }
+    out = out.child(text(p.title.clone()).font(super::ts(18.0, 650.0)).color(k.c.text_base).wrap().mb(8.0));
+    if !p.author.is_empty() {
+        out = out.child(text(p.author.clone()).font(k.ty.ui).color(k.c.text_muted));
+    }
+    let n = p.stickers.len();
+    let count = if n == 1 { tr!("1 个表情", "1 sticker").to_string() } else { trf!("{n} 个表情", "{n} stickers") };
+    out = out.child(text(count).font(k.ty.ui).color(k.c.text_muted).mb(12.0));
+    let (id, key) = (p.id.clone(), p.stickers.first().map(|st| st.pack_key.clone()).unwrap_or_default());
+    let label = if copied { tr!("链接已复制", "Link copied") } else { tr!("链接", "Link") };
+    let link = stacked(k, &icons::LINK, label).key("pack-link").on_press_tx(move |s: &mut State, tx: &mut Tx| {
+        tx.copy(crate::model::sticker_link(&id, &key));
+        if let Some(pv) = s.sticker_pack.as_mut() {
+            pv.copied = true;
+        }
+    });
+    let mut actions = row().gap(12.0).justify_center().child(link);
+    if p.installed {
+        actions = actions.child(stacked(k, &icons::MINUS_CIRCLE, tr!("移除", "Remove")).key("pack-remove").on_press(|s: &mut State| {
+            if let Some(pv) = s.sticker_pack.as_mut().filter(|pv| !pv.busy) {
+                pv.confirm_remove = true;
+            }
+        }));
+    }
+    out = out.child(actions);
+    let mut grid = col().gap(PACK_GAP).mt(16.0);
+    for chunk in p.stickers.chunks(PACK_PER_ROW) {
+        let mut r = row().gap(PACK_GAP);
+        for st in chunk {
+            let label = if st.emoji.is_empty() { tr!("不带表情符号的表情", "Sticker without an emoji").to_string() } else { st.emoji.clone() };
+            r = r.child(picture(st, PACK_CELL).role("img").label(label));
+        }
+        grid = grid.child(r);
+    }
+    out.child(grid)
+}
+
+/// Signal's stacked button: a round icon over its label.
+fn stacked(k: &Kit, glyph: &'static rune::Icon, label: &str) -> El {
+    col().gap(6.0).items_center().min_w(72.0).role("button").label(label.to_string()).focusable(true)
+        .child(el().size(48.0, 48.0).radius(24.0).center().fill(k.c.text_base.alpha(0.1)).hover(k.c.text_base.alpha(0.16)).child(icon(glyph, 22.0).color(k.c.text_base)))
+        .child(text(label.to_string()).font(k.ty.text_xsmall_medium).color(k.c.text_base))
 }

@@ -212,3 +212,22 @@ fn the_media_grid_decodes_small_and_lets_go() {
     assert!(s.images.keys().all(|k| !k.starts_with("grid:")));
     assert!(s.memory().pictures.0 <= HELD);
 }
+
+#[test]
+fn a_sent_sticker_stays_drawn_when_the_picker_closes() {
+    let mut s = app();
+    open(&mut s, "g:a", 3, (64, 48));
+    s.rows_visible(1..4);
+    let st = model::StickerRef { pack_id: "p".into(), pack_key: "k".into(), id: 1, emoji: String::new() };
+    s.apply(Event::StickerImage { key: st.key(), bytes: png(256, 256, 1) });
+    // Picked from the open picker: its cell decoded, then sent and drawn in the chat.
+    s.emoji_open = true;
+    s.mount_images([st.key().as_str()]);
+    while s.decode_mounted() {}
+    s.send_sticker(st.clone());
+    s.rows_visible(2..5);
+    assert!(s.images.contains_key(&st.key()), "the sent sticker draws");
+    // The picker's decoded stickers go; the chat's sticker is the same picture and stays.
+    s.release_picker();
+    assert!(s.images.contains_key(&st.key()), "the sent sticker still draws");
+}

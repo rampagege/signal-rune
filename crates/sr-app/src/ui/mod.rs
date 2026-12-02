@@ -136,6 +136,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         info_dialog(s, &k)
     } else if s.screen == Screen::Main && !s.locked && s.confirm_delete_chat.is_some() {
         confirm_delete(s, &k)
+    } else if main && s.sticker_pack.is_some() {
+        picker::pack_dialog(s, &k)
     } else if main && s.relink_ask {
         relink_dialog(&k)
     } else if s.screen == Screen::Main && !s.locked && s.group_edit.is_some() {
@@ -529,9 +531,30 @@ fn video_viewer(s: &State, k: &Kit) -> Vec<El> {
     vec![backdrop, stage]
 }
 
+/// A search field's "×", as Signal's search fields have: shown while there's text; `field`
+/// is the field, emptied with the caret kept in it, then `after` runs (a search to redo).
+pub fn clearable(input: TextInput, edit: &rune::TextEdit, field: fn(&mut State) -> &mut rune::TextEdit, after: fn(&mut State)) -> TextInput {
+    if edit.text.is_empty() {
+        return input;
+    }
+    input.clear_button().on_action(move |s: &mut State, _: &mut Tx| {
+        let e = field(s);
+        *e = rune::TextEdit::new("");
+        e.focused = true;
+        after(s);
+    })
+}
+
 fn dialog(k: &Kit, key: &str, panel: El, close: fn(&mut State)) -> Vec<El> {
+    dialog_with(k, key, panel, close, false)
+}
+
+/// [`dialog`], kept 24 pt clear of the window's top and bottom (a panel that shrinks fits in
+/// it). With `outside`, a click outside the panel closes it too: Signal's light dialogs do;
+/// ones holding typing or a choice don't.
+fn dialog_with(k: &Kit, key: &str, panel: El, close: fn(&mut State), outside: bool) -> Vec<El> {
     let backdrop = el().key(format!("{key}-backdrop")).absolute(0.0, 0.0).w_full().h_full().fill(Color::BLACK.alpha(0.45)).on_press(move |s: &mut State| close(s));
-    vec![backdrop, row().key(format!("{key}-center")).absolute(0.0, 0.0).w_full().h_full().center().child(panel.radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base).modal(false, close))]
+    vec![backdrop, col().key(format!("{key}-center")).absolute(0.0, 0.0).w_full().h_full().py(24.0).center().child(panel.radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base).modal(outside, close))]
 }
 
 /// A group member's card, as Signal shows it on their face: who they are, then a message, a
@@ -626,7 +649,7 @@ fn people_dialog(s: &State, k: &Kit) -> Vec<El> {
     }
     let done = if creating { trf!("创建（{} 人）", "Create ({})", p.chosen.len()) } else { trf!("添加（{} 人）", "Add ({})", p.chosen.len()) };
     panel = panel
-        .child(TextInput::new(&p.query).placeholder(tr!("搜索联系人", "Search contacts")).leading_icon(&rune_kit::glyphs::SEARCH).width(None).on_edit(|s: &mut State| &mut s.people_pick.as_mut().expect("picking").query).build(k))
+        .child(clearable(TextInput::new(&p.query).placeholder(tr!("搜索联系人", "Search contacts")).leading_icon(&rune_kit::glyphs::SEARCH).width(None).on_edit(|s: &mut State| &mut s.people_pick.as_mut().expect("picking").query), &p.query, |s| &mut s.people_pick.as_mut().expect("picking").query, |_| {}).build(k))
         .child(col().scroll(rune::ScrollSpec { stick_bottom: false }).grow(1.0).min_h(0.0).child(list))
         .child(row().gap(8.0).justify_end()
             .child(Button::new(tr!("取消", "Cancel")).variant(ButtonVariant::Neutral).on_press(|s: &mut State| s.people_pick = None).build(k))
@@ -744,9 +767,8 @@ fn agent_chats_dialog(s: &State, k: &Kit) -> Vec<El> {
         .placeholder(tr!("搜索会话", "Search chats"))
         .leading_icon(&rune_kit::glyphs::SEARCH)
         .width(None)
-        .on_edit(|s: &mut State| &mut s.forward_query)
-        .build(k)
-        .key("agent-pick-search");
+        .on_edit(|s: &mut State| &mut s.forward_query);
+    let search = clearable(search, &s.forward_query, |s| &mut s.forward_query, |_| {}).build(k).key("agent-pick-search");
     let panel = col().key("agent-pick").w(400.0).h(520.0).padding(14.0).gap(10.0).radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base)
         .child(row().center_y()
             .child(text(tr!("分享给 agent 的聊天", "Chats shared with agents")).font(ts(16.0, 650.0)).color(k.c.text_base).grow(1.0))
@@ -784,9 +806,8 @@ fn forward_dialog(s: &State, k: &Kit) -> Vec<El> {
         .placeholder(tr!("搜索会话", "Search chats"))
         .leading_icon(&rune_kit::glyphs::SEARCH)
         .width(None)
-        .on_edit(|s: &mut State| &mut s.forward_query)
-        .build(k)
-        .key("forward-search");
+        .on_edit(|s: &mut State| &mut s.forward_query);
+    let search = clearable(search, &s.forward_query, |s| &mut s.forward_query, |_| {}).build(k).key("forward-search");
     let panel = col().key("forward").w(400.0).h(520.0).padding(14.0).gap(10.0).radius(16.0).fill(k.c.surface_raised).border(1.0, k.c.border_base)
         .child(row().center_y()
             .child(text(tr!("转发到…", "Forward to…")).font(ts(16.0, 650.0)).color(k.c.text_base).grow(1.0))
