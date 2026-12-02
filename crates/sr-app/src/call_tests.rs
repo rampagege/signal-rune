@@ -163,3 +163,26 @@ fn a_video_calls_line_is_known() {
         assert!(!model::is_video_call_line(body), "{body}");
     }
 }
+
+/// A group's quick readers answer before the send to everyone is done, so before the message
+/// on screen has its time: their receipts wait for it, then mark it (and ours before it) read.
+#[test]
+fn a_receipt_before_the_send_is_done_counts() {
+    let mut s = with_bob();
+    s.msgs.push(msg("10-me", "Earlier", Status::Delivered));
+    s.msgs.push(msg("local-1", "Running late", Status::Sending));
+    s.msgs[1].ts = 15;
+    s.send_out("c:b".into(), "local-1".into(), Outgoing::Text { text: "Running late".into(), ranges: Vec::new(), quote: None });
+    s.apply(Event::Receipt { status: Status::Delivered, timestamps: vec![20] });
+    s.apply(Event::Receipt { status: Status::Read, timestamps: vec![20] });
+    assert_eq!(s.msgs[1].status, Status::Sending, "no time yet");
+
+    s.apply(Event::SendResult { thread: "c:b".into(), local_id: "local-1".into(), ts: 20, error: None, lost: false });
+    assert_eq!(s.msgs[1].status, Status::Read);
+    assert_eq!(s.msgs[0].status, Status::Read, "and ours before it");
+    assert_eq!(s.threads[0].last_status, Status::Read, "the chat list too");
+    assert!(s.early_receipts.is_empty(), "nothing going out: nothing kept");
+
+    s.apply(Event::Receipt { status: Status::Read, timestamps: vec![30] });
+    assert!(s.early_receipts.is_empty(), "kept only while a send is going out");
+}

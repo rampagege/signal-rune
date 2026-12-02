@@ -564,6 +564,10 @@ pub struct State {
     pub device_select: Option<&'static str>,
     /// Sends kept until they went out, for "重试发送", by local id.
     outbox: HashMap<String, Outbox>,
+    /// Receipts that came while a send was still going out, by message time: a group's quick
+    /// readers answer before the send to everyone is done, so before the message on screen
+    /// has its time (`SendResult`). Kept only while sends are in flight.
+    early_receipts: HashMap<u64, Status>,
     /// System appearance, mirrored from the view so lazily built rows can read it.
     pub dark: std::cell::Cell<bool>,
     backend: Option<Handle>,
@@ -786,6 +790,7 @@ impl Default for State {
             call_devices_rx: None,
             device_select: None,
             outbox: HashMap::new(),
+            early_receipts: HashMap::new(),
             dark: std::cell::Cell::new(true),
             backend: None,
             next_local: 0,
@@ -4195,6 +4200,11 @@ impl State {
                     self.outbox.remove(&local_id);
                     self.agent_send_result(&local_id, ts, None);
                 }
+                // Receipts that beat this result here (`early_receipts`).
+                let early = if error.is_none() { self.early_receipts.remove(&ts) } else { None };
+                if !self.outbox.values().any(|o| o.failed.is_none()) {
+                    self.early_receipts.clear();
+                }
                 // The connection dropped: it stays "sending" and goes again by itself, at the
                 // same time, a few times.
                 if let Some(out) = self.outbox.get_mut(&local_id) {
@@ -4232,6 +4242,9 @@ impl State {
                         None => Status::Sent,
                         Some(e) => Status::Failed(e),
                     };
+                    if let Some(st) = early.clone() {
+                        m.status.advance(st);
+                    }
                     if let Some(out) = self.outbox.get_mut(&local_id) {
                         out.failed = Some(m.clone());
                     }
@@ -4241,8 +4254,16 @@ impl State {
                         row.last_status = status;
                     }
                 }
+                if early.is_some() {
+                    model::carry_receipts_back(&mut self.msgs);
+                }
             }
             Event::Receipt { status, timestamps } => {
+                if self.outbox.values().any(|o| o.failed.is_none()) {
+                    for ts in &timestamps {
+                        self.early_receipts.entry(*ts).or_insert(Status::Sent).advance(status.clone());
+                    }
+                }
                 for m in self.msgs.iter_mut().filter(|m| m.mine && timestamps.contains(&m.ts)) {
                     m.status.advance(status.clone());
                 }
