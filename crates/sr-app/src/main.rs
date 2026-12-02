@@ -416,6 +416,9 @@ pub struct State {
     unread_at_open: u32,
     pub unread_from: Option<(String, u32)>,
     scroll_to_unread: bool,
+    /// The person just sent something in the open chat: it goes down to it, wherever it was
+    /// scrolled, as Signal goes to a message just sent.
+    scroll_down: bool,
     /// In-chat search: the chat the sidebar's search is limited to.
     pub search_in: Option<String>,
     /// Messages found for `hits_query`, newest first; `searching` while a newer query runs.
@@ -700,6 +703,7 @@ impl Default for State {
             unread_at_open: 0,
             unread_from: None,
             scroll_to_unread: false,
+            scroll_down: false,
             search_in: None,
             hits: Vec::new(),
             hits_query: String::new(),
@@ -857,6 +861,9 @@ impl State {
     fn send_out_as(&mut self, thread: String, local_id: String, what: Outgoing, mine: bool) {
         if mine {
             self.tend_handled(&thread);
+            if self.selected.as_deref() == Some(thread.as_str()) {
+                self.scroll_down = true;
+            }
         }
         self.outbox.insert(local_id.clone(), Outbox { thread, what, ts: None, tries: 0, again_at: None, failed: None });
         self.send_again(&local_id);
@@ -5296,6 +5303,9 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         s.list_call_devices();
     }
     call_moved |= s.poll_mic() | s.poll_camera() | s.poll_call_devices();
+    if std::mem::take(&mut s.scroll_down) {
+        tx.scroll_to_bottom("scroller");
+    }
     // Sends waiting out a dropped connection go again when due.
     if let Some(wait) = s.send_due() {
         tx.wake_after(wait + std::time::Duration::from_millis(20));

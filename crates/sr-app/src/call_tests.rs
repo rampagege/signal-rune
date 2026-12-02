@@ -186,3 +186,16 @@ fn a_receipt_before_the_send_is_done_counts() {
     s.apply(Event::Receipt { status: Status::Read, timestamps: vec![30] });
     assert!(s.early_receipts.is_empty(), "kept only while a send is going out");
 }
+
+/// Sent in the open chat, it goes down to what was sent, however far up it was, as Signal
+/// does; sent to another chat (a forward), the open one stays where it is.
+#[test]
+fn sending_goes_down_to_it() {
+    let mut s = with_bob();
+    s.far_from_bottom = true;
+    s.send_out("c:b".into(), "local-1".into(), Outgoing::Text { text: "Running late".into(), ranges: Vec::new(), quote: None });
+    assert!(std::mem::take(&mut s.scroll_down));
+
+    s.send_out("c:other".into(), "local-2".into(), Outgoing::Text { text: "Fwd".into(), ranges: Vec::new(), quote: None });
+    assert!(!s.scroll_down);
+}
