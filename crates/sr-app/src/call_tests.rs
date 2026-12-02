@@ -133,3 +133,33 @@ fn a_send_waits_out_a_dropped_connection() {
     lost(&mut s);
     assert_eq!(s.msgs[0].status, Status::Sending);
 }
+
+/// The camera refused: a video call isn't placed, one coming in is answered without video;
+/// either way, the way to allow it.
+#[test]
+fn a_video_call_needs_the_camera() {
+    let mut s = with_bob();
+    s.camera_go(MicFor::Place("c:b".into(), call::Media::Video), false);
+    assert!(s.camera_needed && s.calls.call.is_none());
+    s.camera_needed = false;
+
+    let mut ringing = call::Call::demo("b", true, call::Phase::Ringing);
+    ringing.answered = false;
+    ringing.media = call::Media::Video;
+    s.calls.call = Some(ringing);
+    s.camera_go(MicFor::Answer { video: true }, false);
+    let c = s.calls.call.as_ref().expect("answered");
+    assert!(s.camera_needed && c.answered && !c.camera, "answered, camera off");
+    assert!(s.call_full, "with the call screen");
+}
+
+/// A call's line knows a video call's words (its icon, and calling back with video).
+#[test]
+fn a_video_calls_line_is_known() {
+    for body in ["视频来电", "未接视频来电", "拨出视频通话", "Missed video call", "Outgoing video call"] {
+        assert!(model::is_video_call_line(body), "{body}");
+    }
+    for body in ["语音来电", "Missed voice call", "未接语音通话"] {
+        assert!(!model::is_video_call_line(body), "{body}");
+    }
+}

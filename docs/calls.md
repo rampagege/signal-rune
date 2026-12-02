@@ -1,6 +1,6 @@
 # Calls
 
-One-to-one voice calls, experimental. Video and group calls are not built.
+One-to-one voice and video calls. Group calls are not built.
 
 ## Shape
 
@@ -24,6 +24,26 @@ the helper hands them to sr, which sends them as Signal `CallMessage`s through p
 (`Cmd::CallSend`, in order, on one queue). What Signal delivers goes the other way
 (`Event::CallSignal`), with the two accounts' identity keys, which RingRTC binds the call's
 media keys to. The helper's protocol is at the top of `helper/sr-call/src/main.rs`.
+
+## Video
+
+- The camera is the helper's (`helper/sr-call/src/camera.rs`, AVFoundation): 640×480 at up
+  to 30 fps, as Signal Desktop asks of its camera, handed to RingRTC as NV12. WebRTC's own
+  capturers aren't in RingRTC's build. It runs only while our video is on, and goes off the
+  moment the call ends.
+- Frames come back to sr over a Unix socket sr makes in the temporary folder and passes as
+  `--frames` (gone once the helper connects): theirs as BGRA, our camera's as NV12 for the
+  preview. Only the newest frame of each waits to be written, so a slow screen gets fewer
+  frames and the call never waits on it (`helper/sr-call/src/frames.rs`).
+- sr draws them with Rune's `NativeSurface` (`call::Video`): theirs fills the call screen,
+  ours (mirrored) sits in its corner; before theirs comes, ours fills it behind who and the
+  call's state, as Signal's does while a video call rings.
+- The camera needs macOS's consent: sr asks through the helper (`sr-call --camera-request`)
+  before a video call is placed or answered with video. Refused, a dialog says where to allow
+  it; a call coming in is then answered without video.
+- A video call coming in offers Signal's three answers: decline, answer without video, answer
+  with video. During a call the camera turns on and off (the other side is told, and shows
+  their avatar while it's off); Settings → Calls and the call's device menu pick the camera.
 
 ## A call
 
@@ -53,6 +73,8 @@ answers busy; the call on screen stays.
   calling each other.
 - `sr-app --call-selftest`: the same with the helper beside the program; the release script
   runs it on the bundle before publishing.
+  Both run video through to the screen (`call::Video`) with a generated picture: the camera
+  isn't opened.
 - `helper/sr-call/run.py [--audio]`: two helpers with video (a generated picture) and,
   with `--audio`, the real microphone and speakers.
 - A real call needs two accounts: nothing here places one.
@@ -80,4 +102,6 @@ relays to hide behind) isn't logged. Signal's call log has no duration, so neith
 
 ## Not done yet
 
-- Video (camera capture, drawing the frames), group calls, call links.
+- Group calls, call links, screen sharing.
+- Video hasn't been tried on a real call yet: the camera and the frames to sr are checked
+  apart (the self-test sends a generated picture).

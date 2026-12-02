@@ -116,15 +116,21 @@ pub struct Device {
     pub name: String,
 }
 
-/// The microphones and speakers there are, the ones in use, and the system's own.
+/// The microphones, speakers and cameras there are, the ones in use, and the system's own.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Devices {
     pub inputs: Vec<Device>,
     pub outputs: Vec<Device>,
+    #[serde(default)]
+    pub cameras: Vec<Device>,
     pub input: Option<String>,
     pub output: Option<String>,
+    #[serde(default)]
+    pub camera: Option<String>,
     pub default_input: Option<String>,
     pub default_output: Option<String>,
+    #[serde(default)]
+    pub default_camera: Option<String>,
 }
 
 impl Devices {
@@ -147,11 +153,95 @@ impl Devices {
     }
 }
 
-/// The microphone and speakers to use (ids from [`Devices`]); `None` is the system's.
+/// The microphone, speakers and camera to use (ids from [`Devices`]); `None` is the system's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Choice {
     pub mic: Option<String>,
     pub speaker: Option<String>,
+    pub camera: Option<String>,
+}
+
+/// Whether sr may use the camera (`sr-call --camera-request`: macOS asks the first time, and
+/// this waits for the answer). Run off the main thread.
+pub fn camera_access() -> bool {
+    let Some(program) = Helper::program() else { return false };
+    let Ok(out) = std::process::Command::new(program).arg("--camera-request").stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else { return false };
+    String::from_utf8_lossy(&out.stdout).contains("\"granted\"")
+}
+
+/// A call's video: theirs, and our camera's (its preview, mirrored as a mirror is), each the
+/// newest frame the helper sent. Clones share the frames.
+#[derive(Clone)]
+pub struct Video {
+    pub theirs: rune::NativeSurface,
+    pub ours: rune::NativeSurface,
+}
+
+impl Default for Video {
+    fn default() -> Self {
+        let ours = rune::NativeSurface::new();
+        ours.set_mirrored(true);
+        Video { theirs: rune::NativeSurface::new(), ours }
+    }
+}
+
+impl Video {
+    /// Redraw with each frame.
+    pub fn set_waker(&self, waker: rune::Waker) {
+        self.theirs.set_waker(waker.clone());
+        self.ours.set_waker(waker);
+    }
+
+    fn clear(&self) {
+        self.theirs.clear();
+        self.ours.clear();
+    }
+
+    /// Read the helper's frames (`frames.rs` there) into the surfaces until it closes.
+    fn read(self, listener: std::os::unix::net::UnixListener, path: std::path::PathBuf) {
+        use rune::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Transfer};
+        use std::io::Read;
+        let stream = (|| {
+            let _ = listener.set_nonblocking(true);
+            let since = std::time::Instant::now();
+            while since.elapsed() < std::time::Duration::from_secs(20) {
+                match listener.accept() {
+                    Ok((stream, _)) => return Some(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    Err(_) => return None,
+                }
+            }
+            None
+        })();
+        let _ = std::fs::remove_file(&path);
+        let Some(mut stream) = stream else { return };
+        let _ = stream.set_nonblocking(false);
+        let mut header = [0u8; 16];
+        let mut id = 0u64;
+        while stream.read_exact(&mut header).is_ok() {
+            let word = |i: usize| u32::from_le_bytes([header[i], header[i + 1], header[i + 2], header[i + 3]]);
+            let (kind, format, w, h, len) = (header[0], header[1], word(4), word(8), word(12) as usize);
+            if len > 64 << 20 {
+                return;
+            }
+            let mut data = vec![0u8; len];
+            if stream.read_exact(&mut data).is_err() {
+                return;
+            }
+            let n = w as usize * h as usize;
+            let frame = match format {
+                0 if len == n * 4 => ByteFrame { width: w, height: h, format: Format::Bgra, color: ColorInfo::default(), planes: [data, Vec::new()] },
+                1 if len == n * 3 / 2 => {
+                    let uv = data.split_off(n);
+                    ByteFrame { width: w, height: h, format: Format::Nv12Full, color: ColorInfo { matrix: Matrix::Bt601, transfer: Transfer::Bt709 }, planes: [data, uv] }
+                }
+                _ => continue,
+            };
+            id += 1;
+            let surface = if kind == 0 { &self.theirs } else { &self.ours };
+            let _ = surface.push_bytes(frame, id);
+        }
+    }
 }
 
 /// To the helper (a JSON line on its stdin).
@@ -166,7 +256,16 @@ pub enum Command {
     /// Switch to another microphone or speakers during the call.
     Mic { id: String },
     Speaker { id: String },
+    /// Our camera on or off; `id` switches to another camera.
+    Camera {
+        on: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     Signal { from: String, device: u32, call_id: u64, age_ms: u64, their_key: String, our_key: String, msg: Signal },
+    /// Send a generated picture as our video (the self-test's camera).
+    #[serde(rename = "video")]
+    Picture { w: u32, h: u32, fps: u32 },
     Quit,
 }
 
@@ -192,6 +291,10 @@ pub enum HelperEvent {
     Signal { to: String, to_device: Option<u32>, call_id: u64, msg: Signal },
     State { peer: String, call_id: u64, state: Step, media: Option<Media>, reason: Option<String> },
     RemoteAudio { on: bool },
+    /// The other side's camera on or off.
+    RemoteVideo { on: bool },
+    /// Our camera on or off (with why, when it couldn't start).
+    Camera { on: bool, error: Option<String> },
     Route { relayed: bool },
     /// The devices there are and the ones in use (at start, and after a switch).
     Devices(Devices),
@@ -230,20 +333,36 @@ impl Helper {
     }
 
     /// Start the helper for this device, with `choice`'s devices; its events arrive on
-    /// `events`, each followed by `wake`.
-    pub fn start(device: u32, audio: bool, choice: &Choice, events: Sender<HelperEvent>, wake: impl Fn() + Send + 'static) -> std::io::Result<Helper> {
+    /// `events`, each followed by `wake`. With `video`, its frames are drawn there (over a
+    /// socket in the temporary folder, gone once the helper connects).
+    pub fn start(device: u32, audio: bool, choice: &Choice, video: Option<Video>, events: Sender<HelperEvent>, wake: impl Fn() + Send + 'static) -> std::io::Result<Helper> {
         let program = Self::program().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "sr-call"))?;
         let mut command = std::process::Command::new(program);
         command.arg(device.to_string()).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
         if !audio {
             command.arg("--no-audio");
         }
-        for (flag, id) in [("--mic", &choice.mic), ("--speaker", &choice.speaker)] {
+        for (flag, id) in [("--mic", &choice.mic), ("--speaker", &choice.speaker), ("--camera", &choice.camera)] {
             if let Some(id) = id {
                 command.arg(flag).arg(id);
             }
         }
+        let frames = match video {
+            Some(video) => {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!("sr-call-{}-{n}.sock", std::process::id()));
+                let _ = std::fs::remove_file(&path);
+                let listener = std::os::unix::net::UnixListener::bind(&path)?;
+                command.arg("--frames").arg(&path);
+                Some((video, listener, path))
+            }
+            None => None,
+        };
         let mut child = command.spawn()?;
+        if let Some((video, listener, path)) = frames {
+            std::thread::spawn(move || video.read(listener, path));
+        }
         let (stdin, stdout) = (child.stdin.take().expect("piped"), child.stdout.take().expect("piped"));
         std::thread::spawn(move || {
             for line in std::io::BufReader::new(stdout).lines() {
@@ -314,6 +433,10 @@ pub struct Call {
     pub media: Media,
     pub phase: Phase,
     pub muted: bool,
+    /// Our camera is on (asked for: the helper says when it isn't after all).
+    pub camera: bool,
+    /// Theirs is.
+    pub remote_video: bool,
     /// Whether the media goes through Signal's relays (known once connected).
     pub relayed: Option<bool>,
     /// Why it ended, as RingRTC names it (`RemoteHangup`, `Timeout`, …).
@@ -335,7 +458,7 @@ impl Call {
     /// A call as it would be at `phase`, for snapshot scenes.
     pub fn demo(peer: &str, incoming: bool, phase: Phase) -> Call {
         let answered = matches!(phase, Phase::Connected { .. });
-        Call { peer: peer.to_string(), call_id: 1, incoming, media: Media::Audio, phase, muted: false, relayed: Some(false), reason: None, hide_ip: false, started_ms: crate::model::now_millis(), answered, declined: false, wants_proceed: true, proceeded: true }
+        Call { peer: peer.to_string(), call_id: 1, incoming, media: Media::Audio, phase, muted: false, camera: false, remote_video: false, relayed: Some(false), reason: None, hide_ip: false, started_ms: crate::model::now_millis(), answered, declined: false, wants_proceed: true, proceeded: true }
     }
 }
 
@@ -386,6 +509,8 @@ pub const ENDED_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 #[derive(Default)]
 pub struct Calls {
     pub call: Option<Call>,
+    /// Its video (empty without).
+    pub video: Video,
     /// The helper's devices during the call (for switching them).
     pub devices: Option<Devices>,
     helper: Option<Helper>,
@@ -404,7 +529,8 @@ impl Calls {
         }
         let call_id = rand::random::<u64>() >> 1;
         let started_ms = crate::model::now_millis();
-        self.call = Some(Call { peer: peer.to_string(), call_id, incoming: false, media, phase: Phase::Starting, muted: false, relayed: None, reason: None, hide_ip, started_ms, answered: false, declined: false, wants_proceed: false, proceeded: false });
+        // A video call's camera is the app's to turn on (`set_camera`), as it rings.
+        self.call = Some(Call { peer: peer.to_string(), call_id, incoming: false, media, phase: Phase::Starting, muted: false, camera: false, remote_video: false, relayed: None, reason: None, hide_ip, started_ms, answered: false, declined: false, wants_proceed: false, proceeded: false });
         self.relays = None;
         self.tell(Command::Call { peer: peer.to_string(), call_id, video: media == Media::Video });
         vec![Do::Prepare, Do::Changed]
@@ -442,7 +568,7 @@ impl Calls {
                 return vec![Do::Notice(trf!("有来电，但无法接听：{e}", "A call came in, but it can't be taken: {e}"))];
             }
             let started_ms = crate::model::now_millis().saturating_sub(age_ms);
-            self.call = Some(Call { peer: from.to_string(), call_id, incoming: true, media: *media, phase: Phase::Starting, muted: false, relayed: None, reason: None, hide_ip, started_ms, answered: false, declined: false, wants_proceed: false, proceeded: false });
+            self.call = Some(Call { peer: from.to_string(), call_id, incoming: true, media: *media, phase: Phase::Starting, muted: false, camera: false, remote_video: false, relayed: None, reason: None, hide_ip, started_ms, answered: false, declined: false, wants_proceed: false, proceeded: false });
             self.relays = None;
             out.extend([Do::Prepare, Do::Changed]);
         }
@@ -476,7 +602,8 @@ impl Calls {
         Vec::new()
     }
 
-    pub fn accept(&mut self) -> Vec<Do> {
+    /// Answer the call that is ringing, with our camera on (`video`) or off.
+    pub fn accept(&mut self, video: bool) -> Vec<Do> {
         let Some(call) = &mut self.call else { return Vec::new() };
         if !(call.incoming && call.phase == Phase::Ringing) {
             return Vec::new();
@@ -484,9 +611,30 @@ impl Calls {
         call.phase = Phase::Connecting;
         // Answered here: it has the call screen, and the log says so even if it fails to connect.
         call.answered = true;
+        call.camera = video;
         let call_id = call.call_id;
+        if video {
+            self.tell(Command::Camera { on: true, id: None });
+        }
         self.tell(Command::Accept { call_id });
         vec![Do::Changed]
+    }
+
+    /// Our camera on or off during the call.
+    pub fn set_camera(&mut self, on: bool) -> Vec<Do> {
+        let Some(call) = self.call.as_mut().filter(|c| !matches!(c.phase, Phase::Ended { .. })) else { return Vec::new() };
+        call.camera = on;
+        if !on {
+            self.video.ours.clear();
+        }
+        self.tell(Command::Camera { on, id: None });
+        vec![Do::Changed]
+    }
+
+    /// Use another camera (for this call, when ours is on).
+    pub fn switch_camera(&mut self, id: &str) {
+        let on = self.call.as_ref().is_some_and(|c| c.camera);
+        self.tell(Command::Camera { on, id: Some(id.to_string()) });
     }
 
     /// Hang up, or decline a call that is ringing.
@@ -518,6 +666,9 @@ impl Calls {
             Some(call) if call.call_id == call_id && !matches!(call.phase, Phase::Ended { .. }) => {
                 call.phase = Phase::Ended { at: std::time::Instant::now() };
                 call.reason = Some(reason.to_string());
+                call.camera = false;
+                call.remote_video = false;
+                self.video.clear();
                 let mut out = vec![Do::Changed];
                 out.extend(Record::of(call, reason).map(Do::Log));
                 out
@@ -540,6 +691,7 @@ impl Calls {
             self.events = None;
             self.relays = None;
             self.devices = None;
+            self.video.clear();
             out.push(Do::Changed);
         }
         out
@@ -585,6 +737,27 @@ impl Calls {
                 self.devices = Some(devices);
                 vec![Do::Changed]
             }
+            HelperEvent::RemoteVideo { on } => {
+                let Some(call) = &mut self.call else { return Vec::new() };
+                call.remote_video = on;
+                if !on {
+                    self.video.theirs.clear();
+                }
+                vec![Do::Changed]
+            }
+            HelperEvent::Camera { on, error } => {
+                let Some(call) = &mut self.call else { return Vec::new() };
+                call.camera = on;
+                if !on {
+                    self.video.ours.clear();
+                }
+                let mut out = vec![Do::Changed];
+                if let Some(e) = error {
+                    crate::prefs::diag(&format!("call: camera didn't start: {e}"));
+                    out.push(Do::Notice(trf!("摄像头无法使用：{e}", "The camera can't be used: {e}")));
+                }
+                out
+            }
             HelperEvent::Error { what } => {
                 crate::prefs::diag(&format!("call: helper: {what}"));
                 Vec::new()
@@ -605,16 +778,17 @@ impl Calls {
 
 /// Two helpers, each behind a [`Calls`], call each other on this machine, with this function
 /// standing where Signal would (carrying each side's signaling to the other): placed, rung,
-/// answered, connected, hung up. No microphone (`--no-audio`). Says how long it took.
+/// answered, connected, video both ways to the screen (a generated picture, not the camera),
+/// hung up. No microphone (`--no-audio`). Says how long it took.
 /// `sr-app --call-selftest` runs it, so a bundle is known to carry a helper that works.
 pub fn selftest() -> Result<String, String> {
     let program = Helper::program().ok_or("no sr-call beside this program")?;
-    let real = || |tx: Sender<HelperEvent>| Helper::start(1, false, &Choice::default(), tx, || {});
+    let real = |video: Video| move |tx: Sender<HelperEvent>| Helper::start(1, false, &Choice::default(), Some(video), tx, || {});
     let (mut a, mut b) = (Calls::default(), Calls::default());
     let key = |name: &str| hex::encode(name);
     let started = std::time::Instant::now();
     let late = |what: &str, a: &Calls, b: &Calls| format!("timed out waiting for {what} (caller {:?}, callee {:?})", a.call.as_ref().map(|c| c.phase), b.call.as_ref().map(|c| c.phase));
-    if a.place("B", Media::Audio, false, real()) != [Do::Prepare, Do::Changed] {
+    if a.place("B", Media::Video, false, real(a.video.clone())) != [Do::Prepare, Do::Changed] {
         return Err("the helper didn't start".into());
     }
     a.relays(Vec::new());
@@ -626,7 +800,7 @@ pub fn selftest() -> Result<String, String> {
         }
         for step in a.poll() {
             if let Do::Send { call_id, signal, .. } = step {
-                for more in b.received("A", 1, call_id, signal, 0, &key("A"), &key("B"), false, real()) {
+                for more in b.received("A", 1, call_id, signal, 0, &key("A"), &key("B"), false, real(b.video.clone())) {
                     if more == Do::Prepare {
                         b.relays(Vec::new());
                     }
@@ -635,17 +809,28 @@ pub fn selftest() -> Result<String, String> {
         }
         for step in b.poll() {
             if let Do::Send { call_id, signal, .. } = step {
-                a.received("B", 1, call_id, signal, 0, &key("B"), &key("A"), false, real());
+                a.received("B", 1, call_id, signal, 0, &key("B"), &key("A"), false, real(a.video.clone()));
             }
         }
         let ringing = |c: &Calls| c.call.as_ref().is_some_and(|c| c.phase == Phase::Ringing);
         if !answered && ringing(&a) && ringing(&b) {
-            b.accept();
+            b.accept(false);
             answered = true;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let took = started.elapsed();
+    // Video: A's picture reaches B's screen, and A's own preview.
+    a.tell(Command::Picture { w: 320, h: 240, fps: 15 });
+    while b.video.theirs.latest().is_none() || a.video.ours.latest().is_none() {
+        if started.elapsed() > std::time::Duration::from_secs(30) {
+            return Err(format!("no video (theirs at the callee: {}, the caller's preview: {})", b.video.theirs.latest().is_some(), a.video.ours.latest().is_some()));
+        }
+        for c in [&mut a, &mut b] {
+            c.poll();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     // The caller hangs up; the callee hears of it through the signaling.
     a.hangup();
     let ended = |c: &Calls| c.call.as_ref().is_none_or(|c| matches!(c.phase, Phase::Ended { .. }));
@@ -655,14 +840,14 @@ pub fn selftest() -> Result<String, String> {
         }
         for step in a.poll() {
             if let Do::Send { call_id, signal, .. } = step {
-                b.received("A", 1, call_id, signal, 0, &key("A"), &key("B"), false, real());
+                b.received("A", 1, call_id, signal, 0, &key("A"), &key("B"), false, real(b.video.clone()));
             }
         }
         b.poll();
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     match b.call.as_ref().and_then(|c| c.reason.as_deref()) {
-        Some("RemoteHangup") | None => Ok(format!("call-selftest: two helpers connected in {} ms and hung up ({})", took.as_millis(), program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
+        Some("RemoteHangup") | None => Ok(format!("call-selftest: two helpers connected in {} ms, video went through, and hung up ({})", took.as_millis(), program.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())),
         Some(other) => Err(format!("the callee's call ended with {other}")),
     }
 }
@@ -808,14 +993,14 @@ mod tests {
         let call = c.call.clone().unwrap();
         assert!(call.incoming && call.hide_ip && call.phase == Phase::Starting);
         // Not answerable before it rings.
-        assert!(c.accept().is_empty());
+        assert!(c.accept(false).is_empty());
         c.relays(vec![relay()]);
         tx.send(state(5, Step::Incoming)).unwrap();
         c.poll();
         assert_eq!(told.names(), ["proceed"]);
         tx.send(state(5, Step::Ringing)).unwrap();
         assert_eq!(c.poll(), vec![Do::Changed]);
-        assert_eq!(c.accept(), vec![Do::Changed]);
+        assert_eq!(c.accept(false), vec![Do::Changed]);
         assert_eq!(told.names(), ["accept"]);
     }
 
@@ -932,6 +1117,64 @@ mod tests {
         c.switch_device(false, "spk-1");
         assert_eq!(told.names(), ["speaker"]);
         assert_eq!(serde_json::to_value(Command::Mic { id: "m".into() }).unwrap(), serde_json::json!({"cmd": "mic", "id": "m"}));
+    }
+
+    #[test]
+    fn video_goes_on_and_off() {
+        // The helper's words for the camera.
+        assert_eq!(serde_json::to_value(Command::Camera { on: true, id: None }).unwrap(), serde_json::json!({"cmd": "camera", "on": true}));
+        assert_eq!(serde_json::to_value(Command::Camera { on: false, id: Some("cam".into()) }).unwrap(), serde_json::json!({"cmd": "camera", "on": false, "id": "cam"}));
+        let heard: HelperEvent = serde_json::from_str(r#"{"ev":"camera","on":false,"error":"no camera"}"#).unwrap();
+        assert_eq!(heard, HelperEvent::Camera { on: false, error: Some("no camera".into()) });
+        let devices: HelperEvent = serde_json::from_str(r#"{"ev":"devices","inputs":[],"outputs":[],"cameras":[{"id":"c1","name":"FaceTime"}],"input":null,"output":null,"camera":"c1","default_input":null,"default_output":null,"default_camera":"c1"}"#).unwrap();
+        assert!(matches!(devices, HelperEvent::Devices(d) if d.cameras.len() == 1 && d.camera.as_deref() == Some("c1")));
+
+        // Placed as video: the call says so; the camera is the app's to turn on.
+        let (mut c, told, mut wire) = calls();
+        c.place("them", Media::Video, false, fake(&told));
+        let tx = wire(&mut c);
+        let id = c.call.as_ref().unwrap().call_id;
+        let call: Vec<String> = told.0.lock().unwrap().split(|b| *b == b'\n').filter(|l| !l.is_empty()).map(|l| String::from_utf8_lossy(l).into_owned()).collect();
+        assert!(call[0].contains(r#""video":true"#), "{call:?}");
+        told.names();
+        assert_eq!(c.set_camera(true), vec![Do::Changed]);
+        assert_eq!(told.names(), ["camera"]);
+        assert!(c.call.as_ref().unwrap().camera);
+        // Theirs on, then off.
+        tx.send(HelperEvent::RemoteVideo { on: true }).unwrap();
+        assert_eq!(c.poll(), vec![Do::Changed]);
+        assert!(c.call.as_ref().unwrap().remote_video);
+        tx.send(HelperEvent::RemoteVideo { on: false }).unwrap();
+        c.poll();
+        assert!(!c.call.as_ref().unwrap().remote_video);
+        // A camera that couldn't start is off, and the person is told why.
+        tx.send(HelperEvent::Camera { on: false, error: Some("busy".into()) }).unwrap();
+        let steps = c.poll();
+        assert!(!c.call.as_ref().unwrap().camera);
+        assert!(matches!(&steps[..], [Do::Changed, Do::Notice(_)]), "{steps:?}");
+        // Over: nothing of the video is left on.
+        c.set_camera(true);
+        tx.send(HelperEvent::RemoteVideo { on: true }).unwrap();
+        tx.send(state(id, Step::Ended)).unwrap();
+        c.poll();
+        let call = c.call.as_ref().unwrap();
+        assert!(!call.camera && !call.remote_video);
+    }
+
+    #[test]
+    fn a_video_call_is_answered_with_or_without_the_camera() {
+        for video in [true, false] {
+            let (mut c, told, mut wire) = calls();
+            c.received("them", 2, 5, Signal::Offer { media: Media::Video, opaque: "00".into() }, 0, "aa", "bb", false, fake(&told));
+            let tx = wire(&mut c);
+            tx.send(state(5, Step::Ringing)).unwrap();
+            c.poll();
+            told.names();
+            assert_eq!(c.accept(video), vec![Do::Changed]);
+            // The camera starts before the answer goes, so the first frames are there for it.
+            assert_eq!(told.names(), if video { vec!["camera", "accept"] } else { vec!["accept"] });
+            assert_eq!(c.call.as_ref().unwrap().camera, video);
+        }
     }
 
     /// Two real helpers call each other (`selftest`). Needs the helper built

@@ -40,6 +40,8 @@ pub struct Prefs {
     /// The microphone and speakers for calls (the helper's device ids); `None`: the system's.
     pub call_mic: Option<String>,
     pub call_speaker: Option<String>,
+    /// The camera for video calls (AVFoundation's id); `None`: the system's.
+    pub call_camera: Option<String>,
     pub launch_at_login: bool,
     /// Closing the window keeps sr running in the menu bar (and receiving).
     pub close_to_menubar: bool,
@@ -129,6 +131,7 @@ impl Default for Prefs {
             call_sounds: true,
             call_mic: None,
             call_speaker: None,
+            call_camera: None,
             sidebar_hidden: false,
             launch_at_login: false,
             close_to_menubar: true,

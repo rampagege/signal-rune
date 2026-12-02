@@ -631,7 +631,7 @@ mod tests {
     #[test]
     fn a_voice_message_reads_as_its_words() {
         let mut m = Msg { id: "1".into(), ts: 1, sender: "Chen".into(), sender_aci: "c".into(), mine: false, body: String::new(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: model::Status::Received, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None };
-        m.atts.push(Att { key: "v".into(), kind: model::AttKind::Voice, mime: "audio/aac".into(), name: None, size: 1, dims: None, pointer: None, local: None, sticker: None });
+        m.atts.push(Att { key: "v".into(), kind: model::AttKind::Voice, mime: "audio/aac".into(), name: None, size: 1, dims: None, pointer: None, local: None, sticker: None, gif: false });
         assert_eq!(line(&m, &HashMap::new()), "Chen: [voice message]");
         let texts = HashMap::from([("v".to_string(), "on my way".to_string())]);
         assert_eq!(line(&m, &texts), "Chen: (voice) on my way");

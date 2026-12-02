@@ -110,6 +110,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let main = s.screen == Screen::Main && !s.locked;
     let mut layer = if main && s.mic_needed {
         calling::mic_dialog(s, &k)
+    } else if main && s.camera_needed {
+        calling::camera_dialog(s, &k)
     } else if main && s.call_device_menu {
         calling::device_menu(s, &k)
     } else if main && s.settings_open && s.device_select.is_some() {
@@ -296,10 +298,20 @@ fn link(s: &State, k: &Kit) -> El {
     let mut card = col().gap(14.0).padding(24.0).radius(14.0).fill(k.c.bg_base).items_center()
         .child(text(tr!("关联到你的 Signal 账号", "Link your Signal account")).font(k.ty.body_medium).color(k.c.text_base))
         .child(text(tr!("手机 Signal → 设置 → 已关联设备 → 关联新设备，扫下面的码。想带上历史消息，扫码后在手机上选「转移消息记录」。", "On your phone: Signal → Settings → Linked devices → Link new device, then scan this code. To bring your history, choose “Transfer message history” after scanning.")).font(k.ty.small).color(k.c.text_muted).wrap().max_w(380.0));
-    card = match &s.qr {
-        Some(modules) => card.child(qr(modules)),
-        None if s.linking => card.child(text(s.status.clone()).font(k.ty.small).color(k.c.text_muted).wrap().max_w(360.0)),
-        None => card.child(Button::new(tr!("生成关联二维码", "Show a linking code")).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.start_link()).build(k)),
+    card = match (&s.qr, &s.link_failed) {
+        // Each code lives 90 s (the server's limit) and a new one follows: scanned, it is to be
+        // confirmed on the phone within that.
+        (Some(modules), _) => card.child(qr(modules))
+            .child(text(tr!("每个码 90 秒内有效，过期会自动换新。扫码后请尽快在手机上确认。", "Each code works for 90 seconds, then a new one shows. Confirm on your phone soon after scanning.")).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().max_w(360.0)),
+        // The codes expired unscanned (each lives 90 s; a few came in turn): another on asking.
+        (None, Some(None)) => card.child(Button::new(tr!("刷新二维码", "Refresh code")).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.start_link()).build(k)),
+        // It failed: Signal's words, what went wrong, and a retry.
+        (None, Some(Some(e))) => card
+            .child(text(tr!("无法加载此二维码。请检查您的网络连接并重试。", "The QR code couldn't load. Check your connection and try again.")).font(k.ty.small).color(k.c.text_base).wrap().max_w(360.0))
+            .child(text(e.clone()).font(k.ty.text_xsmall).color(k.c.text_muted).wrap_anywhere().max_w(360.0))
+            .child(Button::new(tr!("重试", "Retry")).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.start_link()).build(k)),
+        (None, None) if s.linking => card.child(text(s.status.clone()).font(k.ty.small).color(k.c.text_muted).wrap().max_w(360.0)),
+        (None, None) => card.child(Button::new(tr!("生成关联二维码", "Show a linking code")).variant(ButtonVariant::Contrast).on_press(|s: &mut State| s.start_link()).build(k)),
     };
     center(k, card)
 }

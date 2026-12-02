@@ -6,8 +6,13 @@
 //!
 //! JSON lines: commands on stdin, events on stdout (logs on stderr; SR_CALL_LOG=info for more).
 //!
-//!     sr-call <our device id> [--no-audio] [--levels] [--mic <id>] [--speaker <id>]
-//!     sr-call --devices          (prints the microphones and speakers, one "devices" line, and exits)
+//!     sr-call <our device id> [--no-audio] [--levels] [--mic <id>] [--speaker <id>] [--camera <id>] [--frames <socket>]
+//!     sr-call --devices          (prints the microphones, speakers and cameras, one "devices" line, and exits)
+//!     sr-call --camera-access    (prints {"ev":"camera_access","access":"granted|denied|restricted|undetermined"})
+//!     sr-call --camera-request   (asks macOS for the camera, waits, prints the same line)
+//!
+//! `--frames`: sr's Unix socket for video frames (theirs, and our camera's for its preview);
+//! see `frames.rs`.
 //!
 //! In:  {"cmd":"call","peer":"<aci>","call_id":1,"video":false}
 //!      {"cmd":"proceed","call_id":1,"hide_ip":false,"ice":[{"username":"","password":"","hostname":"","urls":["turn:…"]}]}
@@ -16,10 +21,12 @@
 //!      {"cmd":"mute","on":true}
 //!      {"cmd":"mic","id":"…"} | {"cmd":"speaker","id":"…"}          (switch devices during a call)
 //!      {"cmd":"signal","from":"<aci>","device":1,"call_id":1,"age_ms":0,"their_key":"<hex>","our_key":"<hex>","msg":{…}}
+//!      {"cmd":"camera","on":true[,"id":"…"]}  (our camera on or off: sent, and told to the other side; `id` another camera)
 //!      {"cmd":"video","w":640,"h":360,"fps":30} | {"cmd":"snapshot","path":"…"}     (a generated picture; a received frame saved)
 //!      {"cmd":"quit"}
 //! Out: {"ev":"ready","device":1}
-//!      {"ev":"devices","inputs":[{"id":"…","name":"…"}],"outputs":[…],"input":"<id in use>","output":"…","default_input":"…","default_output":"…"}
+//!      {"ev":"devices","inputs":[{"id":"…","name":"…"}],"outputs":[…],"cameras":[…],"input":"<id in use>","output":"…","camera":"…","default_input":"…","default_output":"…","default_camera":"…"}
+//!      {"ev":"camera","on":true} | {"ev":"camera","on":false,"error":"…"}   (it couldn't start)
 //!      {"ev":"signal","to":"<aci>","to_device":null,"call_id":1,"msg":{…}}
 //!      {"ev":"state","peer":"<aci>","call_id":1,"state":"incoming|outgoing|ringing|connecting|connected|ended|rejected|concluded","media":"audio","reason":"RemoteHangup"}
 //!      {"ev":"remote_audio","on":true} | {"ev":"remote_video","on":true} | {"ev":"route","relayed":false}
@@ -59,6 +66,10 @@ use ringrtc::{
     },
 };
 use serde_json::{Value, json};
+
+#[cfg(target_os = "macos")]
+mod camera;
+mod frames;
 
 /// An event, one line on stdout.
 fn emit(event: Value) {
@@ -101,6 +112,13 @@ struct State {
     actor: Actor<Self>,
     /// The generated picture being sent: its size, the frame interval and how many went out.
     sending: Option<(u32, u32, Duration, u64)>,
+    /// Our camera, while it's on; `camera_id` is the one asked for (`None`: the system's).
+    #[cfg(target_os = "macos")]
+    camera: Option<camera::Camera>,
+    camera_id: Option<String>,
+    /// Whether we send video (the camera or the generated picture): told to the other side
+    /// once the call is connected, and again whenever it changes.
+    video_on: bool,
 }
 
 /// Counts the frames received, and saves one when asked.
@@ -114,10 +132,22 @@ static SNAPSHOT: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(Mutex::default
 
 impl VideoSink for Sink {
     fn on_video_frame(&self, _demux_id: DemuxId, frame: VideoFrame) {
+        // Upright, as the other side's camera was held.
+        let frame = frame.apply_rotation();
         let (w, h) = (frame.width(), frame.height());
         let n = self.frames.fetch_add(1, Ordering::Relaxed) + 1;
         if n % 30 == 0 {
             emit(json!({"ev": "video", "frames": n, "w": w, "h": h}));
+        }
+        // To sr, to draw: BGRA (RingRTC gives RGBA).
+        if frames::wanted() && w > 0 && h > 0 {
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            if frame.to_rgba(&mut px) {
+                for p in px.as_chunks_mut::<4>().0 {
+                    p.swap(0, 2);
+                }
+                frames::put(frames::Frame { kind: frames::THEIRS, format: frames::BGRA, w, h, data: px });
+            }
         }
         let Some(path) = SNAPSHOT.lock().unwrap().take() else { return };
         // What a UI would draw: the frame as RGBA.
@@ -142,7 +172,7 @@ fn save_png(path: &PathBuf, w: u32, h: u32, rgba: &[u8]) -> std::result::Result<
 impl Endpoint {
     /// `audio`: open a microphone and speakers (`choice`'s when they're there, else the
     /// system's; a call without any still connects).
-    fn start(device: DeviceId, audio: bool, levels: bool, choice: Choice, stopper: &Stopper) -> Result<Self> {
+    fn start(device: DeviceId, audio: bool, levels: bool, choice: Choice, camera_id: Option<String>, stopper: &Stopper) -> Result<Self> {
         let actor = Actor::start("endpoint".to_string(), stopper.clone(), move |actor| {
             let endpoint = Endpoint { device, actor: actor.clone() };
             // Real sockets (not the simulated network of RingRTC's own example).
@@ -150,7 +180,7 @@ impl Endpoint {
             // Devices before the call, as RingRTC's example does. None found (no microphone,
             // say) is said and the call goes on without.
             if audio {
-                match use_devices(&mut pcf, &choice) {
+                match use_devices(&mut pcf, &choice, camera_id.as_deref()) {
                     Ok(list) => emit(list),
                     Err(e) => emit(json!({"ev": "error", "what": format!("audio devices: {e}")})),
                 }
@@ -162,7 +192,23 @@ impl Endpoint {
             let video_track = pcf.create_outgoing_video_track(&video_source)?;
             audio_track.set_enabled(audio);
             video_track.set_enabled(false);
-            Ok(State { device, pcf, choice, call_manager, audio_track, video_track, video_source, sink: Sink { frames: Arc::default() }, levels, actor, sending: None })
+            Ok(State {
+                device,
+                pcf,
+                choice,
+                call_manager,
+                audio_track,
+                video_track,
+                video_source,
+                sink: Sink { frames: Arc::default() },
+                levels,
+                actor,
+                sending: None,
+                #[cfg(target_os = "macos")]
+                camera: None,
+                camera_id,
+                video_on: false,
+            })
         })?;
         Ok(Endpoint { device, actor })
     }
@@ -194,24 +240,31 @@ fn device_lists(pcf: &mut PeerConnectionFactory) -> Result<(AudioDeviceList, Aud
     }
 }
 
-/// The "devices" event: what there is, what is in use, and the system's defaults.
-fn devices(pcf: &mut PeerConnectionFactory, choice: &Choice) -> Result<Value> {
+/// The "devices" event: what there is, what is in use (`camera`: the one asked for), and the
+/// system's defaults.
+fn devices(pcf: &mut PeerConnectionFactory, choice: &Choice, camera: Option<&str>) -> Result<Value> {
     let (inputs, outputs) = device_lists(pcf)?;
     let list = |l: &AudioDeviceList| l.list.iter().map(|d| json!({"id": d.unique_id, "name": d.name})).collect::<Vec<_>>();
     let default = |l: &AudioDeviceList| l.default.default_for_voip().map(|d| d.unique_id);
     let in_use = |l: &AudioDeviceList, want: &Option<String>| want.clone().filter(|id| l.list.iter().any(|d| &d.unique_id == id)).or_else(|| default(l));
+    #[cfg(target_os = "macos")]
+    let (cameras, default_camera) = (camera::list(), camera::default_id());
+    #[cfg(not(target_os = "macos"))]
+    let (cameras, default_camera): (Vec<(String, String)>, Option<String>) = (Vec::new(), None);
+    let camera_in_use = camera.filter(|id| cameras.iter().any(|(c, _)| c == id)).map(str::to_string).or_else(|| default_camera.clone());
+    let cameras: Vec<Value> = cameras.into_iter().map(|(id, name)| json!({"id": id, "name": name})).collect();
     Ok(json!({
         "ev": "devices",
-        "inputs": list(&inputs), "outputs": list(&outputs),
-        "input": in_use(&inputs, &choice.mic), "output": in_use(&outputs, &choice.speaker),
-        "default_input": default(&inputs), "default_output": default(&outputs),
+        "inputs": list(&inputs), "outputs": list(&outputs), "cameras": cameras,
+        "input": in_use(&inputs, &choice.mic), "output": in_use(&outputs, &choice.speaker), "camera": camera_in_use,
+        "default_input": default(&inputs), "default_output": default(&outputs), "default_camera": default_camera,
     }))
 }
 
 /// Open the chosen microphone and speakers, or the system's when those aren't there (unplugged
 /// since they were picked). Says what's in use.
-fn use_devices(pcf: &mut PeerConnectionFactory, choice: &Choice) -> Result<Value> {
-    let listed = devices(pcf, choice)?;
+fn use_devices(pcf: &mut PeerConnectionFactory, choice: &Choice, camera: Option<&str>) -> Result<Value> {
+    let listed = devices(pcf, choice, camera)?;
     let (input, output) = (listed["input"].as_str(), listed["output"].as_str());
     let (Some(input), Some(output)) = (input, output) else {
         return Err(anyhow::anyhow!("no microphone or no speakers"));
@@ -262,16 +315,31 @@ impl State {
                     self.pcf.set_audio_playout_device_by_id(&id, 0)?;
                     self.choice.speaker = Some(id);
                 }
-                emit(devices(&mut self.pcf, &self.choice)?);
+                emit(devices(&mut self.pcf, &self.choice, self.camera_id.as_deref())?);
             }
             "signal" => self.received(c)?,
+            "camera" => {
+                // Another camera: the next start uses it (now, when ours is on).
+                if let Some(id) = c["id"].as_str()
+                    && self.camera_id.as_deref() != Some(id)
+                {
+                    self.camera_id = Some(id.to_string());
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.camera = None;
+                    }
+                }
+                self.set_camera(c["on"].as_bool() != Some(false));
+                if c["id"].is_string() {
+                    emit(devices(&mut self.pcf, &self.choice, self.camera_id.as_deref())?);
+                }
+            }
             "video" => {
                 let (w, h) = (c["w"].as_u64().unwrap_or(640) as u32, c["h"].as_u64().unwrap_or(360) as u32);
                 let every = Duration::from_millis(1000 / c["fps"].as_u64().unwrap_or(30).max(1));
                 self.video_track.set_enabled(true);
-                if let Ok(mut connection) = self.call_manager.active_connection() {
-                    connection.update_sender_status(signaling::SenderStatus { video_enabled: Some(true), ..Default::default() })?;
-                }
+                self.video_on = true;
+                self.tell_video();
                 let start = self.sending.is_none();
                 self.sending = Some((w, h, every, 0));
                 if start {
@@ -282,6 +350,51 @@ impl State {
             other => emit(json!({"ev": "error", "what": format!("unknown command {other:?}")})),
         }
         Ok(())
+    }
+
+    /// Our camera on or off: its frames go to the call (and to sr, for the preview), and the
+    /// other side is told. A camera that can't start says why and stays off.
+    fn set_camera(&mut self, on: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            if on && self.camera.is_none() {
+                let source = self.video_source.clone();
+                let on_frame: camera::OnFrame = Arc::new(move |w, h, nv12: &[u8]| {
+                    source.push_frame(VideoFrame::copy_from_slice(w, h, VideoPixelFormat::Nv12, nv12));
+                    if frames::wanted() {
+                        frames::put(frames::Frame { kind: frames::OURS, format: frames::NV12, w, h, data: nv12.to_vec() });
+                    }
+                });
+                match camera::Camera::start(self.camera_id.as_deref(), on_frame) {
+                    Ok(cam) => self.camera = Some(cam),
+                    Err(e) => {
+                        emit(json!({"ev": "camera", "on": false, "error": e}));
+                        return;
+                    }
+                }
+            } else if !on {
+                self.camera = None;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        if on {
+            emit(json!({"ev": "camera", "on": false, "error": "no camera here"}));
+            return;
+        }
+        self.video_on = on;
+        self.video_track.set_enabled(on);
+        self.tell_video();
+        emit(json!({"ev": "camera", "on": on}));
+    }
+
+    /// Tell the other side whether we send video (once there is a connection to tell).
+    fn tell_video(&mut self) {
+        if let Ok(mut connection) = self.call_manager.active_connection() {
+            let status = signaling::SenderStatus { video_enabled: Some(self.video_on), ..Default::default() };
+            if let Err(e) = connection.update_sender_status(status) {
+                emit(json!({"ev": "error", "what": format!("video status: {e}")}));
+            }
+        }
     }
 
     /// One frame of a picture that moves (a bar across a gradient), and the next one scheduled.
@@ -300,6 +413,13 @@ impl State {
             }
         }
         self.video_source.push_frame(VideoFrame::copy_from_slice(w, h, VideoPixelFormat::Rgba, &rgba));
+        // Its preview, as a camera's would be.
+        if frames::wanted() {
+            for p in rgba.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            frames::put(frames::Frame { kind: frames::OURS, format: frames::BGRA, w, h, data: rgba });
+        }
         self.sending = Some((w, h, every, n + 1));
         self.actor.send_delayed(every, |state| state.send_frame());
     }
@@ -395,6 +515,19 @@ impl CallStateHandler for Endpoint {
             event[k] = v.clone();
         }
         emit(event);
+        match state {
+            // Connected: the other side learns whether our video is on.
+            "connected" => self.actor.send(|state| state.tell_video()),
+            // Over: the camera goes off at once (its light with it).
+            "ended" | "rejected" => self.actor.send(|state| {
+                #[cfg(target_os = "macos")]
+                {
+                    state.camera = None;
+                }
+                state.video_on = false;
+            }),
+            _ => {}
+        }
         Ok(())
     }
 
@@ -452,9 +585,19 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let flag = |name: &str| args.iter().any(|a| a == name);
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    #[cfg(target_os = "macos")]
+    if flag("--camera-access") || flag("--camera-request") {
+        let access = if flag("--camera-request") && camera::access() == "undetermined" {
+            if camera::request() { "granted" } else { "denied" }
+        } else {
+            camera::access()
+        };
+        emit(json!({"ev": "camera_access", "access": access}));
+        return;
+    }
     if flag("--devices") {
         // Only the lists: nothing is opened.
-        let listed = PeerConnectionFactory::new(&pcf::AudioConfig::default(), false, "", None).and_then(|mut pcf| devices(&mut pcf, &Choice::default()));
+        let listed = PeerConnectionFactory::new(&pcf::AudioConfig::default(), false, "", None).and_then(|mut pcf| devices(&mut pcf, &Choice::default(), None));
         match listed {
             Ok(event) => emit(event),
             Err(e) => emit(json!({"ev": "error", "what": format!("devices: {e}")})),
@@ -463,8 +606,13 @@ fn main() {
     }
     let device = args.first().and_then(|a| a.parse::<DeviceId>().ok()).unwrap_or(1);
     let choice = Choice { mic: value("--mic"), speaker: value("--speaker") };
+    if let Some(path) = value("--frames")
+        && let Err(e) = frames::connect(&path)
+    {
+        emit(json!({"ev": "error", "what": format!("frames: {e}")}));
+    }
     let stopper = Stopper::new();
-    let endpoint = match Endpoint::start(device, !flag("--no-audio"), flag("--levels"), choice, &stopper) {
+    let endpoint = match Endpoint::start(device, !flag("--no-audio"), flag("--levels"), choice, value("--camera"), &stopper) {
         Ok(endpoint) => endpoint,
         Err(e) => {
             emit(json!({"ev": "error", "what": format!("start: {e}")}));

@@ -15,6 +15,8 @@ mod edit_tests;
 #[cfg(test)]
 mod sticker_tests;
 #[cfg(test)]
+mod gif_tests;
+#[cfg(test)]
 mod call_tests;
 #[cfg(test)]
 mod mem_tests;
@@ -73,6 +75,8 @@ pub struct Viewer {
 /// Pictures in messages decode no larger than a bubble draws them (360 pt), at 2×; the viewer
 /// decodes the whole picture while it shows it.
 const PHOTO_PT: f32 = 400.0;
+/// GIFs looping at once, at most (the rows near the screen rarely show more).
+const MAX_GIFS: usize = 12;
 /// The details page's media grid draws 132 pt cells.
 const GRID_PT: f32 = 132.0;
 /// Faces decode for the largest place they show (80 pt), at 2×.
@@ -274,6 +278,8 @@ pub struct State {
     /// QR modules of the provisioning link, row-major.
     pub qr: Option<Vec<Vec<bool>>>,
     pub linking: bool,
+    /// Linking stopped: `Some(None)` its codes expired unscanned, `Some(Some(e))` it failed.
+    pub link_failed: Option<Option<String>>,
     pub threads: Vec<ThreadRow>,
     pub contacts: Vec<ContactRow>,
     pub search: TextEdit,
@@ -478,6 +484,8 @@ pub struct State {
     visible: HashSet<String>,
     /// Every attachment of those rows: the ones whose bytes stay in memory.
     near: HashSet<String>,
+    /// The rows on screen (1-based, as `rows_visible` gets them): GIFs nearest them play first.
+    screen_rows: std::ops::Range<usize>,
     /// Attachments already asked into the disk cache (`Cmd::Prefetch`).
     prefetched: HashSet<String>,
     /// Pictures asked for whose bytes aren't downloaded: not asked for again every frame.
@@ -544,6 +552,10 @@ pub struct State {
     mic_wait: Option<(Arc<std::sync::Mutex<Option<rune::MicPermission>>>, MicFor)>,
     /// "允许访问麦克风": a call needs the microphone and macOS has it refused.
     pub mic_needed: bool,
+    /// Waiting on macOS about the camera (the helper asks it), for this.
+    camera_wait: Option<(Arc<std::sync::Mutex<Option<bool>>>, MicFor)>,
+    /// "允许访问摄像头": a video call needs the camera and macOS has it refused.
+    pub camera_needed: bool,
     /// Settings > Calls: the microphones and speakers, as the helper lists them (off the main
     /// thread; `None` until asked).
     pub call_devices: Option<Result<call::Devices, String>>,
@@ -594,6 +606,7 @@ impl Default for State {
             unlocking: false,
             qr: None,
             linking: false,
+            link_failed: None,
             threads: Vec::new(),
             contacts: Vec::new(),
             search: TextEdit::new(""),
@@ -726,6 +739,7 @@ impl Default for State {
             mounted: Default::default(),
             visible: HashSet::new(),
             near: HashSet::new(),
+            screen_rows: 0..0,
             prefetched: HashSet::new(),
             undecodable: HashSet::new(),
             sticker_bytes: HashMap::new(),
@@ -766,6 +780,8 @@ impl Default for State {
             call_device_menu: false,
             mic_wait: None,
             mic_needed: false,
+            camera_wait: None,
+            camera_needed: false,
             call_devices: None,
             call_devices_rx: None,
             device_select: None,
@@ -780,11 +796,19 @@ impl Default for State {
     }
 }
 
-/// What a call waits on the microphone for: placing one to a chat, or answering.
+/// What a call waits on the microphone (and, with video, the camera) for: placing one to a
+/// chat, answering (with our camera on or not), or turning the camera on during one.
 #[derive(Clone, Debug, PartialEq)]
 enum MicFor {
-    Place(String),
-    Answer,
+    Place(String, call::Media),
+    Answer { video: bool },
+    Camera,
+}
+
+impl MicFor {
+    fn wants_camera(&self) -> bool {
+        matches!(self, MicFor::Place(_, call::Media::Video) | MicFor::Answer { video: true } | MicFor::Camera)
+    }
 }
 
 /// What a send was, to send it again.
@@ -908,6 +932,7 @@ impl State {
 
     pub fn start_link(&mut self) {
         self.linking = true;
+        self.link_failed = None;
         self.cmd(Cmd::Link);
     }
 
@@ -1185,10 +1210,10 @@ impl State {
     /// How the call's helper is started for this device (it borrows nothing: it runs while
     /// `calls` is being changed).
     fn call_helper(&self) -> impl FnOnce(std::sync::mpsc::Sender<call::HelperEvent>) -> std::io::Result<call::Helper> + use<> {
-        let (device, waker) = (self.account.device_id, self.waker.clone());
-        let choice = call::Choice { mic: self.prefs.call_mic.clone(), speaker: self.prefs.call_speaker.clone() };
+        let (device, waker, video) = (self.account.device_id, self.waker.clone(), self.calls.video.clone());
+        let choice = call::Choice { mic: self.prefs.call_mic.clone(), speaker: self.prefs.call_speaker.clone(), camera: self.prefs.call_camera.clone() };
         move |events| {
-            call::Helper::start(device, true, &choice, events, move || {
+            call::Helper::start(device, true, &choice, Some(video), events, move || {
                 if let Some(w) = &waker {
                     w();
                 }
@@ -1211,16 +1236,89 @@ impl State {
 
     /// Call the person of the open chat (voice), once the microphone may be used.
     pub fn start_call(&mut self) {
+        self.place_call(call::Media::Audio);
+    }
+
+    /// A video call to the person of the open chat, once the microphone and camera may be used.
+    pub fn start_video_call(&mut self) {
+        self.place_call(call::Media::Video);
+    }
+
+    fn place_call(&mut self, media: call::Media) {
         if !self.can_call() {
             return;
         }
         let Some(key) = self.selected.clone() else { return };
-        self.with_mic(MicFor::Place(key));
+        self.with_mic(MicFor::Place(key, media));
     }
 
-    /// Answer the call that is ringing, once the microphone may be used.
+    /// Answer the call that is ringing (a video call with our camera on), once the microphone
+    /// (and camera) may be used.
     pub fn call_accept(&mut self) {
-        self.with_mic(MicFor::Answer);
+        let video = self.calls.call.as_ref().is_some_and(|c| c.media == call::Media::Video);
+        self.with_mic(MicFor::Answer { video });
+    }
+
+    /// Answer a video call with our camera off (Signal's "接听但不开视频").
+    pub fn call_accept_without_video(&mut self) {
+        self.with_mic(MicFor::Answer { video: false });
+    }
+
+    /// Our camera on or off during the call (on once macOS allows it).
+    pub fn call_camera(&mut self) {
+        let Some(c) = &self.calls.call else { return };
+        if c.camera {
+            let steps = self.calls.set_camera(false);
+            self.call_do(steps);
+        } else {
+            self.with_camera(MicFor::Camera);
+        }
+    }
+
+    /// Video needs the camera: ask macOS through the helper (it asks the person the first
+    /// time), off the main thread, and go on in `poll_camera`.
+    fn with_camera(&mut self, then: MicFor) {
+        // Tests and snapshots never touch the camera: they take it as allowed.
+        if cfg!(test) || rune::tooling::headless_run().is_some() {
+            self.camera_go(then, true);
+            return;
+        }
+        let answer = Arc::new(std::sync::Mutex::new(None));
+        let (slot, waker) = (answer.clone(), self.waker.clone());
+        std::thread::spawn(move || {
+            *slot.lock().unwrap() = Some(call::camera_access());
+            if let Some(w) = &waker {
+                w();
+            }
+        });
+        self.camera_wait = Some((answer, then));
+    }
+
+    fn poll_camera(&mut self) -> bool {
+        let Some((answer, _)) = &self.camera_wait else { return false };
+        let Some(ok) = *answer.lock().unwrap() else { return false };
+        let Some((_, then)) = self.camera_wait.take() else { return false };
+        self.camera_go(then, ok);
+        true
+    }
+
+    /// The camera's answer: a video call goes on with it, or (refused) a call is placed with
+    /// none but answered without video, and a dialog says how to allow it.
+    fn camera_go(&mut self, then: MicFor, ok: bool) {
+        if !ok {
+            prefs::diag("call: no camera access");
+            self.camera_needed = true;
+        }
+        match then {
+            MicFor::Place(..) if !ok => {}
+            MicFor::Answer { .. } if !ok => self.call_go(MicFor::Answer { video: false }),
+            MicFor::Camera if ok => {
+                let steps = self.calls.set_camera(true);
+                self.call_do(steps);
+            }
+            MicFor::Camera => {}
+            then => self.call_go(then),
+        }
     }
 
     /// A call needs the microphone: go on when macOS allows it, ask when it hasn't been asked
@@ -1262,26 +1360,41 @@ impl State {
     }
 
     fn mic_go(&mut self, then: MicFor) {
-        match then {
-            MicFor::Place(key) => {
-                let peer = key.trim_start_matches("c:").to_string();
-                let (hide_ip, start) = (self.call_hides_ip(&key), self.call_helper());
-                let steps = self.calls.place(&peer, call::Media::Audio, hide_ip, start);
-                if !steps.is_empty() {
-                    self.call_full = true;
-                    self.call_device_menu = false;
-                }
-                self.call_do(steps);
-            }
-            MicFor::Answer => {
-                let steps = self.calls.accept();
-                if !steps.is_empty() {
-                    self.call_full = true;
-                    self.call_device_menu = false;
-                }
-                self.call_do(steps);
-            }
+        if then.wants_camera() {
+            self.with_camera(then);
+        } else {
+            self.call_go(then);
         }
+    }
+
+    /// Place or answer the call, the microphone (and camera, for video) allowed.
+    fn call_go(&mut self, then: MicFor) {
+        let mut steps = match &then {
+            MicFor::Place(key, media) => {
+                let peer = key.trim_start_matches("c:").to_string();
+                let (hide_ip, start) = (self.call_hides_ip(key), self.call_helper());
+                let mut steps = self.calls.place(&peer, *media, hide_ip, start);
+                // Our camera shows from the start of a video call, as it rings.
+                if *media == call::Media::Video && !steps.is_empty() {
+                    steps.extend(self.calls.set_camera(true));
+                }
+                steps
+            }
+            MicFor::Answer { video } => self.calls.accept(*video),
+            MicFor::Camera => self.calls.set_camera(true),
+        };
+        if !steps.is_empty() && !matches!(then, MicFor::Camera) {
+            self.call_full = true;
+            self.call_device_menu = false;
+        }
+        steps.dedup();
+        self.call_do(steps);
+    }
+
+    /// System Settings at Privacy & Security > Camera.
+    pub fn open_camera_settings(&mut self) {
+        self.camera_needed = false;
+        let _ = std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Camera").spawn();
     }
 
     /// System Settings at Privacy & Security > Microphone.
@@ -1303,6 +1416,15 @@ impl State {
         self.set_prefs(|p| if mic { p.call_mic = id } else { p.call_speaker = id });
         if let Some(Ok(d)) = &mut self.call_devices {
             if mic { d.input = self.prefs.call_mic.clone() } else { d.output = self.prefs.call_speaker.clone() }
+        }
+    }
+
+    /// Another camera: for this call (when ours is on), and kept for the next ones.
+    pub fn pick_call_camera(&mut self, id: &str) {
+        self.calls.switch_camera(id);
+        self.set_prefs(|p| p.call_camera = Some(id.to_string()));
+        if let Some(Ok(d)) = &mut self.call_devices {
+            d.camera = self.prefs.call_camera.clone();
         }
     }
 
@@ -1331,6 +1453,7 @@ impl State {
             let there = |list: &[call::Device], id: &Option<String>| id.clone().filter(|id| list.iter().any(|x| &x.id == id));
             d.input = there(&d.inputs, &self.prefs.call_mic).or(d.default_input.clone());
             d.output = there(&d.outputs, &self.prefs.call_speaker).or(d.default_output.clone());
+            d.camera = there(&d.cameras, &self.prefs.call_camera).or(d.default_camera.clone());
         }
         self.call_devices = Some(listed);
         true
@@ -1513,6 +1636,7 @@ impl State {
             return false;
         }
         self.near = keys;
+        self.screen_rows = range.clone();
         self.visible = near.iter().filter(|a| a.is_visual()).map(|a| a.key.clone()).collect();
         self.release_media();
         // Load what the rows show: pictures' bytes, voice notes not yet measured, and a
@@ -1535,6 +1659,7 @@ impl State {
         for k in wanted {
             self.decode(&k);
         }
+        self.sync_gifs();
         // SR_MEM=1: what memory holds after each move, on stderr (`scripts/mem-check.sh`).
         if std::env::var_os("SR_MEM").is_some() {
             eprintln!("{}", self.memory().line());
@@ -1626,7 +1751,9 @@ impl State {
         if let Some(w) = &self.waker {
             player.set_waker(w.clone());
         }
-        player.set_muted(false);
+        // A GIF goes on looping, silently, large as in its bubble.
+        player.set_looping(a.is_gif());
+        player.set_muted(a.is_gif());
         player.play();
         self.video = Some(VideoView { key: a.key.clone(), player });
     }
@@ -1778,13 +1905,34 @@ impl State {
         }
     }
 
-    /// A GIF pauses and resumes in place.
-    pub fn toggle_gif(&mut self, key: &str) {
-        if let Some(p) = self.gifs.get(key) {
-            if p.is_playing() {
-                p.pause();
-            } else {
+    /// GIFs loop silently in their bubbles while sr has focus, as Signal's do: the ones the
+    /// rows near the screen show, from their files (a dozen at most). In the background they
+    /// pause; scrolled away, they go.
+    pub fn sync_gifs(&mut self) {
+        let mid = (self.screen_rows.start + self.screen_rows.end) / 2;
+        let mut wanted: Vec<(usize, String, std::path::PathBuf)> = self.msgs.iter().enumerate()
+            .flat_map(|(j, m)| m.pictures().map(move |a| (j + 1, a)))
+            .filter(|(_, a)| a.is_gif() && self.near.contains(&a.key))
+            .filter_map(|(row, a)| a.local.clone().or_else(|| self.media_files.get(&a.key).cloned()).map(|p| (row, a.key.clone(), p)))
+            .collect();
+        wanted.sort_by_key(|(row, ..)| row.abs_diff(mid));
+        wanted.truncate(MAX_GIFS);
+        self.gifs.retain(|k, _| wanted.iter().any(|(_, key, _)| key == k));
+        if self.focused {
+            for (_, key, path) in wanted {
+                self.gifs.entry(key).or_insert_with(|| {
+                    let p = rune::Player::file(path);
+                    p.set_looping(true);
+                    p.set_muted(true);
+                    p
+                });
+            }
+        }
+        for p in self.gifs.values() {
+            if self.focused && !p.is_playing() {
                 p.play();
+            } else if !self.focused && p.is_playing() {
+                p.pause();
             }
         }
     }
@@ -1796,13 +1944,8 @@ impl State {
         let Some(path) = voice::media_file(&a.key, bytes, ext) else { return };
         self.media_files.insert(a.key.clone(), path.clone());
         self.start_thumb(&a.key, &path);
-        // GIFs loop in place, a dozen at most (the rest play on a click).
-        if a.is_gif() && !self.gifs.contains_key(&a.key) && self.gifs.len() < 12 {
-            let p = rune::Player::file(path.clone());
-            p.set_looping(true);
-            p.set_muted(true);
-            p.play();
-            self.gifs.insert(a.key.clone(), p);
+        if a.is_gif() {
+            self.sync_gifs();
         }
         if self.play_video_after.as_deref() == Some(a.key.as_str()) {
             self.play_video_after = None;
@@ -2726,7 +2869,7 @@ impl State {
         self.sticker_recent.retain(|x| *x != st);
         self.sticker_recent.insert(0, st.clone());
         self.sticker_recent.truncate(16);
-        let att = Att { key: st.key(), kind: model::AttKind::Sticker, mime: "image/webp".into(), name: None, size: 0, dims: None, pointer: None, local: None, sticker: Some(st.clone()) };
+        let att = Att { key: st.key(), kind: model::AttKind::Sticker, mime: "image/webp".into(), name: None, size: 0, dims: None, pointer: None, local: None, sticker: Some(st.clone()), gif: false };
         self.next_local += 1;
         let local_id = format!("local-{}", self.next_local);
         let msg = Msg { id: local_id.clone(), ts: model::now_millis(), sender: tr!("我", "Me").into(), sender_aci: self.account.aci.clone(), mine: true, body: String::new(), atts: vec![att], quote: None, preview: None, reactions: Vec::new(), status: Status::Sending, expire_secs: 0, notice: false, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None };
@@ -3029,12 +3172,8 @@ impl State {
                 att.mime = "video/mp4".into();
                 att.name = None;
                 att.dims = Some((w, h));
-                // It loops in its bubble at once.
-                let player = rune::Player::file(p.clone());
-                player.set_looping(true);
-                player.set_muted(true);
-                player.play();
-                self.gifs.insert(att.key.clone(), player);
+                // It loops in its bubble as soon as its row shows (`sync_gifs`).
+                att.gif = true;
             }
             if att.kind == model::AttKind::Video {
                 self.start_thumb(&att.key.clone(), p);
@@ -3861,7 +4000,13 @@ impl State {
                     app.relaunch();
                 }
             }
+            Event::LinkFailed { error } => {
+                self.qr = None;
+                self.linking = false;
+                self.link_failed = Some(error);
+            }
             Event::LinkUrl(url) => {
+                self.link_failed = None;
                 self.qr = qrcode::QrCode::new(url.as_bytes()).ok().map(|code| {
                     let w = code.width();
                     let colors = code.to_colors();
@@ -4570,7 +4715,7 @@ fn app_key(s: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
             s.close_picker();
             return true;
         }
-        if std::mem::take(&mut s.mic_needed) || std::mem::take(&mut s.call_device_menu) || s.device_select.take().is_some() || std::mem::take(&mut s.agent_pick) || std::mem::take(&mut s.relink_ask) || s.sticker_pack.as_mut().is_some_and(|p| std::mem::take(&mut p.confirm_remove)) || s.sticker_pack.take().is_some() {
+        if std::mem::take(&mut s.mic_needed) || std::mem::take(&mut s.camera_needed) || std::mem::take(&mut s.call_device_menu) || s.device_select.take().is_some() || std::mem::take(&mut s.agent_pick) || std::mem::take(&mut s.relink_ask) || s.sticker_pack.as_mut().is_some_and(|p| std::mem::take(&mut p.confirm_remove)) || s.sticker_pack.take().is_some() {
             return true;
         }
         if s.chat_menu.take().is_some() || s.confirm_block.take().is_some() || s.msg_menu.take().is_some() || s.member_card.take().is_some() || s.confirm_delete_msg.take().is_some() || s.selecting.take().is_some() || s.info.take().is_some() || s.confirm_delete_chat.take().is_some() {
@@ -4656,6 +4801,7 @@ fn setup(s: &mut State, waker: Waker) {
     // Headless snapshots (`--snap --scene demo`) use fixture data and never touch the store.
     s.image_cache = Some(rune::ImageCache::new(waker.clone()));
     s.waker = Some(waker.clone());
+    s.calls.video.set_waker(waker.clone());
     if rune::tooling::headless_run().is_none() {
         // The app's own leftovers from its last run: decrypted media, pasted pictures. Only the
         // app: a headless run (snapshots, the release checks) shares the temporary folder with
@@ -4734,9 +4880,11 @@ fn lock_after(s: &State) -> std::time::Duration {
     std::time::Duration::from_secs(u64::from(s.prefs.lock_after_min) * 60)
 }
 
-/// App lock: remember when the window lost focus; lock if it was away long enough.
+/// App lock: remember when the window lost focus; lock if it was away long enough. GIFs
+/// play only while the window has focus.
 fn on_focus(s: &mut State, focused: bool, tx: &mut Tx) {
     s.focused = focused;
+    s.sync_gifs();
     if focused
         && !s.locked
         && let Some(key) = s.selected.clone()
@@ -4804,10 +4952,13 @@ fn demo_devices() -> call::Devices {
     call::Devices {
         inputs: vec![d("mic-mac", "MacBook Pro Microphone"), d("mic-pods", "AirPods Pro")],
         outputs: vec![d("spk-mac", "MacBook Pro Speakers"), d("spk-pods", "AirPods Pro"), d("spk-ext", "External Headphones")],
+        cameras: vec![d("cam-mac", "MacBook Pro Camera"), d("cam-desk", "Desk View Camera")],
         input: Some("mic-pods".into()),
         output: Some("spk-pods".into()),
+        camera: Some("cam-mac".into()),
         default_input: Some("mic-mac".into()),
         default_output: Some("spk-mac".into()),
+        default_camera: Some("cam-mac".into()),
     }
 }
 
@@ -5123,7 +5274,7 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     if s.settings_open && s.settings_page == SettingsPage::Calls && s.call_devices.is_none() {
         s.list_call_devices();
     }
-    call_moved |= s.poll_mic() | s.poll_call_devices();
+    call_moved |= s.poll_mic() | s.poll_camera() | s.poll_call_devices();
     // Sends waiting out a dropped connection go again when due.
     if let Some(wait) = s.send_due() {
         tx.wake_after(wait + std::time::Duration::from_millis(20));
@@ -5321,6 +5472,11 @@ fn main() {
                 if let Some(id) = s.msgs.iter().rev().find(|m| s.can_edit(m)).map(|m| m.id.clone()) {
                     s.start_edit(&id);
                 }
+            }),
+            // The link screen: its codes expired unscanned (SR_X=failed: linking failed).
+            ("link", |s| {
+                s.screen = Screen::Link;
+                s.link_failed = Some((std::env::var("SR_X").as_deref() == Ok("failed")).then(|| "Websocket error: connection reset".to_string()));
             }),
             ("unlinked", |s| {
                 // The server refused this device: the notice above the list (SR_X=ask: its
@@ -5650,20 +5806,30 @@ fn main() {
                     }
                     // A call with Bob: coming in, placed and ringing there, connected (full, small,
                     // muted, with its devices), over; his chat's call lines; the microphone refused.
-                    "call-idle" | "call-in" | "call-out" | "call-on" | "call-pill" | "call-muted" | "call-devices" | "call-ended" | "call-log" | "mic-needed" => {
+                    // With video: one coming in, ours ringing (our camera behind), connected (his
+                    // video, ours in the corner; his camera off), the camera refused.
+                    "call-idle" | "call-in" | "call-out" | "call-on" | "call-pill" | "call-muted" | "call-devices" | "call-ended" | "call-log" | "mic-needed" | "call-video-in" | "call-video-out" | "call-video" | "call-video-off" | "camera-needed" => {
                         s.replying = None;
                         s.account.device_id = 2;
                         s.selected = Some("c:b".into());
                         demo_call_chat(s);
                         let now = std::time::Instant::now();
                         let phase = match which.as_str() {
-                            "call-on" | "call-pill" | "call-muted" | "call-devices" => call::Phase::Connected { since: now - std::time::Duration::from_secs(192) },
+                            "call-on" | "call-pill" | "call-muted" | "call-devices" | "call-video" | "call-video-off" => call::Phase::Connected { since: now - std::time::Duration::from_secs(192) },
                             "call-ended" => call::Phase::Ended { at: now },
                             _ => call::Phase::Ringing,
                         };
-                        if !matches!(which.as_str(), "call-idle" | "call-log" | "mic-needed") {
-                            let mut c = call::Call::demo("b", which == "call-in", phase);
+                        if !matches!(which.as_str(), "call-idle" | "call-log" | "mic-needed" | "camera-needed") {
+                            let mut c = call::Call::demo("b", matches!(which.as_str(), "call-in" | "call-video-in"), phase);
                             c.muted = which == "call-muted";
+                            if which.starts_with("call-video") {
+                                c.media = call::Media::Video;
+                                c.camera = which != "call-video-in";
+                                c.remote_video = which == "call-video";
+                                // Test bars for the two cameras.
+                                let _ = s.calls.video.theirs.push_bytes(rune::native_surface::synthetic(640, 480, 0), 1);
+                                let _ = s.calls.video.ours.push_bytes(rune::native_surface::synthetic(640, 480, 3), 1);
+                            }
                             if which == "call-ended" {
                                 c.answered = true;
                                 c.reason = Some("RemoteHangup".into());
@@ -5676,6 +5842,7 @@ fn main() {
                             s.call_device_menu = true;
                         }
                         s.mic_needed = which == "mic-needed";
+                        s.camera_needed = which == "camera-needed";
                     }
                     // An update ready, with real notes (both languages; one shows).
                     "update" => {

@@ -61,6 +61,7 @@ make_bundle() {
   <key>LSApplicationCategoryType</key><string>public.app-category.social-networking</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>sr 使用麦克风录制语音消息和进行通话。(sr uses the microphone for voice messages and calls.)</string>
+  <key>NSCameraUsageDescription</key><string>sr 在视频通话中使用摄像头。(sr uses the camera for video calls.)</string>
 </dict></plist>
 PLIST
   rm -rf "$work"

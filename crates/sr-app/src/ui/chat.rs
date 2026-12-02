@@ -62,7 +62,9 @@ fn chat_pane(s: &State, k: &Kit) -> El {
     // At the right, as in Signal: call, search this chat, and the chat's menu.
     header = header.child(el().grow(1.0));
     if s.can_call() && s.calls.call.is_none() {
-        header = header.child(round_button(k, &icons::PHONE, tr!("语音通话", "Voice call"), false).key("call-button").on_press(|s: &mut State| s.start_call()));
+        header = header
+            .child(round_button(k, &icons::VIDEO, tr!("视频通话", "Video call"), false).key("video-call-button").on_press(|s: &mut State| s.start_video_call()))
+            .child(round_button(k, &icons::PHONE, tr!("语音通话", "Voice call"), false).key("call-button").on_press(|s: &mut State| s.start_call()));
     }
     header = header
         .child(round_button(k, &icons::SEARCH, tr!("搜索此聊天 (⌘⇧F)", "Search this chat (⌘⇧F)"), false).key("chat-search").on_press(|s: &mut State| s.search_chat()))
@@ -771,8 +773,9 @@ fn call_line(s: &State, k: &Kit, m: &Msg, kind: model::NoticeKind) -> El {
     use model::NoticeKind as N;
     let missed = kind == N::MissedCall;
     let tint = if missed { k.c.danger.fg } else { k.c.text_base };
+    let video = model::is_video_call_line(&m.body);
     let mut line = row().key(format!("call-line-{}", m.id)).gap(10.0).center_y().py(6.0).pl(14.0).pr(8.0).radius(14.0).max_w(520.0).fill(k.c.bg_button_neutral)
-        .child(icon(&icons::PHONE, 16.0).color(tint))
+        .child(icon(if video { &icons::VIDEO } else { &icons::PHONE }, 16.0).color(tint))
         .child(text(m.body.clone()).font(k.ty.text_xsmall_medium).color(tint).wrap_anywhere().min_w(0.0))
         .child(text(m.time_label()).font(k.ty.text_xsmall).color(k.c.text_muted));
     // One person's chat only (a group's call line has no one to call back).
@@ -782,7 +785,8 @@ fn call_line(s: &State, k: &Kit, m: &Msg, kind: model::NoticeKind) -> El {
     let action: Action = match call {
         Some(c) if c.peer == peer && crate::ui::calling::on_screen(c) => Some((tr!("回到通话", "Return to call"), |s: &mut State| s.call_full = true)),
         Some(_) => None,
-        None if !peer.is_empty() && s.can_call() => Some((if kind == N::CallOut { tr!("重拨", "Call again") } else { tr!("回拨", "Call back") }, |s: &mut State| s.start_call())),
+        // A video call's line calls back with video, as Signal's does.
+        None if !peer.is_empty() && s.can_call() => Some((if kind == N::CallOut { tr!("重拨", "Call again") } else { tr!("回拨", "Call back") }, if video { |s: &mut State| s.start_video_call() } else { |s: &mut State| s.start_call() })),
         None => None,
     };
     if let Some((label, go)) = action {
@@ -856,8 +860,9 @@ fn shows_frame(s: &State, a: &Att) -> bool {
     a.kind == AttKind::Video && (s.gifs.contains_key(&a.key) || first_frame(s, a).is_some())
 }
 
-/// A video in a bubble: its first frame with a play button (a GIF loops silently in place);
-/// a click plays it large. Not downloaded yet: its size, and a click downloads and plays.
+/// A video in a bubble: its first frame with a play button; a click plays it large. A GIF
+/// loops silently in place while sr has focus (its frame, without the button, otherwise).
+/// Not downloaded yet: its size, and a click downloads and plays.
 fn video_tile(s: &State, k: &Kit, a: &Att, max_w: f32, max_h: f32, exact_w: Option<f32>) -> El {
     let (mut w, mut h) = visual_size(s, a, max_w, max_h);
     if let Some(ew) = exact_w {
@@ -867,11 +872,16 @@ fn video_tile(s: &State, k: &Kit, a: &Att, max_w: f32, max_h: f32, exact_w: Opti
     let att = a.clone();
     let tile = el().size(w, h).fill(Color::BLACK).center().role("button").focusable(true);
     if let Some(p) = s.gifs.get(&a.key) {
-        let key = a.key.clone();
-        return tile.label("GIF").video(p, rune::SurfaceFit::Fill).on_press(move |s: &mut State| s.toggle_gif(&key));
+        return tile.label("GIF").video(p, rune::SurfaceFit::Fill).on_press(move |s: &mut State| s.play_video(&att));
+    }
+    let frame = first_frame(s, a);
+    if a.is_gif()
+        && let Some(f) = frame
+    {
+        return tile.label("GIF").pixels_fit(f.pixels(), rune::SurfaceFit::Fill).on_press(move |s: &mut State| s.play_video(&att));
     }
     let mut tile = tile.label(tr!("播放视频", "Play video")).on_press(move |s: &mut State| s.play_video(&att));
-    if let Some(f) = first_frame(s, a) {
+    if let Some(f) = frame {
         tile = tile.pixels_fit(f.pixels(), rune::SurfaceFit::Fill);
     }
     let note = if s.expired.contains(&a.key) {

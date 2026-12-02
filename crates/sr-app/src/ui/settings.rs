@@ -595,8 +595,9 @@ fn calls(s: &State, k: &Kit, body: El) -> El {
     match &s.call_devices {
         Some(Ok(d)) => {
             devices = devices
-                .child(setting(k, tr!("麦克风", "Microphone"), "", device_select(s, k, d, true).trigger(k)))
-                .child(setting(k, tr!("扬声器", "Speakers"), "", device_select(s, k, d, false).trigger(k)));
+                .child(setting(k, tr!("麦克风", "Microphone"), "", device_select(s, k, d, "mic").trigger(k)))
+                .child(setting(k, tr!("扬声器", "Speakers"), "", device_select(s, k, d, "speaker").trigger(k)))
+                .child(setting(k, tr!("摄像头", "Camera"), "", device_select(s, k, d, "camera").trigger(k)));
         }
         Some(Err(e)) => devices = devices.child(text(trf!("无法列出设备：{e}", "Couldn't list the devices: {e}")).font(k.ty.text_xsmall).color(k.c.text_muted).wrap_anywhere()),
         None => devices = devices.child(text(tr!("正在查找设备…", "Finding devices…")).font(k.ty.text_xsmall).color(k.c.text_muted)),
@@ -608,15 +609,18 @@ fn calls(s: &State, k: &Kit, body: El) -> El {
     body.child(ring).child(devices).child(relay)
 }
 
-/// The microphone (`mic`) or speakers list of Settings > Calls, by name; the system's default
-/// is marked so.
-fn device_select(s: &State, k: &Kit, d: &crate::call::Devices, mic: bool) -> Select {
+/// The microphone, speakers or camera list of Settings > Calls (`which`: "mic", "speaker",
+/// "camera"), by name; the system's default is marked so.
+fn device_select(s: &State, k: &Kit, d: &crate::call::Devices, which: &'static str) -> Select {
     let _ = k;
-    let (all, current, default) = if mic { (&d.inputs, &d.input, &d.default_input) } else { (&d.outputs, &d.output, &d.default_output) };
+    let (all, current, default) = match which {
+        "mic" => (&d.inputs, &d.input, &d.default_input),
+        "speaker" => (&d.outputs, &d.output, &d.default_output),
+        _ => (&d.cameras, &d.camera, &d.default_camera),
+    };
     let named: Vec<&crate::call::Device> = crate::call::Devices::named(all).collect();
     let names: Vec<String> = named.iter().map(|x| if default.as_deref() == Some(x.id.as_str()) { trf!("{}（默认）", "{} (default)", x.name) } else { x.name.clone() }).collect();
     let chosen = named.iter().position(|x| current.as_deref() == Some(x.id.as_str())).map(|i| names[i].clone());
-    let which: &'static str = if mic { "mic" } else { "speaker" };
     let ids: Vec<String> = named.iter().map(|x| x.id.clone()).collect();
     let labels = names.clone();
     Select::new(format!("device-{which}"), &names)
@@ -631,7 +635,10 @@ fn device_select(s: &State, k: &Kit, d: &crate::call::Devices, mic: bool) -> Sel
         .on_choose(move |s: &mut State, name: &str, _: &mut Tx| {
             s.device_select = None;
             if let Some(i) = labels.iter().position(|l| l == name) {
-                s.pick_call_device(mic, &ids[i]);
+                match which {
+                    "camera" => s.pick_call_camera(&ids[i]),
+                    _ => s.pick_call_device(which == "mic", &ids[i]),
+                }
             }
         })
 }
@@ -642,7 +649,7 @@ pub fn layer(s: &State, k: &Kit) -> Vec<El> {
     if s.settings_page == SettingsPage::Calls
         && let (Some(which), Some(Ok(d))) = (s.device_select, &s.call_devices)
     {
-        let _ = device_select(s, k, d, which == "mic").build(k, &mut layer);
+        let _ = device_select(s, k, d, which).build(k, &mut layer);
     }
     layer
 }

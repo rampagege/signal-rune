@@ -142,6 +142,8 @@ pub struct Att {
     pub local: Option<std::path::PathBuf>,
     /// A sticker's pack and place in it (a click opens the pack, as in Signal).
     pub sticker: Option<StickerRef>,
+    /// A GIF: a video with Signal's GIF flag, or one we're sending from the GIF picker.
+    pub gif: bool,
 }
 
 impl Att {
@@ -168,7 +170,7 @@ impl Att {
 
     /// A GIF (sent as a looping silent video, as Signal does).
     pub fn is_gif(&self) -> bool {
-        self.kind == AttKind::Video && self.pointer.as_ref().is_some_and(|p| p.flags.unwrap_or(0) & 8 != 0)
+        self.kind == AttKind::Video && self.gif
     }
 
     pub fn from_pointer(p: &AttachmentPointer, sticker: bool) -> Att {
@@ -188,6 +190,7 @@ impl Att {
             Some(d) if !d.is_empty() => hex::encode(d),
             _ => format!("{:?}", p.attachment_identifier),
         };
+        let gif = kind == AttKind::Video && p.flags.unwrap_or(0) & 8 != 0;
         Att {
             key,
             kind,
@@ -198,6 +201,7 @@ impl Att {
                 (Some(w), Some(h)) if w > 0 && h > 0 => Some((w, h)),
                 _ => None,
             },
+            gif,
             pointer: Some(p.clone()),
             local: None,
             sticker: None,
@@ -225,6 +229,7 @@ impl Att {
             pointer: None,
             local: Some(path.to_path_buf()),
             sticker: None,
+            gif: false,
         }
     }
 }
@@ -1099,6 +1104,11 @@ pub fn apply_aimed(msgs: &mut [Msg], a: &Aimed) -> bool {
             true
         }
     }
+}
+
+/// Whether a call's line (`call_line`'s words, in either language) is a video call's.
+pub fn is_video_call_line(body: &str) -> bool {
+    body.contains("视频") || body.contains("video")
 }
 
 /// A call in `content`: someone's offer, or a call the phone recorded (answered, missed,

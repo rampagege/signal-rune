@@ -217,6 +217,9 @@ pub enum Event {
     StickerImage { key: String, bytes: Vec<u8> },
     /// A pack asked for with `Cmd::StickerPack`; `None` when it couldn't be had.
     StickerPack { id: String, pack: Option<model::PackView> },
+    /// Linking stopped without a link: the codes expired unscanned (`error` none), or it
+    /// failed. The link screen offers another code.
+    LinkFailed { error: Option<String> },
     /// `Cmd::InstallPack` done: the pack is now installed or not; `ok` false when it failed
     /// (nothing changed).
     PackInstalled { id: String, install: bool, ok: bool },
@@ -362,26 +365,44 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
         Manager::load_registered(store).await?
     } else {
         out.send(Event::NeedLink);
-        loop {
-            match cmds.recv().await {
-                Some(Cmd::Link) => break,
-                Some(_) => continue,
-                None => return Ok(()),
-            }
+        if !link_asked(&mut cmds).await {
+            return Ok(());
         }
-        let (url_tx, url_rx) = oneshot::channel();
-        let o = out.clone();
-        let (linked, ()) = future::join(
-            Manager::link_secondary_device(store, SignalServers::Production, "sr (Mac)".into(), url_tx),
-            async move {
-                if let Ok(url) = url_rx.await {
-                    // Tell the phone this device can take a history transfer.
-                    o.send(Event::LinkUrl(format!("{url}{}", crate::transfer::LINK_CAPABILITIES)));
-                }
-            },
-        )
-        .await;
-        let m = linked.context(tr!("关联失败", "Linking failed"))?;
+        // Signal's server closes a linking code's connection after 90 s, and a phone that
+        // scans it then gets "the server returned an invalid response". So a code that
+        // expired unscanned makes way for a new one, a few times (as Signal Desktop rotates
+        // its code); then the person asks for one. Any other failure says so, with a retry.
+        let mut rotations = 0;
+        let m = loop {
+            let (url_tx, url_rx) = oneshot::channel();
+            let o = out.clone();
+            let (linked, ()) = future::join(
+                Manager::link_secondary_device(store.clone(), SignalServers::Production, "sr (Mac)".into(), url_tx),
+                async move {
+                    if let Ok(url) = url_rx.await {
+                        // Tell the phone this device can take a history transfer.
+                        o.send(Event::LinkUrl(format!("{url}{}", crate::transfer::LINK_CAPABILITIES)));
+                    }
+                },
+            )
+            .await;
+            let e = match linked {
+                Ok(m) => break m,
+                Err(e) => e,
+            };
+            let expired = link_expired(&e);
+            if expired && rotations + 1 < LINK_ROTATIONS {
+                rotations += 1;
+                crate::prefs::diag(&format!("link: the code expired unscanned; a new one ({rotations})"));
+                continue;
+            }
+            crate::prefs::diag(&format!("link: {}", if expired { "the codes expired unscanned".to_string() } else { format!("failed: {e}") }));
+            out.send(Event::LinkFailed { error: (!expired).then(|| format!("{e}")) });
+            if !link_asked(&mut cmds).await {
+                return Ok(());
+            }
+            rotations = 0;
+        };
         // The phone offered a history transfer: import it before anything else arrives.
         if let Some(eph) = m.registration_data().ephemeral_backup_key() {
             out.send(Event::Linked);
@@ -1939,6 +1960,27 @@ async fn find_messages(manager: &Manager<SqliteStore, Registered>, names: &Names
     hits
 }
 
+/// Linking codes shown in a row before the person asks for another (Signal Desktop's six).
+const LINK_ROTATIONS: u32 = 6;
+
+/// Wait for "show a linking code"; false when the app is gone.
+async fn link_asked(cmds: &mut tmpsc::UnboundedReceiver<Cmd>) -> bool {
+    loop {
+        match cmds.recv().await {
+            Some(Cmd::Link) => return true,
+            Some(_) => continue,
+            None => return false,
+        }
+    }
+}
+
+/// A linking attempt that ended with its code unscanned: the server closed the code's
+/// connection (it does after 90 s) before a phone sent anything.
+fn link_expired<E: std::error::Error>(e: &presage::Error<E>) -> bool {
+    use presage::libsignal_service::provisioning::ProvisioningError as P;
+    matches!(e, presage::Error::NoProvisioningMessageReceived | presage::Error::ProvisioningError(P::MissingMessage | P::WsClosing | P::WsError { .. }))
+}
+
 /// Installed packs come with their images; packs only met in chats (most recent first, up to a
 /// limit) are fetched from the sticker CDN and kept in the encrypted cache. Nothing is installed
 /// here unasked: installing also installs on the phone (only a pack's "添加表情" does).
@@ -2847,5 +2889,25 @@ mod edit_message_tests {
         // In a 1:1 chat, or with the original gone from the store: the words, no group.
         let dm = edited(None, "hi".into(), &[], 3, None);
         assert_eq!((dm.body.as_deref(), dm.timestamp, dm.group_v2.is_none()), (Some("hi"), Some(3), true));
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+    use presage::libsignal_service::provisioning::ProvisioningError as P;
+
+    type E = presage::Error<std::io::Error>;
+
+    /// A code whose connection the server closed unscanned is replaced; a failure isn't
+    /// taken for one (it is said, with a retry).
+    #[test]
+    fn an_unscanned_code_that_expired_is_told_apart() {
+        for expired in [E::NoProvisioningMessageReceived, E::ProvisioningError(P::MissingMessage), E::ProvisioningError(P::WsClosing), E::ProvisioningError(P::WsError { reason: "closed".into() })] {
+            assert!(link_expired(&expired), "{expired}");
+        }
+        for failed in [E::ProvisioningError(P::MissingUrl), E::ProvisioningError(P::MismatchedMac), E::LinkingError] {
+            assert!(!link_expired(&failed), "{failed}");
+        }
     }
 }
