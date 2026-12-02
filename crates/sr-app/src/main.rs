@@ -27,6 +27,7 @@ mod backend;
 mod cache;
 mod call;
 mod model;
+mod demo_art;
 mod prefs;
 mod secrets;
 mod shell;
@@ -4947,6 +4948,101 @@ fn on_focus(s: &mut State, focused: bool, tx: &mut Tx) {
     }
 }
 
+/// The README's picture (`readme` scene): the hiking group with what sr shows today, a shared
+/// photo with reactions, a voice note, a sticker; the list with a video call's line.
+/// Sample words in English in either language; the app's own words follow it.
+fn demo_readme(s: &mut State) {
+    demo(s);
+    s.replying = None;
+    s.composer = composer_edit("");
+    s.members.insert("g:1".into(), ["aci-A1", "aci-A2", "aci-Alice Wang", "aci-Bob", "aci-Carol", "me"].iter().map(|aci| (aci.to_string(), aci.to_string())).collect());
+    let now = model::now_millis();
+    let min = 60_000;
+    let row = |key: &str, title: &str, members: Option<u32>, ago: u64, preview: &str, mine: bool, status: Status, unread: u32| ThreadRow {
+        key: key.into(),
+        title: title.into(),
+        is_group: members.is_some(),
+        is_self: key == "c:me",
+        subtitle: match members {
+            Some(n) => trf!("{n} 位成员", "{n} members"),
+            None if key == "c:me" => tr!("官方聊天号", "Official chat").into(),
+            None => String::new(),
+        },
+        last_ts: now - ago,
+        preview: preview.into(),
+        last_mine: mine,
+        last_status: status,
+        unread,
+        left: false,
+    };
+    s.threads = vec![
+        row("g:1", "Weekend Hikers", Some(6), min, "See you at 8 at the north gate 👋", true, Status::Read, 0),
+        row("c:a", "Alice Wang", None, 12 * min, "Bringing the trail map 🧭", false, Status::Received, 2),
+        row("c:b", "Bob", None, 48 * min, tr!("拨出视频通话", "Outgoing video call"), false, Status::Received, 0),
+        row("c:me", tr!("备忘录", "Note to Self"), None, 95 * min, "Packing list: water, headlamp, snacks", true, Status::Read, 0),
+        row("g:2", "Climbing Gym", Some(14), 5 * 60 * min, "Carol: Tuesday 7 pm works for me", false, Status::Received, 0),
+        row("c:c", "Carol Diaz", None, 26 * 60 * min, "Thanks for the photos!", false, Status::Received, 0),
+    ];
+    s.selected = Some("g:1".into());
+    let msg = |id: &str, ago: u64, sender: &str, body: &str, status: Status| {
+        let mine = sender == "me";
+        Msg {
+            id: id.into(),
+            ts: now - ago,
+            sender: if mine { tr!("我", "Me").into() } else { sender.into() },
+            sender_aci: if mine { "me".into() } else { format!("aci-{sender}") },
+            mine,
+            body: body.into(),
+            atts: Vec::new(),
+            quote: None,
+            preview: None,
+            reactions: Vec::new(),
+            status,
+            expire_secs: 0,
+            notice: false,
+            ranges: Vec::new(),
+            edited: false,
+            deleted: false,
+            extra: model::Extra::None,
+        }
+    };
+    s.disk = cache::Cache::scratch();
+    let put = |s: &State, key: &str, bytes: &[u8]| {
+        if let Some(disk) = &s.disk {
+            disk.put(key, bytes);
+        }
+    };
+    let att = |key: &str, file: &str, size: usize, dims: (u32, u32), kind: model::AttKind| {
+        let mut a = Att::from_path(std::path::Path::new(file), size);
+        a.key = key.into();
+        a.local = None;
+        a.dims = Some(dims);
+        a.pointer = Some(Default::default());
+        a.kind = kind;
+        a
+    };
+    let react = |emoji: &str, who: &str| model::Reaction { emoji: emoji.into(), reactor_aci: format!("aci-{who}"), reactor: who.into() };
+
+    let photo_png = demo_art::sunrise(640, 400);
+    put(s, "readme-photo", &photo_png);
+    let mut photo = msg("r1", 70 * min, "Bob", "Last year's view from the top. Worth the early start 🏔️", Status::Received);
+    photo.atts = vec![att("readme-photo", "/demo/summit.png", photo_png.len(), (640, 400), model::AttKind::Image)];
+    photo.reactions = vec![react("❤️", "Alice Wang"), react("❤️", "Carol"), react("🔥", "me")];
+
+    let mut voice = msg("r3", 9 * min, "me", "", Status::Read);
+    voice.atts = vec![att("readme-voice", "/demo/voice.m4a", 48_000, (0, 0), model::AttKind::Voice)];
+    voice.atts[0].dims = None;
+    s.voice.insert("readme-voice".into(), voice::VoiceInfo { bars: demo_art::voice_bars(voice::BARS), duration: 14.0 });
+
+    let sticker_png = demo_art::summit_sticker(320);
+    put(s, "readme-sticker", &sticker_png);
+    let mut sticker = msg("r4", 4 * min, "Carol", "", Status::Received);
+    sticker.atts = vec![att("readme-sticker", "/demo/summit-sticker.png", sticker_png.len(), (320, 320), model::AttKind::Sticker)];
+
+    let last = msg("r5", min, "me", "See you at 8 at the north gate 👋", Status::Read);
+    s.msgs = vec![photo, voice, sticker, last];
+}
+
 /// Fictional data for headless layout checks.
 /// Bob's chat for the call scenes: a few words, then his calls' lines (English samples; the
 /// lines are the app's own words).
@@ -6140,6 +6236,7 @@ fn main() {
                 s.msgs.push(once);
                 s.msgs.push(base("o2", false, "Bob", "b", "", Extra::ViewOnce { viewed: true }, false));
             }),
+            ("readme", demo_readme),
             ("composer-empty", |s| {
                 demo(s);
                 s.replying = None;
