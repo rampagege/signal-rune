@@ -443,11 +443,19 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
         }
         Err(e) => out.send(Event::Notice(trf!("同步联系人失败：{e}", "Couldn't sync contacts: {e}"))),
     }
+    // Chats with someone still without a name: the one they gave themselves (their profile).
+    if fetch_names(&mut manager.clone(), &names).await {
+        names = load_names(&manager).await;
+        out.send(Event::Threads(threads(&manager, &names).await));
+        out.send(Event::Contacts(contacts(&manager, &names).await));
+    }
     let keys: Vec<String> = threads(&manager, &names).await.into_iter().map(|t| t.key).collect();
     tokio::task::spawn_local(backfill_receipts(manager.clone(), keys.clone(), names.clone(), out.clone()));
     tokio::task::spawn_local(avatars(manager.clone(), keys, names.clone(), out.clone()));
 
-    tokio::task::spawn_local(receive_forever(manager.clone(), names.clone(), out.clone()));
+    // Someone new named while receiving: the loop below reloads its names before the next command.
+    let names_stale = std::rc::Rc::new(std::cell::Cell::new(false));
+    tokio::task::spawn_local(receive_forever(manager.clone(), names.clone(), out.clone(), names_stale.clone()));
     let cache = std::rc::Rc::new(crate::cache::Cache::open());
     // Attachments downloading now (so one isn't fetched twice), and how many `Prefetch`
     // downloads run at once (what the screen asks for doesn't queue behind a whole chat).
@@ -482,6 +490,9 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
     let mut manager = manager;
     let mut searching: Option<tokio::task::JoinHandle<()>> = None;
     while let Some(cmd) = cmds.recv().await {
+        if names_stale.replace(false) {
+            names = load_names(&manager).await;
+        }
         match cmd {
             Cmd::OpenThread(key) => {
                 if let Some(thread) = parse_key(&key) {
@@ -2218,8 +2229,10 @@ pub async fn open(path: &std::path::Path, passphrase: &str) -> anyhow::Result<Sq
     Ok(store)
 }
 
-async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: Names, out: Out) {
+async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, mut names: Names, out: Out, names_stale: std::rc::Rc<std::cell::Cell<bool>>) {
     let mut backoff = Duration::from_secs(1);
+    // People looked up once already (named or not).
+    let mut looked_up: std::collections::HashSet<presage::libsignal_service::prelude::Uuid> = std::collections::HashSet::new();
     loop {
         match manager.receive_messages().await {
             Ok(stream) => {
@@ -2232,6 +2245,24 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: N
                         Received::QueueEmpty => out.send(Event::Status(tr!("在线 · 已同步", "Online · synced").into())),
                         Received::DecryptionError(_) => {}
                         Received::Content(content) => {
+                            // Someone new (or the other side of a call we made elsewhere): their
+                            // name, before their message is shown by it.
+                            let mut who = vec![content.metadata.sender.raw_uuid()];
+                            if let Some((Some(Thread::Contact(id)), _)) = model::call_line(&content, &names) {
+                                who.push(id.raw_uuid());
+                            }
+                            for u in who {
+                                if names.me != Some(u) && !names.by_uuid.contains_key(&u) && looked_up.insert(u) {
+                                    let name = match stored_name(&manager, u).await {
+                                        Some(name) => Some(name),
+                                        None => fetched_name(&mut manager, u).await,
+                                    };
+                                    if let Some(name) = name {
+                                        names.by_uuid.insert(u, name);
+                                        names_stale.set(true);
+                                    }
+                                }
+                            }
                             // A message from someone is when their key would have changed.
                             note_key_change(&manager, &names, content.metadata.sender.raw_uuid(), &out).await;
                             // A call's signaling goes to the call (its offer also leaves a line in the chat, below).
@@ -2306,6 +2337,33 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, names: N
     }
 }
 
+/// What to call someone the names don't know yet, from the store: their contact's name (saved
+/// on first sight, or by a storage sync since), else their stored profile's, as Signal falls
+/// back to the name they gave themselves. None when there's nothing better than their id.
+async fn stored_name(manager: &Manager<SqliteStore, Registered>, uuid: presage::libsignal_service::prelude::Uuid) -> Option<String> {
+    let id = ServiceId::Aci(uuid.into());
+    if let Ok(Some(c)) = manager.store().contact_by_id(&id).await
+        && !c.name.trim().is_empty()
+    {
+        return Some(c.name);
+    }
+    let pk = manager.store().profile_key(&id).await.ok().flatten()?;
+    profile_display_name(manager.store().profile(uuid, pk).await.ok().flatten()?)
+}
+
+/// Their profile's name, fetched (and stored) with their profile key, for someone the store
+/// has no name for.
+async fn fetched_name(manager: &mut Manager<SqliteStore, Registered>, uuid: presage::libsignal_service::prelude::Uuid) -> Option<String> {
+    let pk = manager.store().profile_key(&ServiceId::Aci(uuid.into())).await.ok().flatten()?;
+    profile_display_name(manager.retrieve_profile_by_uuid(uuid, pk).await.ok()?)
+}
+
+fn profile_display_name(p: presage::libsignal_service::Profile) -> Option<String> {
+    let n = p.name?;
+    let name = model::combine_names(&n.given_name, n.family_name.as_deref().unwrap_or(""));
+    (!name.is_empty()).then_some(name)
+}
+
 async fn load_names(manager: &Manager<SqliteStore, Registered>) -> Names {
     let mut by_uuid = HashMap::new();
     if let Ok(contacts) = manager.store().contacts().await {
@@ -2340,12 +2398,56 @@ async fn load_names(manager: &Manager<SqliteStore, Registered>) -> Names {
             group_ids.insert(group_identifier(&key).to_vec(), key);
         }
     }
+    // Everyone else the app shows (one-to-one chats, group members) by the name they gave
+    // themselves, when their profile is stored.
+    let mut unnamed: Vec<presage::libsignal_service::prelude::Uuid> = Vec::new();
+    if let Ok(contacts) = manager.store().contacts().await {
+        unnamed.extend(contacts.flatten().filter(|c| c.name.trim().is_empty()).map(|c| c.uuid));
+    }
+    unnamed.extend(crate::prefs::Known::load().threads.iter().filter_map(|k| k.strip_prefix("c:")).filter_map(|u| presage::libsignal_service::prelude::Uuid::parse_str(u).ok()));
+    if let Ok(groups) = manager.store().groups().await {
+        for (_, g) in groups.flatten() {
+            unnamed.extend(g.members.iter().map(|m| ServiceId::Aci(m.aci).raw_uuid()));
+        }
+    }
+    let me = manager.registration_data().service_ids.aci;
     for (uuid, name) in crate::prefs::Known::load().names {
         if let Ok(u) = presage::libsignal_service::prelude::Uuid::parse_str(&uuid) {
             by_uuid.entry(u).or_insert(name);
         }
     }
-    Names { me: Some(manager.registration_data().service_ids.aci), by_uuid, group_ids }
+    for u in unnamed {
+        if u != me
+            && !by_uuid.contains_key(&u)
+            && let Some(name) = stored_name(manager, u).await
+        {
+            by_uuid.insert(u, name);
+        }
+    }
+    Names { me: Some(me), by_uuid, group_ids }
+}
+
+/// One-to-one chats with no name yet: their profile's, fetched (a few dozen at most). True
+/// when any came.
+async fn fetch_names(manager: &mut Manager<SqliteStore, Registered>, names: &Names) -> bool {
+    let keys: Vec<String> = threads(manager, names).await.into_iter().map(|t| t.key).collect();
+    let mut found = 0;
+    for key in keys.iter().take(400) {
+        let Some(u) = key.strip_prefix("c:").and_then(|u| presage::libsignal_service::prelude::Uuid::parse_str(u).ok()) else { continue };
+        if names.me == Some(u) || names.by_uuid.contains_key(&u) {
+            continue;
+        }
+        if fetched_name(manager, u).await.is_some() {
+            found += 1;
+        }
+        if found >= 40 {
+            break;
+        }
+    }
+    if found > 0 {
+        crate::prefs::diag(&format!("names: {found} from profiles"));
+    }
+    found > 0
 }
 
 async fn threads(manager: &Manager<SqliteStore, Registered>, names: &Names) -> Vec<ThreadRow> {
@@ -2407,7 +2509,15 @@ async fn thread_row(manager: &Manager<SqliteStore, Registered>, thread: &Thread,
     let mut left = false;
     let (title, subtitle, is_group) = match thread {
         _ if is_self => (tr!("备忘录", "Note to Self").to_string(), tr!("官方聊天号", "Official chat").to_string(), false),
-        Thread::Contact(id) => (names.name(&id.raw_uuid()), String::new(), false),
+        Thread::Contact(id) => {
+            let u = id.raw_uuid();
+            let title = match names.by_uuid.get(&u) {
+                Some(name) => name.clone(),
+                // Saved since the names were loaded (a first message, a storage sync).
+                None => stored_name(manager, u).await.unwrap_or_else(|| names.name(&u)),
+            };
+            (title, String::new(), false)
+        }
         Thread::Group(key) => match store.group(*key).await.ok().flatten() {
             Some(g) => {
                 left = names.me.is_some_and(|me| !g.members.iter().any(|m| ServiceId::Aci(m.aci).raw_uuid() == me));
@@ -2909,5 +3019,26 @@ mod link_tests {
         for failed in [E::ProvisioningError(P::MissingUrl), E::ProvisioningError(P::MismatchedMac), E::LinkingError] {
             assert!(!link_expired(&failed), "{failed}");
         }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+    use presage::libsignal_service::{Profile, profile_name::ProfileName};
+
+    fn profile(given: &str, family: Option<&str>) -> Profile {
+        Profile { name: Some(ProfileName { given_name: given.into(), family_name: family.map(Into::into) }), about: None, about_emoji: None, avatar: None, unrestricted_unidentified_access: false }
+    }
+
+    /// Someone known only by their profile is called by the name they gave themselves (written
+    /// as Signal writes it); an empty one is no name.
+    #[test]
+    fn a_profile_names_someone_unnamed() {
+        assert_eq!(profile_display_name(profile("Alice", Some("Wang"))).as_deref(), Some("Alice Wang"));
+        assert_eq!(profile_display_name(profile("雷", Some("李"))).as_deref(), Some("李雷"));
+        assert_eq!(profile_display_name(profile("Bob", None)).as_deref(), Some("Bob"));
+        assert_eq!(profile_display_name(profile(" ", None)), None);
+        assert_eq!(profile_display_name(Profile { name: None, ..profile("", None) }), None);
     }
 }
