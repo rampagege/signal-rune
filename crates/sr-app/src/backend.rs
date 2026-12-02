@@ -77,6 +77,8 @@ pub enum Cmd {
     /// Typing started/stopped in a thread (sent only if typing indicators are on).
     Typing { thread: String, started: bool },
     SetPrivacy { read_receipts: bool, typing: bool },
+    /// Connect again now (the notice's "点击以进行重连"), not after the rest of the wait.
+    Reconnect,
     /// Fill the sticker picker: installed packs and packs met in chats.
     LoadStickers,
     /// One pack for its preview (a sticker in a chat was clicked): answered with
@@ -455,7 +457,9 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
 
     // Someone new named while receiving: the loop below reloads its names before the next command.
     let names_stale = std::rc::Rc::new(std::cell::Cell::new(false));
-    tokio::task::spawn_local(receive_forever(manager.clone(), names.clone(), out.clone(), names_stale.clone()));
+    // Connect again at once, when asked (`Cmd::Reconnect`).
+    let again = std::rc::Rc::new(tokio::sync::Notify::new());
+    tokio::task::spawn_local(receive_forever(manager.clone(), names.clone(), out.clone(), names_stale.clone(), again.clone()));
     let cache = std::rc::Rc::new(crate::cache::Cache::open());
     // Attachments downloading now (so one isn't fetched twice), and how many `Prefetch`
     // downloads run at once (what the screen asks for doesn't queue behind a whole chat).
@@ -949,6 +953,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 let result = send_sticker(&mut manager, &thread, &sticker, ts, &cache).await;
                 out.send(send_result(thread, local_id, ts, result.err().map(|e| format!("{e:#}"))));
             }
+            Cmd::Reconnect => again.notify_one(),
             Cmd::SetPrivacy { read_receipts, typing } => {
                 let _ = manager.set_read_receipts(read_receipts).await;
                 let _ = manager.set_typing_indicators(typing).await;
@@ -2229,14 +2234,31 @@ pub async fn open(path: &std::path::Path, passphrase: &str) -> anyhow::Result<Sq
     Ok(store)
 }
 
-async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, mut names: Names, out: Out, names_stale: std::rc::Rc<std::cell::Cell<bool>>) {
-    let mut backoff = Duration::from_secs(1);
+/// The waits between tries to connect, in seconds: Signal Desktop's.
+const RECONNECT_WAITS: [u64; 9] = [1, 2, 3, 5, 8, 13, 21, 34, 55];
+/// A try to connect still unanswered by then is given up (a dead route can hang it).
+const CONNECT_WITHIN: Duration = Duration::from_secs(30);
+
+/// Receive for as long as sr runs, connecting again when the connection drops: after a wait
+/// that grows with each failed try, or at once when asked (`again`) or when the network comes
+/// back (`way_back`), as Signal Desktop does.
+async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, mut names: Names, out: Out, names_stale: std::rc::Rc<std::cell::Cell<bool>>, again: std::rc::Rc<tokio::sync::Notify>) {
+    let mut tries = 0usize;
     // People looked up once already (named or not).
     let mut looked_up: std::collections::HashSet<presage::libsignal_service::prelude::Uuid> = std::collections::HashSet::new();
     loop {
-        match manager.receive_messages().await {
-            Ok(stream) => {
-                backoff = Duration::from_secs(1);
+        let wait = RECONNECT_WAITS[tries.min(RECONNECT_WAITS.len() - 1)];
+        let attempt = tokio::select! {
+            r = tokio::time::timeout(CONNECT_WITHIN, manager.receive_messages()) => r,
+            () = again.notified() => {
+                crate::prefs::diag("receive: connecting again now");
+                tries = 0;
+                continue;
+            }
+        };
+        match attempt {
+            Ok(Ok(stream)) => {
+                tries = 0;
                 crate::prefs::diag("receive: connected");
                 out.send(Event::Status(tr!("在线", "Online").into()));
                 pin_mut!(stream);
@@ -2321,19 +2343,61 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, mut name
                 crate::prefs::diag("receive: stream ended");
                 out.send(Event::Status(tr!("连接断开，正在重连…", "Disconnected, reconnecting…").into()));
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 // Refused as a device, not a network failure: as Signal Desktop does, stop
                 // and ask for a relink.
-                if model::deauthorized(&explain(&e)) {
+                let why = explain(&e);
+                if model::deauthorized(&why) {
                     crate::prefs::diag("receive: the server refused this device (unlinked); not reconnecting");
                     out.send(Event::Deauthorized);
                     return;
                 }
-                out.send(Event::Status(trf!("连接失败：{e}，{}s 后重试", "Couldn't connect: {e}; retrying in {}s", backoff.as_secs())));
+                crate::prefs::diag(&format!("receive: couldn't connect, again in {wait} s: {why}"));
+                out.send(Event::Status(trf!("连接失败：{e}，{wait}s 后重试", "Couldn't connect: {e}; retrying in {wait}s")));
+            }
+            Err(_) => {
+                crate::prefs::diag(&format!("receive: no answer in {} s, again in {wait} s", CONNECT_WITHIN.as_secs()));
+                out.send(Event::Status(trf!("连接失败：{} 秒内没有响应，{wait}s 后重试", "Couldn't connect: no answer in {} s; retrying in {wait}s", CONNECT_WITHIN.as_secs())));
             }
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(60));
+        // After a connection that dropped, the first wait (tries is 0 again).
+        let wait = RECONNECT_WAITS[tries.min(RECONNECT_WAITS.len() - 1)];
+        tries += 1;
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(wait)) => {}
+            () = again.notified() => {
+                crate::prefs::diag("receive: connecting again now");
+                tries = 0;
+            }
+            () = way_back() => {
+                crate::prefs::diag("receive: network back, connecting now");
+                tries = 0;
+            }
+        }
+    }
+}
+
+/// Where the connection goes; a plain TCP connection to it says the way there is open.
+const SERVER: &str = "chat.signal.org:443";
+const PROBE_EVERY: Duration = Duration::from_secs(3);
+
+/// While waiting to connect again: returns once the way to the server comes back after being
+/// gone (a TCP connection to it every few seconds, nothing sent), so sr connects at once then,
+/// as Signal Desktop does when the system says it's online again. A server that answers but
+/// won't take us never returns it: that waits out the back-off.
+async fn way_back() {
+    way_back_to(SERVER, PROBE_EVERY).await;
+}
+
+async fn way_back_to(addr: &str, every: Duration) {
+    let mut gone = false;
+    loop {
+        tokio::time::sleep(every).await;
+        let open = matches!(tokio::time::timeout(every, tokio::net::TcpStream::connect(addr)).await, Ok(Ok(_)));
+        if open && gone {
+            return;
+        }
+        gone |= !open;
     }
 }
 
@@ -2999,6 +3063,35 @@ mod edit_message_tests {
         // In a 1:1 chat, or with the original gone from the store: the words, no group.
         let dm = edited(None, "hi".into(), &[], 3, None);
         assert_eq!((dm.body.as_deref(), dm.timestamp, dm.group_v2.is_none()), (Some("hi"), Some(3), true));
+    }
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+
+    /// The way to the server (here a port on this Mac) closed, then open: it says so; open all
+    /// along (a server that won't take us), it never does.
+    #[test]
+    fn the_way_back_is_noticed() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+        rt.block_on(async {
+            let every = Duration::from_millis(40);
+            let open = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let addr = open.local_addr().expect("addr").to_string();
+            let along = tokio::time::timeout(Duration::from_millis(400), way_back_to(&addr, every)).await;
+            assert!(along.is_err(), "open all along: no way back to notice");
+
+            drop(open);
+            let back = tokio::spawn({
+                let addr = addr.clone();
+                async move { way_back_to(&addr, every).await }
+            });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!back.is_finished(), "still gone");
+            let _open = std::net::TcpListener::bind(&addr).expect("bind again");
+            tokio::time::timeout(Duration::from_secs(2), back).await.expect("noticed").expect("task");
+        });
     }
 }
 

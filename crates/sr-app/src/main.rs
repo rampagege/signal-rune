@@ -419,6 +419,8 @@ pub struct State {
     /// The person just sent something in the open chat: it goes down to it, wherever it was
     /// scrolled, as Signal goes to a message just sent.
     scroll_down: bool,
+    /// "点击以进行重连" pressed: "连接中……" shows for a few seconds, as Signal's does.
+    reconnecting_at: Option<std::time::Instant>,
     /// In-chat search: the chat the sidebar's search is limited to.
     pub search_in: Option<String>,
     /// Messages found for `hits_query`, newest first; `searching` while a newer query runs.
@@ -704,6 +706,7 @@ impl Default for State {
             unread_from: None,
             scroll_to_unread: false,
             scroll_down: false,
+            reconnecting_at: None,
             search_in: None,
             hits: Vec::new(),
             hits_query: String::new(),
@@ -1109,7 +1112,16 @@ impl State {
             return None;
         }
         let down = ["连接失败", "连接断开", "Couldn't connect", "Disconnected"].iter().any(|p| s.starts_with(p));
+        if down && self.reconnecting_at.is_some_and(|at| at.elapsed() < RECONNECTING_FOR) {
+            return Some(ConnNote::Connecting);
+        }
         Some(if down { ConnNote::Down(s) } else { ConnNote::Other(s) })
+    }
+
+    /// From the notice: connect again now, not after the rest of the wait.
+    pub fn reconnect(&mut self) {
+        self.reconnecting_at = Some(std::time::Instant::now());
+        self.cmd(Cmd::Reconnect);
     }
 
     /// From the list's notice: archive the store and relink on this Mac (the server has
@@ -5306,6 +5318,12 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     if std::mem::take(&mut s.scroll_down) {
         tx.scroll_to_bottom("scroller");
     }
+    if let Some(at) = s.reconnecting_at {
+        match RECONNECTING_FOR.checked_sub(at.elapsed()) {
+            Some(left) if !left.is_zero() => tx.wake_after(left),
+            _ => s.reconnecting_at = None,
+        }
+    }
     // Sends waiting out a dropped connection go again when due.
     if let Some(wait) = s.send_due() {
         tx.wake_after(wait + std::time::Duration::from_millis(20));
@@ -5376,8 +5394,13 @@ pub enum ConnNote<'a> {
     Unlinked,
     /// Down, retrying by itself: the status, with its error.
     Down(&'a str),
+    /// Down, and asked to connect again just now.
+    Connecting,
     Other(&'a str),
 }
+
+/// How long "连接中……" shows after "点击以进行重连" (Signal's five seconds).
+const RECONNECTING_FOR: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub fn starting_status() -> &'static str {
     tr!("启动中…", "Starting…")

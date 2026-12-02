@@ -19,7 +19,8 @@ chrono.workspace = true
 directories.workspace = true
 futures.workspace = true
 qrcode.workspace = true
-tokio.workspace = true
+# net: the way to the server, probed while waiting to connect again.
+tokio = { workspace = true, features = ["net"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 hex = "0.4"

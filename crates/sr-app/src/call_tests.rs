@@ -199,3 +199,18 @@ fn sending_goes_down_to_it() {
     s.send_out("c:other".into(), "local-2".into(), Outgoing::Text { text: "Fwd".into(), ranges: Vec::new(), quote: None });
     assert!(!s.scroll_down);
 }
+
+/// The connection down: the notice connects again at a click, says "连接中……" for a few
+/// seconds (as Signal's), then is the notice again if it's still down.
+#[test]
+fn the_notice_connects_again() {
+    let mut s = with_bob();
+    s.status = "连接断开，正在重连…".into();
+    assert!(matches!(s.conn_note(), Some(ConnNote::Down(_))));
+    s.reconnect();
+    assert!(matches!(s.conn_note(), Some(ConnNote::Connecting)));
+    s.reconnecting_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(6));
+    assert!(matches!(s.conn_note(), Some(ConnNote::Down(_))));
+    s.status = "在线".into();
+    assert!(s.conn_note().is_none());
+}

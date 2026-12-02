@@ -110,10 +110,10 @@ fn width(side: El, s: &State) -> El {
 fn conn_banner(s: &State, k: &Kit) -> Option<El> {
     use crate::ConnNote;
     let note = s.conn_note()?;
-    let notice = |glyph: &'static rune::Icon, title: &str, line: &str| {
-        let ink = Color::BLACK.alpha(0.88);
+    let ink = Color::BLACK.alpha(0.88);
+    let notice = |lead: El, title: &str, line: &str| {
         row().key("conn-note").mx(12.0).mb(8.0).px(12.0).py(10.0).gap(10.0).radius(10.0).fill(rune::oklch(0.88, 0.16, 95.0)).items_start()
-            .child(icon(glyph, 20.0).color(ink))
+            .child(lead)
             .child(col().gap(2.0).grow(1.0).min_w(0.0)
                 .child(text(title.to_string()).font(k.ty.small_medium).color(ink))
                 .child(text(line.to_string()).font(k.ty.text_xsmall).color(ink.alpha(0.75)).wrap()))
@@ -121,13 +121,20 @@ fn conn_banner(s: &State, k: &Kit) -> Option<El> {
     Some(match note {
         ConnNote::Unlinked => {
             let line = tr!("点击将 sr 与你的手机重新关联，以便继续收发消息。", "Click to relink sr to your phone to continue messaging.");
-            notice(&icons::UNLINK, tr!("未连接", "Unlinked"), line)
+            notice(icon(&icons::UNLINK, 20.0).color(ink), tr!("未连接", "Unlinked"), line)
                 .role("button").label(format!("{} {line}", tr!("未连接", "Unlinked"))).focusable(true)
                 .hover(rune::oklch(0.84, 0.16, 95.0))
                 .on_press(|s: &mut State| s.relink_ask = true)
         }
-        ConnNote::Down(raw) => notice(&icons::OFFLINE, tr!("已断开连接", "Disconnected"), tr!("检查网络连接状态，sr 会自动重连。", "Check your network connection; sr reconnects by itself."))
-            .role("status").help(raw.to_string()),
+        // Signal's: it reconnects by itself, and a click connects at once.
+        ConnNote::Down(raw) => {
+            let (title, line, act) = (tr!("已断开连接", "Disconnected"), tr!("检查网络连接状态", "Check your network connection."), tr!("点击以进行重连", "Click to reconnect."));
+            notice(icon(&icons::OFFLINE, 20.0).color(ink), title, &format!("{line}\n{act}"))
+                .role("button").label(format!("{title} {line} {act}")).help(raw.to_string()).focusable(true)
+                .hover(rune::oklch(0.84, 0.16, 95.0))
+                .on_press(|s: &mut State| s.reconnect())
+        }
+        ConnNote::Connecting => notice(rune_kit::Spinner::new().size(20.0).color(ink).build(k), tr!("连接中……", "Connecting..."), tr!("不应该太久", "Shouldn't be long")).role("status"),
         ConnNote::Other(raw) => row().key("conn-note").mx(12.0).mb(8.0).px(12.0).py(8.0).radius(10.0).fill(k.c.layer_01).role("status")
             .child(text(raw.to_string()).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0)),
     })
