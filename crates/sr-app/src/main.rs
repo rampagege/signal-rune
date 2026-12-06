@@ -1116,6 +1116,9 @@ impl State {
         if down && self.reconnecting_at.is_some_and(|at| at.elapsed() < RECONNECTING_FOR) {
             return Some(ConnNote::Connecting);
         }
+        if s.starts_with("正在同步消息") || s.starts_with("Syncing messages") {
+            return Some(ConnNote::Syncing(s));
+        }
         Some(if down { ConnNote::Down(s) } else { ConnNote::Other(s) })
     }
 
@@ -4059,6 +4062,85 @@ impl State {
                     }
                 }
             }
+            Event::Synced { threads, touched, incoming_ts, read_up_to, receipts, viewed_once, requests } => {
+                for id in viewed_once {
+                    self.mark_viewed_once(&id);
+                }
+                for (thread, accepted) in requests {
+                    if accepted {
+                        self.chat_sync.entry(thread).or_default().whitelisted = true;
+                    }
+                }
+                // Apply read syncs from our other devices first so unread counts exclude
+                // messages already read on the phone.
+                let mut marks_changed = false;
+                for (thread, ts) in &read_up_to {
+                    let mark = self.read_marks.entry(thread.clone()).or_default();
+                    if *ts > *mark {
+                        *mark = *ts;
+                        marks_changed = true;
+                    }
+                    if self.selected.as_deref() == Some(thread.as_str()) {
+                        self.start_expiry(*ts);
+                    }
+                    self.clear_notified(thread);
+                }
+                if marks_changed {
+                    prefs::save_read_marks(&self.read_marks);
+                }
+                let prev: HashMap<String, (u32, u64)> = self.threads.iter().map(|t| (t.key.clone(), (t.unread, t.last_ts))).collect();
+                let seen_key = (self.focused && !self.locked && !self.settings_open).then(|| self.selected.clone()).flatten();
+                self.threads = threads;
+                for t in &mut self.threads {
+                    let (old_unread, old_last_ts) = prev.get(&t.key).copied().unwrap_or((0, 0));
+                    let read_clears_old = read_up_to.get(&t.key).is_some_and(|&rts| rts >= old_last_ts);
+                    let base = if read_clears_old { 0 } else { old_unread };
+                    let mark = self.read_marks.get(&t.key).copied().unwrap_or(0);
+                    let fresh = incoming_ts.get(&t.key).map_or(0, |list| list.iter().filter(|&&ts| ts > mark).count() as u32);
+                    if seen_key.as_deref() == Some(t.key.as_str()) {
+                        t.unread = 0;
+                    } else {
+                        t.unread = base + fresh;
+                    }
+                    if self.prefs.marked_unread.contains(&t.key) {
+                        t.unread = t.unread.max(1);
+                    }
+                    if t.last_mine
+                        && let Some(st) = receipts.get(&t.last_ts).and_then(|r| Status::from_rank(*r))
+                    {
+                        t.last_status.advance(st);
+                    }
+                }
+                if !receipts.is_empty() {
+                    if self.outbox.values().any(|o| o.failed.is_none()) {
+                        for (&ts, &rank) in &receipts {
+                            if let Some(st) = Status::from_rank(rank) {
+                                self.early_receipts.entry(ts).or_insert(Status::Sent).advance(st);
+                            }
+                        }
+                    }
+                    for m in self.msgs.iter_mut().filter(|m| m.mine) {
+                        if let Some(st) = receipts.get(&m.ts).and_then(|r| Status::from_rank(*r)) {
+                            m.status.advance(st);
+                        }
+                    }
+                    model::carry_receipts_back(&mut self.msgs);
+                }
+                if self.selected.is_none() {
+                    if let Some(first) = self.threads.first().map(|t| t.key.clone()) {
+                        self.select(&first);
+                    }
+                } else if let Some(sel) = self.selected.clone()
+                    && touched.contains(&sel)
+                {
+                    if self.far_from_bottom {
+                        let mark = self.read_marks.get(&sel).copied().unwrap_or(0);
+                        let fresh = incoming_ts.get(&sel).map_or(0, |list| list.iter().filter(|&&ts| ts > mark).count() as u32);
+                        self.unseen_below += fresh;
+                    }
+                    self.cmd(Cmd::OpenThread(sel));
+                }
+            }
             Event::Members { thread, members, labels } => {
                 if self.selected.as_deref() == Some(thread.as_str()) {
                     self.name_places = ui::member_colors(members.iter().map(|(aci, _)| aci));
@@ -4154,6 +4236,11 @@ impl State {
                         self.thumbs.remove(k);
                     }
                     self.undecodable.clear();
+                    // Any row before the end changed (older history loaded, sliding window moved
+                    // after catch-up, or a message dropped/inserted): lay out the append-only
+                    // timeline fresh.
+                    let persisted = self.msgs.iter().filter(|m| !matches!(m.status, Status::Sending | Status::Failed(_)));
+                    let prefix_changed = !self.msgs.is_empty() && persisted.enumerate().any(|(i, old)| msgs.get(i).is_none_or(|new| new.id != old.id));
                     // Keep sends still in flight.
                     let pending: Vec<Msg> = self.msgs.drain(..).filter(|m| m.status == Status::Sending).collect();
                     self.request_atts(&msgs);
@@ -4164,9 +4251,7 @@ impl State {
                         self.read_marks.insert(thread.clone(), newest);
                         prefs::save_read_marks(&self.read_marks);
                     }
-                    // Older rows ahead of the loaded ones (the whole history, for a search
-                    // result): the append-only timeline lays out again.
-                    if self.msgs_first_ts.is_some_and(|first| msgs.first().is_some_and(|m| m.ts < first)) {
+                    if prefix_changed || self.msgs_first_ts.is_some_and(|first| msgs.first().is_some_and(|m| m.ts < first)) {
                         self.timeline_epoch += 1;
                     }
                     self.msgs_first_ts = msgs.first().map(|m| m.ts);
@@ -5499,6 +5584,8 @@ pub enum ConnNote<'a> {
     Down(&'a str),
     /// Down, and asked to connect again just now.
     Connecting,
+    /// Draining an offline backlog in the background (before `QueueEmpty`).
+    Syncing(&'a str),
     Other(&'a str),
 }
 

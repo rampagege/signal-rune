@@ -135,6 +135,9 @@ fn conn_banner(s: &State, k: &Kit) -> Option<El> {
                 .on_press(|s: &mut State| s.reconnect())
         }
         ConnNote::Connecting => notice(rune_kit::Spinner::new().size(20.0).color(ink).build(k), tr!("连接中……", "Connecting..."), tr!("不应该太久", "Shouldn't be long")).role("status"),
+        ConnNote::Syncing(raw) => row().key("conn-note").mx(12.0).mb(8.0).px(12.0).py(8.0).gap(8.0).radius(10.0).center_y().fill(k.c.layer_01).role("status")
+            .child(rune_kit::Spinner::new().size(14.0).color(k.c.text_muted).build(k))
+            .child(text(raw.to_string()).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0)),
         ConnNote::Other(raw) => row().key("conn-note").mx(12.0).mb(8.0).px(12.0).py(8.0).radius(10.0).fill(k.c.layer_01).role("status")
             .child(text(raw.to_string()).font(k.ty.text_xsmall).color(k.c.text_muted).wrap().grow(1.0).min_w(0.0)),
     })

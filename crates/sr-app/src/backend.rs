@@ -150,6 +150,17 @@ pub enum Event {
     Linked,
     Ready { threads: Vec<ThreadRow> },
     Threads(Vec<ThreadRow>),
+    /// Offline queue drained (`QueueEmpty`): everything that arrived while catching up, in one
+    /// settled update so the list, open chat and notifications stay calm during catch-up.
+    Synced {
+        threads: Vec<ThreadRow>,
+        touched: std::collections::HashSet<String>,
+        incoming_ts: HashMap<String, Vec<u64>>,
+        read_up_to: HashMap<String, u64>,
+        receipts: HashMap<u64, u8>,
+        viewed_once: Vec<String>,
+        requests: Vec<(String, bool)>,
+    },
     History { thread: String, msgs: Vec<Msg> },
     Incoming { thread: ThreadRow, msg: Msg },
     Reaction { thread: String, react: model::React },
@@ -422,7 +433,8 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
 
     let mut names = load_names(&manager).await;
     tidy_activity(&manager, &names).await;
-    out.send(Event::Ready { threads: threads(&manager, &names).await });
+    let mut list = threads(&manager, &names).await;
+    out.send(Event::Ready { threads: list.clone() });
     // Faces and badges from the last run, before any network: the list opens as it was left.
     faces::show_cached(&out);
     let reg = manager.registration_data();
@@ -440,18 +452,21 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
     match manager.sync_from_storage_service().await {
         Ok(()) => {
             names = load_names(&manager).await;
-            out.send(Event::Threads(threads(&manager, &names).await));
+            list = threads(&manager, &names).await;
+            out.send(Event::Threads(list.clone()));
             out.send(Event::Contacts(contacts(&manager, &names).await));
         }
         Err(e) => out.send(Event::Notice(trf!("同步联系人失败：{e}", "Couldn't sync contacts: {e}"))),
     }
     // Chats with someone still without a name: the one they gave themselves (their profile).
-    if fetch_names(&mut manager.clone(), &names).await {
+    let mut keys: Vec<String> = list.iter().map(|t| t.key.clone()).collect();
+    if fetch_names(&mut manager.clone(), &keys, &names).await {
         names = load_names(&manager).await;
-        out.send(Event::Threads(threads(&manager, &names).await));
+        list = threads(&manager, &names).await;
+        keys = list.iter().map(|t| t.key.clone()).collect();
+        out.send(Event::Threads(list));
         out.send(Event::Contacts(contacts(&manager, &names).await));
     }
-    let keys: Vec<String> = threads(&manager, &names).await.into_iter().map(|t| t.key).collect();
     tokio::task::spawn_local(backfill_receipts(manager.clone(), keys.clone(), names.clone(), out.clone()));
     tokio::task::spawn_local(avatars(manager.clone(), keys, names.clone(), out.clone()));
 
@@ -474,7 +489,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
     // Everyone's identity key as it is now: the first run remembers them, later ones notice
     // a change made while sr was closed.
     for uuid in names.by_uuid.keys() {
-        note_key_change(&manager, &names, *uuid, &out).await;
+        note_key_change(&manager, &names, *uuid, Some(&out)).await;
     }
 
     // A call's signaling goes out in the order RingRTC made it (the offer before its candidates).
@@ -502,7 +517,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 if let Some(thread) = parse_key(&key) {
                     // Their key may have changed with what we last sent them.
                     if let Thread::Contact(id) = &thread {
-                        note_key_change(&manager, &names, id.raw_uuid(), &out).await;
+                        note_key_change(&manager, &names, id.raw_uuid(), Some(&out)).await;
                     }
                     let msgs = history(&manager, &thread, &names).await;
                     out.send(Event::History { thread: key, msgs });
@@ -2239,6 +2254,118 @@ const RECONNECT_WAITS: [u64; 9] = [1, 2, 3, 5, 8, 13, 21, 34, 55];
 /// A try to connect still unanswered by then is given up (a dead route can hang it).
 const CONNECT_WITHIN: Duration = Duration::from_secs(30);
 
+/// Show the background-sync banner only when catch-up actually takes a moment (avoids
+/// flashing it on a nearly empty queue), then update it at a calm cadence.
+const CATCHUP_SHOW_AFTER: Duration = Duration::from_millis(300);
+const CATCHUP_SHOW_COUNT: usize = 15;
+const CATCHUP_REPORT_EVERY: Duration = Duration::from_millis(200);
+
+/// Everything gathered while draining the server's offline queue (before `QueueEmpty`),
+/// flushed to disk and the UI in one batch so the chat list, open chat and notifications
+/// stay calm until the queue is caught up.
+struct CatchUp {
+    started: std::time::Instant,
+    last_report: Option<std::time::Instant>,
+    envelopes: usize,
+    touched: std::collections::HashSet<String>,
+    incoming_ts: HashMap<String, Vec<u64>>,
+    known_threads: std::collections::HashSet<String>,
+    receipts: HashMap<u64, u8>,
+    receipts_by: Vec<(u64, String, u8)>,
+    read_up_to: HashMap<String, u64>,
+    viewed_once: Vec<String>,
+    requests: Vec<(String, bool)>,
+}
+
+impl CatchUp {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            started: now,
+            last_report: None,
+            envelopes: 0,
+            touched: Default::default(),
+            incoming_ts: Default::default(),
+            known_threads: Default::default(),
+            receipts: Default::default(),
+            receipts_by: Vec::new(),
+            read_up_to: Default::default(),
+            viewed_once: Vec::new(),
+            requests: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.envelopes == 0
+    }
+
+    fn record_receipt(&mut self, timestamps: &[u64], who: &str, rank: u8) {
+        for &ts in timestamps {
+            let e = self.receipts.entry(ts).or_default();
+            *e = (*e).max(rank);
+            self.receipts_by.push((ts, who.to_string(), rank));
+        }
+    }
+
+    fn record_read(&mut self, thread: String, ts: u64) {
+        let e = self.read_up_to.entry(thread).or_default();
+        *e = (*e).max(ts);
+    }
+
+    fn record_message(&mut self, thread: String, msg: &Msg) {
+        self.known_threads.insert(thread.clone());
+        self.touched.insert(thread.clone());
+        if !msg.mine && !msg.notice {
+            self.incoming_ts.entry(thread).or_default().push(msg.ts);
+        }
+    }
+
+    fn should_report(&mut self, now: std::time::Instant) -> bool {
+        if self.envelopes == 0 {
+            return false;
+        }
+        let due = match self.last_report {
+            None => self.envelopes >= CATCHUP_SHOW_COUNT || now.saturating_duration_since(self.started) >= CATCHUP_SHOW_AFTER,
+            Some(last) => now.saturating_duration_since(last) >= CATCHUP_REPORT_EVERY,
+        };
+        if due {
+            self.last_report = Some(now);
+        }
+        due
+    }
+
+    fn status_text(&self) -> String {
+        trf!("正在同步消息…（已处理 {} 条）", "Syncing messages… ({} so far)", self.envelopes)
+    }
+}
+
+async fn flush_catchup(catchup: CatchUp, manager: &Manager<SqliteStore, Registered>, names: &Names, out: &Out) {
+    if catchup.is_empty() {
+        return;
+    }
+    if !catchup.known_threads.is_empty() {
+        crate::prefs::Known::add_threads(catchup.known_threads);
+    }
+    crate::prefs::Receipts::raise_map(&catchup.receipts);
+    crate::prefs::ReceiptsBy::raise(&catchup.receipts_by);
+    crate::prefs::ViewedOnce::add_all(&catchup.viewed_once);
+    crate::prefs::diag(&format!(
+        "receive: caught up {} envelope(s) across {} chat(s) in {} ms",
+        catchup.envelopes,
+        catchup.touched.len(),
+        catchup.started.elapsed().as_millis(),
+    ));
+    let threads = threads(manager, names).await;
+    out.send(Event::Synced {
+        threads,
+        touched: catchup.touched,
+        incoming_ts: catchup.incoming_ts,
+        read_up_to: catchup.read_up_to,
+        receipts: catchup.receipts,
+        viewed_once: catchup.viewed_once,
+        requests: catchup.requests,
+    });
+}
+
 /// Receive for as long as sr runs, connecting again when the connection drops: after a wait
 /// that grows with each failed try, or at once when asked (`again`) or when the network comes
 /// back (`way_back`), as Signal Desktop does.
@@ -2261,10 +2388,19 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, mut name
                 tries = 0;
                 crate::prefs::diag("receive: connected");
                 out.send(Event::Status(tr!("在线", "Online").into()));
+                // Before the server's `QueueEmpty`, envelopes are an offline backlog: drain
+                // them quietly into the store and flush one settled update at `QueueEmpty`,
+                // so the sidebar, open chat and notifications don't thrash.
+                let mut catchup = Some(CatchUp::new(std::time::Instant::now()));
                 pin_mut!(stream);
                 while let Some(item) = stream.next().await {
                     match item {
-                        Received::QueueEmpty => out.send(Event::Status(tr!("在线 · 已同步", "Online · synced").into())),
+                        Received::QueueEmpty => {
+                            if let Some(c) = catchup.take() {
+                                flush_catchup(c, &manager, &names, &out).await;
+                            }
+                            out.send(Event::Status(tr!("在线 · 已同步", "Online · synced").into()));
+                        }
                         Received::DecryptionError(_) => {}
                         Received::Content(content) => {
                             // Someone new (or the other side of a call we made elsewhere): their
@@ -2285,12 +2421,54 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, mut name
                                     }
                                 }
                             }
-                            // A message from someone is when their key would have changed.
-                            note_key_change(&manager, &names, content.metadata.sender.raw_uuid(), &out).await;
-                            // A call's signaling goes to the call (its offer also leaves a line in the chat, below).
+                            // A call's signaling goes to the call (stale offers are ignored by age).
                             for signal in call_signals(&manager, &content).await {
                                 out.send(signal);
                             }
+                            if let Some(c) = catchup.as_mut() {
+                                c.envelopes += 1;
+                                if let Some(th) = note_key_change(&manager, &names, content.metadata.sender.raw_uuid(), None).await {
+                                    c.touched.insert(th);
+                                }
+                                if let Some((status, timestamps)) = model::receipt(&content, &names) {
+                                    let who = content.metadata.sender.raw_uuid().to_string();
+                                    c.record_receipt(&timestamps, &who, status.rank());
+                                } else if model::typing(&content, &names).is_some() {
+                                    // Stale offline typing indicators aren't shown.
+                                } else if let Some(reads) = model::read_sync(&content, &names) {
+                                    for (sender, ts) in reads {
+                                        if let Ok(Some(t)) = manager.store().thread_for_sender_and_timestamp(&ServiceId::Aci(sender.into()), ts).await {
+                                            c.record_read(thread_key(&t), ts);
+                                        }
+                                    }
+                                } else if let Some((thread, ..)) = model::edit(&content, &names) {
+                                    c.touched.insert(thread_key(&thread));
+                                } else if let Some((thread, _)) = model::remote_delete(&content, &names) {
+                                    c.touched.insert(thread_key(&thread));
+                                } else if let Some((thread, _)) = model::reaction(&content, &names) {
+                                    c.touched.insert(thread_key(&thread));
+                                } else if let Some((key, accepted)) = model::request_answered(&content, &names) {
+                                    c.requests.push((key, accepted));
+                                } else if let Some(id) = model::view_once_opened(&content, &names) {
+                                    c.viewed_once.push(id);
+                                } else if let Some((thread, aimed)) = model::aimed(&content, &names) {
+                                    let end = matches!(aimed, model::Aimed::End { .. });
+                                    c.touched.insert(thread_key(&thread));
+                                    if end && let Some((thread, msg)) = model::text_message(&content, &names) {
+                                        c.record_message(thread_key(&thread), &msg);
+                                    }
+                                } else if let Some((Some(thread), msg)) = model::call_line(&content, &names) {
+                                    c.record_message(thread_key(&thread), &msg);
+                                } else if let Some((thread, msg)) = model::text_message(&content, &names) {
+                                    c.record_message(thread_key(&thread), &msg);
+                                }
+                                if c.should_report(std::time::Instant::now()) {
+                                    out.send(Event::Status(c.status_text()));
+                                }
+                                continue;
+                            }
+                            // A message from someone is when their key would have changed.
+                            note_key_change(&manager, &names, content.metadata.sender.raw_uuid(), Some(&out)).await;
                             if let Some((status, timestamps)) = model::receipt(&content, &names) {
                                 crate::prefs::diag(&format!("receipt {:?} for {} message(s), newest {}", status, timestamps.len(), timestamps.iter().max().copied().unwrap_or(0)));
                                 crate::prefs::Receipts::raise(&timestamps, status.rank());
@@ -2339,6 +2517,10 @@ async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, mut name
                             }
                         }
                     }
+                }
+                // Dropped mid-catch-up: still show what already made it into the store.
+                if let Some(c) = catchup.take() {
+                    flush_catchup(c, &manager, &names, &out).await;
                 }
                 crate::prefs::diag("receive: stream ended");
                 out.send(Event::Status(tr!("连接断开，正在重连…", "Disconnected, reconnecting…").into()));
@@ -2493,8 +2675,7 @@ async fn load_names(manager: &Manager<SqliteStore, Registered>) -> Names {
 
 /// One-to-one chats with no name yet: their profile's, fetched (a few dozen at most). True
 /// when any came.
-async fn fetch_names(manager: &mut Manager<SqliteStore, Registered>, names: &Names) -> bool {
-    let keys: Vec<String> = threads(manager, names).await.into_iter().map(|t| t.key).collect();
+async fn fetch_names(manager: &mut Manager<SqliteStore, Registered>, keys: &[String], names: &Names) -> bool {
     let mut found = 0;
     for key in keys.iter().take(400) {
         let Some(u) = key.strip_prefix("c:").and_then(|u| presage::libsignal_service::prelude::Uuid::parse_str(u).ok()) else { continue };
@@ -2690,23 +2871,28 @@ fn with_key_changes(mut msgs: Vec<Msg>, thread: &Thread, names: &Names) -> Vec<M
 }
 
 /// Sees whether `uuid`'s identity key is the one sr last saw. A different one is a safety
-/// number change: a line for their chat, remembered so it shows again, and sent to the UI.
-async fn note_key_change(manager: &Manager<SqliteStore, Registered>, names: &Names, uuid: presage::libsignal_service::prelude::Uuid, out: &Out) {
+/// number change: a line for their chat, remembered so it shows again, and sent to the UI
+/// (unless `out` is `None` during catch-up, when the caller reloads the chat once).
+async fn note_key_change(manager: &Manager<SqliteStore, Registered>, names: &Names, uuid: presage::libsignal_service::prelude::Uuid, out: Option<&Out>) -> Option<String> {
     use presage::libsignal_service::protocol::{DeviceId, IdentityKeyStore as _, ProtocolAddress};
     use presage::store::Store as _;
     if names.me == Some(uuid) {
-        return;
+        return None;
     }
-    let Ok(device) = DeviceId::try_from(1u32) else { return };
+    let Ok(device) = DeviceId::try_from(1u32) else { return None };
     let address = ProtocolAddress::new(ServiceId::Aci(uuid.into()).service_id_string(), device);
-    let Ok(Some(identity)) = manager.store().aci_protocol_store().get_identity(&address).await else { return };
+    let Ok(Some(identity)) = manager.store().aci_protocol_store().get_identity(&address).await else { return None };
     if crate::prefs::Identities::changed(&uuid.to_string(), identity.public_key().public_key_bytes()) {
         let ts = model::now_millis();
         let thread = thread_key(&Thread::Contact(ServiceId::Aci(uuid.into())));
         crate::prefs::KeyChanges::add(&thread, ts);
         crate::prefs::diag("identity: a contact's safety number changed");
-        out.send(Event::KeyChanged { thread, msg: model::key_change_line(&names.name(&uuid), &uuid.to_string(), ts) });
+        if let Some(out) = out {
+            out.send(Event::KeyChanged { thread: thread.clone(), msg: model::key_change_line(&names.name(&uuid), &uuid.to_string(), ts) });
+        }
+        return Some(thread);
     }
+    None
 }
 
 /// A thread's newest messages: at least `want` of them when it has that many.
@@ -3133,5 +3319,58 @@ mod name_tests {
         assert_eq!(profile_display_name(profile("Bob", None)).as_deref(), Some("Bob"));
         assert_eq!(profile_display_name(profile(" ", None)), None);
         assert_eq!(profile_display_name(Profile { name: None, ..profile("", None) }), None);
+    }
+}
+
+#[cfg(test)]
+mod catchup_tests {
+    use super::*;
+
+    fn msg(ts: u64, mine: bool, notice: bool) -> Msg {
+        Msg { id: ts.to_string(), ts, sender: String::new(), sender_aci: String::new(), mine, body: "hi".into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Received, expire_secs: 0, notice, ranges: Vec::new(), edited: false, deleted: false, extra: model::Extra::None }
+    }
+
+    /// A tiny queue that drains fast doesn't flash the syncing banner; a bigger or slower one
+    /// reports at a throttled cadence.
+    #[test]
+    fn progress_banner_waits_for_a_real_backlog_and_throttles() {
+        let t0 = std::time::Instant::now();
+        let mut c = CatchUp::new(t0);
+        assert!(!c.should_report(t0), "empty queue never reports");
+        c.envelopes = 3;
+        assert!(!c.should_report(t0 + Duration::from_millis(50)), "small fast queue stays silent");
+        assert!(c.should_report(t0 + CATCHUP_SHOW_AFTER), "taking longer shows the banner");
+        assert!(!c.should_report(t0 + CATCHUP_SHOW_AFTER + Duration::from_millis(50)), "throttled");
+        assert!(c.should_report(t0 + CATCHUP_SHOW_AFTER + CATCHUP_REPORT_EVERY), "next tick reports");
+
+        let mut big = CatchUp::new(t0);
+        big.envelopes = CATCHUP_SHOW_COUNT;
+        assert!(big.should_report(t0 + Duration::from_millis(10)), "many envelopes show right away");
+    }
+
+    /// Receipts keep the highest rank per sent timestamp; read syncs keep the newest timestamp;
+    /// only non-mine non-notice messages count toward unread timestamps.
+    #[test]
+    fn catchup_merges_receipts_reads_and_incoming_timestamps() {
+        let mut c = CatchUp::new(std::time::Instant::now());
+        c.record_receipt(&[100, 200], "alice", 2);
+        c.record_receipt(&[100], "alice", 3);
+        c.record_receipt(&[100], "bob", 1);
+        assert_eq!(c.receipts.get(&100), Some(&3));
+        assert_eq!(c.receipts.get(&200), Some(&2));
+        assert_eq!(c.receipts_by.len(), 4);
+
+        c.record_read("c:a".into(), 50);
+        c.record_read("c:a".into(), 30);
+        c.record_read("c:a".into(), 90);
+        assert_eq!(c.read_up_to.get("c:a"), Some(&90));
+
+        c.record_message("c:a".into(), &msg(10, false, false));
+        c.record_message("c:a".into(), &msg(20, true, false));
+        c.record_message("c:a".into(), &msg(30, false, true));
+        c.record_message("c:a".into(), &msg(40, false, false));
+        assert!(c.known_threads.contains("c:a"));
+        assert!(c.touched.contains("c:a"));
+        assert_eq!(c.incoming_ts.get("c:a").map(Vec::as_slice), Some(&[10, 40][..]));
     }
 }

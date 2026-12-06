@@ -271,6 +271,21 @@ impl Known {
             k.save();
         }
     }
+
+    /// Add several thread keys in one read/write (offline catch-up).
+    pub fn add_threads(keys: impl IntoIterator<Item = String>) {
+        let mut k = Known::load();
+        let mut changed = false;
+        for key in keys {
+            if !k.threads.iter().any(|t| t == &key) {
+                k.threads.push(key);
+                changed = true;
+            }
+        }
+        if changed {
+            k.save();
+        }
+    }
 }
 
 /// Delivery state of our sent messages by sent timestamp: 1 sent, 2 delivered, 3 read.
@@ -292,6 +307,25 @@ impl Receipts {
         let mut changed = false;
         for ts in timestamps {
             let e = map.entry(*ts).or_insert(0);
+            if rank > *e {
+                *e = rank;
+                changed = true;
+            }
+        }
+        if changed && let Ok(json) = serde_json::to_vec(&map) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+
+    /// Raise each message timestamp's state in one read/write (offline catch-up).
+    pub fn raise_map(ranks: &std::collections::HashMap<u64, u8>) {
+        if ranks.is_empty() {
+            return;
+        }
+        let mut map = Self::load();
+        let mut changed = false;
+        for (&ts, &rank) in ranks {
+            let e = map.entry(ts).or_insert(0);
             if rank > *e {
                 *e = rank;
                 changed = true;
@@ -437,6 +471,21 @@ impl ViewedOnce {
         if set.insert(id.to_string())
             && let Ok(json) = serde_json::to_vec(&set)
         {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+
+    /// Record several opened view-once ids in one read/write (offline catch-up).
+    pub fn add_all(ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let mut set = Self::load();
+        let mut changed = false;
+        for id in ids {
+            changed |= set.insert(id.clone());
+        }
+        if changed && let Ok(json) = serde_json::to_vec(&set) {
             let _ = std::fs::write(Self::file(), json);
         }
     }

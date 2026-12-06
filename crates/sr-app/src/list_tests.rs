@@ -49,6 +49,10 @@ fn only_trouble_gets_a_notice() {
     assert!(matches!(s.conn_note(), Some(ConnNote::Down(_))));
     s.status = "已导入 120 条历史消息（3 个会话）".into();
     assert!(matches!(s.conn_note(), Some(ConnNote::Other(_))));
+    s.status = "正在同步消息…（已处理 42 条）".into();
+    assert_eq!(s.conn_note(), Some(ConnNote::Syncing("正在同步消息…（已处理 42 条）")));
+    s.status = "Syncing messages… (42 so far)".into();
+    assert_eq!(s.conn_note(), Some(ConnNote::Syncing("Syncing messages… (42 so far)")));
     s.unlinked = true;
     assert_eq!(s.conn_note(), Some(ConnNote::Unlinked));
 }
@@ -78,4 +82,126 @@ fn tests_keep_off_the_persons_files() {
     p.look = "forest".into();
     p.save();
     assert_eq!(crate::prefs::Prefs::load().look, "default", "nothing was written");
+}
+
+fn thread_row(key: &str, last_ts: u64, unread: u32, last_mine: bool) -> ThreadRow {
+    ThreadRow {
+        key: key.into(),
+        title: key.into(),
+        is_group: false,
+        is_self: false,
+        subtitle: String::new(),
+        last_ts,
+        preview: String::new(),
+        last_mine,
+        last_status: if last_mine { Status::Sent } else { Status::Received },
+        unread,
+        left: false,
+    }
+}
+
+fn sample_msg(id: &str, ts: u64, mine: bool) -> Msg {
+    Msg {
+        id: id.into(),
+        ts,
+        sender: String::new(),
+        sender_aci: String::new(),
+        mine,
+        body: id.into(),
+        atts: Vec::new(),
+        quote: None,
+        preview: None,
+        reactions: Vec::new(),
+        status: if mine { Status::Sent } else { Status::Received },
+        expire_secs: 0,
+        notice: false,
+        ranges: Vec::new(),
+        edited: false,
+        deleted: false,
+        extra: model::Extra::None,
+    }
+}
+
+/// One settled `Event::Synced` reconciles unread counts against phone read-syncs, applies
+/// receipts/requests, and reloads the open chat once instead of streaming envelopes one by one.
+#[test]
+fn synced_catchup_reconciles_unread_and_reloads_open_chat_once() {
+    let mut s = State::default();
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_ev_tx, ev_rx) = std::sync::mpsc::channel();
+    s.backend = Some(Handle { cmds: cmd_tx, events: ev_rx });
+    s.screen = Screen::Main;
+    s.focused = true;
+    s.selected = Some("c:open".into());
+    s.far_from_bottom = true;
+    s.msgs = vec![sample_msg("m1", 50, true)];
+    s.threads = vec![
+        thread_row("c:open", 50, 0, true),
+        thread_row("c:read_on_phone", 100, 4, false),
+        thread_row("c:mixed", 100, 2, false),
+    ];
+
+    s.apply(Event::Synced {
+        threads: vec![
+            thread_row("c:mixed", 220, 0, false),
+            thread_row("c:open", 200, 0, false),
+            thread_row("c:read_on_phone", 150, 0, false),
+        ],
+        touched: ["c:open", "c:mixed"].into_iter().map(String::from).collect(),
+        incoming_ts: HashMap::from([
+            ("c:open".into(), vec![180, 200]),
+            ("c:read_on_phone".into(), vec![120, 150]),
+            ("c:mixed".into(), vec![110, 130, 210, 220]),
+        ]),
+        read_up_to: HashMap::from([
+            ("c:read_on_phone".into(), 150),
+            ("c:mixed".into(), 150),
+        ]),
+        receipts: HashMap::from([(50, 3)]),
+        viewed_once: Vec::new(),
+        requests: vec![("c:mixed".into(), true)],
+    });
+
+    let unread = |k: &str| s.threads.iter().find(|t| t.key == k).unwrap().unread;
+    assert_eq!(unread("c:open"), 0, "open focused chat stays read");
+    assert_eq!(s.unseen_below, 2, "scrolled-up open chat tracks newly arrived messages below");
+    assert_eq!(unread("c:read_on_phone"), 0, "phone read-sync clears both old and queued unread");
+    assert_eq!(unread("c:mixed"), 2, "only messages newer than phone read-sync count as unread");
+    assert_eq!(s.msgs[0].status, Status::Read, "batched receipts advance open chat messages");
+    assert!(s.chat_sync.get("c:mixed").is_some_and(|c| c.whitelisted), "answered request applied");
+
+    let mut reloaded = Vec::new();
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if let Cmd::OpenThread(k) = cmd {
+            reloaded.push(k);
+        }
+    }
+    assert_eq!(reloaded, vec!["c:open"], "open touched chat reloads exactly once");
+}
+
+/// When a reloaded history shifts the window forward (after a large catch-up), the append-only
+/// timeline epoch bumps so rows lay out fresh instead of reusing shifted heights.
+#[test]
+fn history_reload_shifting_window_bumps_timeline_epoch() {
+    let mut s = State::default();
+    s.selected = Some("c:a".into());
+    s.apply(Event::History {
+        thread: "c:a".into(),
+        msgs: vec![sample_msg("m1", 10, false), sample_msg("m2", 20, false)],
+    });
+    let e0 = s.timeline_epoch;
+
+    // Pure append keeps the epoch steady.
+    s.apply(Event::History {
+        thread: "c:a".into(),
+        msgs: vec![sample_msg("m1", 10, false), sample_msg("m2", 20, false), sample_msg("m3", 30, false)],
+    });
+    assert_eq!(s.timeline_epoch, e0, "pure append keeps layout cache");
+
+    // Window shifted forward after many new messages: epoch bumps.
+    s.apply(Event::History {
+        thread: "c:a".into(),
+        msgs: vec![sample_msg("m2", 20, false), sample_msg("m3", 30, false), sample_msg("m4", 40, false)],
+    });
+    assert_eq!(s.timeline_epoch, e0 + 1, "shifted window resets append-only cache");
 }
