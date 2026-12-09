@@ -670,19 +670,34 @@ impl Msg {
         self.atts.iter().chain(self.quote.as_ref().and_then(|q| q.thumb.as_ref())).chain(self.preview.as_ref().and_then(|p| p.image.as_ref()))
     }
 
+    /// True when this deleted message has no preserved original content (only a blank
+    /// placeholder remains, e.g. deleted before sr kept originals).
+    pub fn is_deleted_placeholder(&self) -> bool {
+        self.deleted
+            && self.atts.is_empty()
+            && self.quote.is_none()
+            && self.preview.is_none()
+            && matches!(self.extra, Extra::None)
+            && (self.body.is_empty() || self.body == deleted_text() || self.body == admin_deleted_text())
+    }
+
     /// One line for the thread list.
     pub fn preview(&self) -> String {
         let text = self.body.lines().next().unwrap_or_default();
-        match &self.extra {
-            Extra::Poll(p) => return trf!("📊 投票：{}", "📊 Poll: {}", p.question),
-            Extra::Contacts(c) => return trf!("[联系人] {}", "[Contact] {}", c.first().map(|c| c.name.as_str()).unwrap_or_default()),
-            Extra::ViewOnce { .. } => return if self.atts.iter().any(|a| a.kind == AttKind::Video) { tr!("[一次性视频]", "[View-once video]").into() } else { tr!("[一次性照片]", "[View-once photo]").into() },
-            _ => {}
-        }
-        match self.atts.first() {
-            Some(a) if text.is_empty() => a.label(),
-            Some(a) => format!("{} {text}", a.label()),
-            None => text.to_string(),
+        let line = match &self.extra {
+            Extra::Poll(p) => trf!("📊 投票：{}", "📊 Poll: {}", p.question),
+            Extra::Contacts(c) => trf!("[联系人] {}", "[Contact] {}", c.first().map(|c| c.name.as_str()).unwrap_or_default()),
+            Extra::ViewOnce { .. } => if self.atts.iter().any(|a| a.kind == AttKind::Video) { tr!("[一次性视频]", "[View-once video]").into() } else { tr!("[一次性照片]", "[View-once photo]").into() },
+            _ => match self.atts.first() {
+                Some(a) if text.is_empty() => a.label(),
+                Some(a) => format!("{} {text}", a.label()),
+                None => text.to_string(),
+            },
+        };
+        if self.deleted && !self.is_deleted_placeholder() {
+            format!("{}{line}", tr!("[已删除] ", "[Deleted] "))
+        } else {
+            line
         }
     }
 }
@@ -1094,12 +1109,6 @@ pub fn apply_aimed(msgs: &mut [Msg], a: &Aimed) -> bool {
         }
         Aimed::AdminDelete { target_ts, target_aci } => {
             let Some(m) = msgs.iter_mut().find(|m| m.ts == *target_ts && m.sender_aci == *target_aci) else { return false };
-            m.body = admin_deleted_text().into();
-            m.atts.clear();
-            m.ranges.clear();
-            m.quote = None;
-            m.preview = None;
-            m.extra = Extra::None;
             m.deleted = true;
             true
         }

@@ -28,7 +28,7 @@ use presage::libsignal_service::push_service::{HttpAuthOverride, PushService};
 use presage::manager::Registered;
 use presage::proto::{AttachmentPointer, attachment_pointer::AttachmentIdentifier, data_message};
 use presage::store::{ContentsStore as _, Thread};
-use presage_store_sqlite::SqliteStore;
+use crate::store::AppStore;
 use protobuf::Message as _;
 
 /// The QR link's query addition that makes the phone offer the transfer.
@@ -39,7 +39,7 @@ pub struct Imported {
     pub chats: usize,
 }
 
-pub fn push_service(manager: &Manager<SqliteStore, Registered>) -> anyhow::Result<PushService> {
+pub fn push_service(manager: &Manager<AppStore, Registered>) -> anyhow::Result<PushService> {
     let reg = manager.registration_data();
     let pn = &reg.phone_number;
     let e164: libsignal_core::E164 = format!("+{}{}", pn.code().value(), pn.national().value()).parse().map_err(|e| anyhow::anyhow!("{}", trf!("手机号：{e:?}", "Phone number: {e:?}")))?;
@@ -105,7 +105,7 @@ enum Rec {
 }
 
 /// Whole flow: wait, download, decrypt, import. `status` reports progress to the UI.
-pub async fn run(manager: &Manager<SqliteStore, Registered>, eph: [u8; 32], status: &dyn Fn(String)) -> anyhow::Result<Option<Imported>> {
+pub async fn run(manager: &Manager<AppStore, Registered>, eph: [u8; 32], status: &dyn Fn(String)) -> anyhow::Result<Option<Imported>> {
     let mut push = push_service(manager)?;
     status(tr!("等待手机打包历史消息…（手机上请保持 Signal 打开）", "Waiting for the phone to pack the history… (keep Signal open on the phone)").into());
     let Some((cdn, key)) = wait_for_archive(&push, &|t| {
@@ -124,7 +124,7 @@ pub async fn run(manager: &Manager<SqliteStore, Registered>, eph: [u8; 32], stat
     Ok(Some(imported))
 }
 
-async fn import(manager: &Manager<SqliteStore, Registered>, eph: [u8; 32], bytes: &[u8], status: &dyn Fn(String)) -> anyhow::Result<Imported> {
+async fn import(manager: &Manager<AppStore, Registered>, eph: [u8; 32], bytes: &[u8], status: &dyn Fn(String)) -> anyhow::Result<Imported> {
     let me = manager.registration_data().service_ids.aci;
     let parsed = parse(eph, me, manager.device_id(), bytes).await?;
     let total = parsed.items.len();
@@ -466,7 +466,7 @@ mod tests {
 /// Download and decrypt an attachment that has no ciphertext digest (history-transfer pointers
 /// carry a plaintext hash instead), which presage's `get_attachment` refuses. The attachment
 /// cipher's own HMAC still authenticates the bytes.
-pub async fn download_attachment(manager: &Manager<SqliteStore, Registered>, ptr: &AttachmentPointer) -> anyhow::Result<Vec<u8>> {
+pub async fn download_attachment(manager: &Manager<AppStore, Registered>, ptr: &AttachmentPointer) -> anyhow::Result<Vec<u8>> {
     let mut push = push_service(manager)?;
     let mut dl = push.get_attachment(ptr).await.map_err(|e| {
         let e = e.to_string();

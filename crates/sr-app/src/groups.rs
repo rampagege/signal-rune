@@ -19,7 +19,7 @@ use presage::libsignal_service::zkgroup::profiles::{ExpiringProfileKeyCredential
 use presage::manager::Registered;
 use presage::proto::{DataMessage, GroupContextV2, group_change};
 use presage::store::{ContentsStore as _, Thread};
-use presage_store_sqlite::SqliteStore;
+use crate::store::AppStore;
 
 /// What to change.
 #[derive(Clone, Debug)]
@@ -42,7 +42,7 @@ fn server_params() -> presage::libsignal_service::zkgroup::ServerPublicParams {
     cfg.zkgroup_server_public_params
 }
 
-async fn groups_manager(manager: &Manager<SqliteStore, Registered>) -> anyhow::Result<GroupsManager<InMemoryCredentialsCache>> {
+async fn groups_manager(manager: &Manager<AppStore, Registered>) -> anyhow::Result<GroupsManager<InMemoryCredentialsCache>> {
     let push = crate::transfer::push_service(manager)?;
     let mut anonymous = PushService::new(SignalServers::Production, None, "presage-rs");
     let ws = anonymous.ws::<Unidentified>("/v1/websocket/", "/v1/keepalive", &[], None).await?;
@@ -81,13 +81,13 @@ async fn credential(push: &mut PushService, aci: Aci, key: ProfileKey) -> anyhow
         .map_err(|_| anyhow::anyhow!("{}", trf!("资料凭证无效", "Invalid profile credential")))
 }
 
-async fn profile_key(manager: &Manager<SqliteStore, Registered>, uuid: Uuid) -> Option<ProfileKey> {
+async fn profile_key(manager: &Manager<AppStore, Registered>, uuid: Uuid) -> Option<ProfileKey> {
     use presage::store::ContentsStore as _;
     manager.store().profile_key(&ServiceId::Aci(uuid.into())).await.ok().flatten()
 }
 
 /// Make a change to a group; returns the group as it now is.
-pub async fn change(manager: &mut Manager<SqliteStore, Registered>, master: [u8; 32], what: Change) -> anyhow::Result<Group> {
+pub async fn change(manager: &mut Manager<AppStore, Registered>, master: [u8; 32], what: Change) -> anyhow::Result<Group> {
     let me = manager.registration_data().service_ids.aci();
     let mut groups = groups_manager(manager).await?;
     let mut rng = rand::rng();
@@ -158,7 +158,7 @@ fn new_password() -> Vec<u8> {
 
 /// Hand a change (or a new group) to everyone in it before and after, one by one; presage files
 /// a copy of each in its 1:1 chat, and those copies go.
-async fn tell_members(manager: &mut Manager<SqliteStore, Registered>, master: [u8; 32], before: &Group, after: &Group, change: Option<Vec<u8>>) {
+async fn tell_members(manager: &mut Manager<AppStore, Registered>, master: [u8; 32], before: &Group, after: &Group, change: Option<Vec<u8>>) {
     let me = manager.registration_data().service_ids.aci();
     let ts = crate::model::now_millis();
     let message = DataMessage {
@@ -178,7 +178,7 @@ async fn tell_members(manager: &mut Manager<SqliteStore, Registered>, master: [u
 }
 
 /// Create a group with these people (by ACI); returns its master key.
-pub async fn create(manager: &mut Manager<SqliteStore, Registered>, title: &str, people: &[String]) -> anyhow::Result<[u8; 32]> {
+pub async fn create(manager: &mut Manager<AppStore, Registered>, title: &str, people: &[String]) -> anyhow::Result<[u8; 32]> {
     use rand::RngCore as _;
     let reg = manager.registration_data();
     let me = reg.service_ids.aci();

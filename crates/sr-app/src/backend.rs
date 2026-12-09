@@ -17,7 +17,7 @@ use presage::manager::Registered;
 use presage::model::identity::OnNewIdentity;
 use presage::model::messages::Received;
 use presage::store::{ContentsStore as _, MessagesQueryParams, StateStore as _, Thread};
-use presage_store_sqlite::SqliteStore;
+use crate::store::AppStore;
 use rune::Waker;
 use tokio::sync::mpsc as tmpsc;
 
@@ -908,6 +908,8 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
                 };
                 if let Err(e) = r {
                     out.send(Event::Notice(trf!("删除失败：{e}", "Couldn't delete: {e}")));
+                } else {
+                    crate::prefs::RemoteDeleted::add(&thread, target);
                 }
             }
             Cmd::DeleteLocal { thread, items } => {
@@ -1024,7 +1026,7 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
 
 /// Remove this device from the account. A connection that fails to open is tried once more;
 /// the reason (the server's answer) goes to the log and back to Settings.
-async fn unlink(manager: &Manager<SqliteStore, Registered>) -> Result<(), String> {
+async fn unlink(manager: &Manager<AppStore, Registered>) -> Result<(), String> {
     let mut tries = 0;
     loop {
         tries += 1;
@@ -1093,7 +1095,7 @@ fn explain<E: std::error::Error>(e: &presage::Error<E>) -> String {
 
 /// presage files each receipt under its sender's 1:1 thread, so a group message's receipts
 /// are scattered over its members' threads. Read them all once into the delivery index.
-async fn backfill_receipts(manager: Manager<SqliteStore, Registered>, keys: Vec<String>, names: Names, out: Out) {
+async fn backfill_receipts(manager: Manager<AppStore, Registered>, keys: Vec<String>, names: Names, out: Out) {
     let mut found: HashMap<u64, u8> = HashMap::new();
     let (mut threads_n, mut contents_n, mut receipts_n, mut other_receipts) = (0, 0, 0, 0);
     let mut by: Vec<(u64, String, u8)> = Vec::new();
@@ -1149,7 +1151,7 @@ async fn backfill_receipts(manager: Manager<SqliteStore, Registered>, keys: Vec<
 }
 
 /// Profile and group avatars, one at a time (presage caches them in the store).
-async fn avatars(mut manager: Manager<SqliteStore, Registered>, keys: Vec<String>, names: Names, out: Out) {
+async fn avatars(mut manager: Manager<AppStore, Registered>, keys: Vec<String>, names: Names, out: Out) {
     use presage::libsignal_service::content::GroupContextV2;
     let mut faces = faces::Faces::open();
     if let Some(me) = names.me {
@@ -1212,7 +1214,7 @@ async fn avatars(mut manager: Manager<SqliteStore, Registered>, keys: Vec<String
 }
 
 /// Delete messages (by sent timestamp) from the store, and their attachments from the cache.
-async fn delete_messages(manager: &Manager<SqliteStore, Registered>, thread: &Thread, items: &[(u64, Vec<String>)], cache: &Option<crate::cache::Cache>) {
+async fn delete_messages(manager: &Manager<AppStore, Registered>, thread: &Thread, items: &[(u64, Vec<String>)], cache: &Option<crate::cache::Cache>) {
     let mut store = manager.store().clone();
     for (ts, keys) in items {
         let _ = store.delete_message(thread, *ts).await;
@@ -1227,7 +1229,7 @@ async fn delete_messages(manager: &Manager<SqliteStore, Registered>, thread: &Th
 
 /// Mute, archive and nickname per chat as the storage service holds them (presage's sync
 /// keeps neither).
-async fn chat_states(manager: &Manager<SqliteStore, Registered>) -> anyhow::Result<(HashMap<String, model::ChatSync>, Vec<String>, Vec<model::Folder>)> {
+async fn chat_states(manager: &Manager<AppStore, Registered>) -> anyhow::Result<(HashMap<String, model::ChatSync>, Vec<String>, Vec<model::Folder>)> {
     use presage::libsignal_service::StorageService;
     use presage::libsignal_service::master_key::StorageServiceKey;
     use presage::libsignal_service::prelude::Uuid;
@@ -1317,7 +1319,7 @@ fn quote_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out.into_inner())
 }
 
-async fn upload_thumbnail(manager: &mut Manager<SqliteStore, Registered>, jpeg: Vec<u8>) -> Option<presage::proto::AttachmentPointer> {
+async fn upload_thumbnail(manager: &mut Manager<AppStore, Registered>, jpeg: Vec<u8>) -> Option<presage::proto::AttachmentPointer> {
     use presage::libsignal_service::sender::AttachmentSpec;
     let spec = AttachmentSpec { content_type: "image/jpeg".into(), length: jpeg.len(), file_name: None, preview: None, voice_note: None, borderless: None, width: None, height: None, caption: None, blur_hash: None };
     manager.upload_attachments(vec![(spec, jpeg)]).await.ok()?.into_iter().next()?.ok()
@@ -1327,7 +1329,7 @@ async fn upload_thumbnail(manager: &mut Manager<SqliteStore, Registered>, jpeg: 
 /// the profile again (name and about as they are) asking for a photo slot, encrypt the photo
 /// with our profile key, and upload it to the CDN with the form the server gave; then our other
 /// devices refetch the profile.
-async fn set_avatar(manager: &mut Manager<SqliteStore, Registered>, jpeg: Option<Vec<u8>>) -> anyhow::Result<()> {
+async fn set_avatar(manager: &mut Manager<AppStore, Registered>, jpeg: Option<Vec<u8>>) -> anyhow::Result<()> {
     use base64::Engine as _;
     use presage::libsignal_service::configuration::Endpoint;
     use presage::libsignal_service::profile_cipher::ProfileCipher;
@@ -1437,7 +1439,7 @@ fn wire_range(r: &model::WireRange) -> presage::proto::BodyRange {
 
 /// Leave a group: remove ourselves on the groups server (a signed change at the next revision),
 /// then hand the change to the other members so their apps update at once.
-async fn leave_group(manager: &mut Manager<SqliteStore, Registered>, key: &str, cache: &Option<crate::cache::Cache>) -> anyhow::Result<()> {
+async fn leave_group(manager: &mut Manager<AppStore, Registered>, key: &str, cache: &Option<crate::cache::Cache>) -> anyhow::Result<()> {
     use presage::libsignal_service::configuration::{ServiceConfiguration, SignalServers};
     use presage::libsignal_service::groups_v2::{GroupOperations, GroupsManager, InMemoryCredentialsCache, Role};
     use presage::libsignal_service::proto::{GroupContextV2, group_change};
@@ -1498,7 +1500,7 @@ async fn leave_group(manager: &mut Manager<SqliteStore, Registered>, key: &str, 
 /// Block or unblock: the phone takes a blocked-list sync as the whole list (anyone left out is
 /// unblocked), so the list is read fresh and complete from the storage service, where the phone
 /// keeps it, and nothing is sent unless every record came back.
-async fn set_blocked(manager: &mut Manager<SqliteStore, Registered>, key: &str, blocked: bool) -> anyhow::Result<()> {
+async fn set_blocked(manager: &mut Manager<AppStore, Registered>, key: &str, blocked: bool) -> anyhow::Result<()> {
     use presage::libsignal_service::StorageService;
     use presage::libsignal_service::master_key::StorageServiceKey;
     use presage::libsignal_service::prelude::Uuid;
@@ -1584,7 +1586,7 @@ async fn set_blocked(manager: &mut Manager<SqliteStore, Registered>, key: &str, 
 
 /// A conversation's details: profile about, safety number and shared groups for a person;
 /// description, members and requests for a group.
-async fn details(manager: &mut Manager<SqliteStore, Registered>, key: &str, names: &Names) -> model::Details {
+async fn details(manager: &mut Manager<AppStore, Registered>, key: &str, names: &Names) -> model::Details {
     let mut d = model::Details { key: key.to_string(), ..Default::default() };
     match parse_key(key) {
         Some(Thread::Contact(id)) => {
@@ -1639,7 +1641,7 @@ async fn details(manager: &mut Manager<SqliteStore, Registered>, key: &str, name
 
 /// A finished call as Signal's call log has it (`CallEvent`): told to our other devices, so the
 /// phone's log has it too, and kept in the chat. Kept here even when telling them fails.
-async fn log_call(manager: &mut Manager<SqliteStore, Registered>, names: &Names, record: &crate::call::Record) -> Option<(Thread, Msg)> {
+async fn log_call(manager: &mut Manager<AppStore, Registered>, names: &Names, record: &crate::call::Record) -> Option<(Thread, Msg)> {
     use presage::libsignal_service::prelude::Uuid;
     use presage::proto::sync_message::{CallEvent, call_event};
     let peer: Uuid = record.peer.parse().ok()?;
@@ -1700,7 +1702,7 @@ fn ice_servers(relays: Vec<presage::libsignal_service::websocket::calling::TurnS
 
 /// The call signaling in `content`, each piece as an `Event::CallSignal` (none for a message
 /// meant for another of our devices).
-async fn call_signals(manager: &Manager<SqliteStore, Registered>, content: &presage::libsignal_service::content::Content) -> Vec<Event> {
+async fn call_signals(manager: &Manager<AppStore, Registered>, content: &presage::libsignal_service::content::Content) -> Vec<Event> {
     use presage::libsignal_service::content::ContentBody;
     use presage::libsignal_service::protocol::{IdentityKeyStore as _, ProtocolAddress};
     use presage::store::Store as _;
@@ -1730,7 +1732,7 @@ async fn call_signals(manager: &Manager<SqliteStore, Registered>, content: &pres
 }
 
 /// The safety number with a person (version 2, ACI-based, as Signal shows it).
-async fn safety_number(manager: &Manager<SqliteStore, Registered>, uuid: presage::libsignal_service::prelude::Uuid) -> Option<String> {
+async fn safety_number(manager: &Manager<AppStore, Registered>, uuid: presage::libsignal_service::prelude::Uuid) -> Option<String> {
     use presage::libsignal_service::protocol::{DeviceId, Fingerprint, IdentityKeyStore as _, ProtocolAddress};
     use presage::store::Store as _;
     let me = names_me(manager)?;
@@ -1745,7 +1747,7 @@ async fn safety_number(manager: &Manager<SqliteStore, Registered>, uuid: presage
     Some(digits.as_bytes().chunks(5).map(|c| String::from_utf8_lossy(c).into_owned()).collect::<Vec<_>>().join(" "))
 }
 
-fn names_me(manager: &Manager<SqliteStore, Registered>) -> Option<presage::libsignal_service::prelude::Uuid> {
+fn names_me(manager: &Manager<AppStore, Registered>) -> Option<presage::libsignal_service::prelude::Uuid> {
     Some(manager.registration_data().service_ids.aci)
 }
 
@@ -1773,7 +1775,7 @@ async fn badge_file(push: &presage::libsignal_service::push_service::PushService
 /// Donor badges: presage's decrypted profile drops them, so read the profile's `badges` from
 /// the server's answer directly, and the badge image from Signal's static CDN.
 async fn badges(
-    manager: &Manager<SqliteStore, Registered>,
+    manager: &Manager<AppStore, Registered>,
     people: Vec<(String, presage::libsignal_service::prelude::Uuid, presage::libsignal_service::prelude::ProfileKey)>,
     out: &Out,
     faces: &mut faces::Faces,
@@ -1824,7 +1826,7 @@ async fn badges(
     crate::prefs::diag(&format!("badges: profiles asked {asked}, with a badge {with_badge}"));
 }
 
-async fn mark_read(manager: &mut Manager<SqliteStore, Registered>, names: &Names, entries: Vec<(String, u64)>, receipts: bool) -> anyhow::Result<()> {
+async fn mark_read(manager: &mut Manager<AppStore, Registered>, names: &Names, entries: Vec<(String, u64)>, receipts: bool) -> anyhow::Result<()> {
     use presage::proto::{ReceiptMessage, SyncMessage, receipt_message, sync_message};
     let now = model::now_millis();
     if receipts && manager.settings().read_receipts {
@@ -1854,7 +1856,7 @@ async fn mark_read(manager: &mut Manager<SqliteStore, Registered>, names: &Names
     Ok(())
 }
 
-async fn send_typing(manager: &mut Manager<SqliteStore, Registered>, thread: &str, started: bool) -> anyhow::Result<()> {
+async fn send_typing(manager: &mut Manager<AppStore, Registered>, thread: &str, started: bool) -> anyhow::Result<()> {
     use presage::proto::{TypingMessage, typing_message};
     let now = model::now_millis();
     let action = if started { typing_message::Action::Started } else { typing_message::Action::Stopped } as i32;
@@ -1877,7 +1879,7 @@ fn group_identifier(master: &[u8; 32]) -> [u8; 32] {
 }
 
 async fn send_files(
-    manager: &mut Manager<SqliteStore, Registered>,
+    manager: &mut Manager<AppStore, Registered>,
     thread: &str,
     paths: Vec<PathBuf>,
     text: String,
@@ -1941,7 +1943,7 @@ async fn send_files(
 
 /// Messages containing `query` (any case), newest first, in one chat or in all: the text as
 /// shown (latest edit), leaving out deleted and expired ones.
-async fn search(manager: Manager<SqliteStore, Registered>, names: Names, seq: u64, query: String, thread: Option<String>, out: Out) {
+async fn search(manager: Manager<AppStore, Registered>, names: Names, seq: u64, query: String, thread: Option<String>, out: Out) {
     let keys: Vec<String> = match thread {
         Some(k) => vec![k],
         None => threads(&manager, &names).await.into_iter().map(|t| t.key).collect(),
@@ -1951,7 +1953,7 @@ async fn search(manager: Manager<SqliteStore, Registered>, names: Names, seq: u6
 }
 
 /// The messages in these chats containing `query`, newest first (at most 300).
-async fn find_messages(manager: &Manager<SqliteStore, Registered>, names: &Names, query: &str, keys: &[String]) -> Vec<model::SearchHit> {
+async fn find_messages(manager: &Manager<AppStore, Registered>, names: &Names, query: &str, keys: &[String]) -> Vec<model::SearchHit> {
     const MAX: usize = 300;
     let started = std::time::Instant::now();
     let starts = crate::prefs::Expiry::load();
@@ -2016,7 +2018,7 @@ fn link_expired<E: std::error::Error>(e: &presage::Error<E>) -> bool {
 /// limit) are fetched from the sticker CDN and kept in the encrypted cache. Nothing is installed
 /// here unasked: installing also installs on the phone (only a pack's "添加表情" does).
 async fn load_stickers(
-    manager: Manager<SqliteStore, Registered>,
+    manager: Manager<AppStore, Registered>,
     keys: Vec<String>,
     names: Names,
     out: Out,
@@ -2109,7 +2111,7 @@ fn pack_view(id: &str, key: &str, m: &presage::store::StickerPackManifest, insta
 /// A pack for its preview: installed (with its images), else from the sticker CDN (kept in
 /// the encrypted cache). Then each sticker's image the app doesn't hold, cover first.
 async fn open_pack(
-    manager: Manager<SqliteStore, Registered>,
+    manager: Manager<AppStore, Registered>,
     id: String,
     key: String,
     held: Vec<String>,
@@ -2146,7 +2148,7 @@ async fn open_pack(
 }
 
 /// An attachment from the server.
-async fn download(m: &Manager<SqliteStore, Registered>, pointer: &presage::proto::AttachmentPointer) -> Result<Vec<u8>, String> {
+async fn download(m: &Manager<AppStore, Registered>, pointer: &presage::proto::AttachmentPointer) -> Result<Vec<u8>, String> {
     // presage checks the ciphertext digest; history-transfer pointers have none or one for
     // another upload. The attachment HMAC authenticates either way.
     let presage_first = pointer.digest.as_ref().is_some_and(|d| !d.is_empty());
@@ -2158,7 +2160,7 @@ async fn download(m: &Manager<SqliteStore, Registered>, pointer: &presage::proto
 }
 
 async fn pack_manifest(
-    manager: &Manager<SqliteStore, Registered>,
+    manager: &Manager<AppStore, Registered>,
     id: &str,
     key: &str,
     cache: &Option<crate::cache::Cache>,
@@ -2175,7 +2177,7 @@ async fn pack_manifest(
 }
 
 /// A sticker's image: installed pack, then the cache, then the sticker CDN.
-async fn sticker_bytes(manager: &Manager<SqliteStore, Registered>, st: &model::StickerRef, cache: &Option<crate::cache::Cache>) -> Option<Vec<u8>> {
+async fn sticker_bytes(manager: &Manager<AppStore, Registered>, st: &model::StickerRef, cache: &Option<crate::cache::Cache>) -> Option<Vec<u8>> {
     let id = hex::decode(&st.pack_id).ok()?;
     if let Ok(Some(pack)) = manager.store().sticker_pack(&id).await
         && let Some(b) = pack.manifest.stickers.iter().find(|s| s.id == st.id).and_then(|s| s.bytes.clone())
@@ -2194,7 +2196,7 @@ async fn sticker_bytes(manager: &Manager<SqliteStore, Registered>, st: &model::S
 }
 
 async fn send_sticker(
-    manager: &mut Manager<SqliteStore, Registered>,
+    manager: &mut Manager<AppStore, Registered>,
     thread: &str,
     st: &model::StickerRef,
     ts: u64,
@@ -2241,8 +2243,8 @@ async fn send_sticker(
     Ok(())
 }
 
-pub async fn open(path: &std::path::Path, passphrase: &str) -> anyhow::Result<SqliteStore> {
-    let store = SqliteStore::open_with_passphrase(&path.to_string_lossy(), Some(passphrase), OnNewIdentity::Trust).await?;
+pub async fn open(path: &std::path::Path, passphrase: &str) -> anyhow::Result<AppStore> {
+    let store = AppStore::open_with_passphrase(&path.to_string_lossy(), Some(passphrase), OnNewIdentity::Trust).await?;
     // SQLCipher reports a wrong key on first read.
     store.is_registered().await;
     store.load_registration_data().await.map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -2338,7 +2340,7 @@ impl CatchUp {
     }
 }
 
-async fn flush_catchup(catchup: CatchUp, manager: &Manager<SqliteStore, Registered>, names: &Names, out: &Out) {
+async fn flush_catchup(catchup: CatchUp, manager: &Manager<AppStore, Registered>, names: &Names, out: &Out) {
     if catchup.is_empty() {
         return;
     }
@@ -2369,7 +2371,7 @@ async fn flush_catchup(catchup: CatchUp, manager: &Manager<SqliteStore, Register
 /// Receive for as long as sr runs, connecting again when the connection drops: after a wait
 /// that grows with each failed try, or at once when asked (`again`) or when the network comes
 /// back (`way_back`), as Signal Desktop does.
-async fn receive_forever(mut manager: Manager<SqliteStore, Registered>, mut names: Names, out: Out, names_stale: std::rc::Rc<std::cell::Cell<bool>>, again: std::rc::Rc<tokio::sync::Notify>) {
+async fn receive_forever(mut manager: Manager<AppStore, Registered>, mut names: Names, out: Out, names_stale: std::rc::Rc<std::cell::Cell<bool>>, again: std::rc::Rc<tokio::sync::Notify>) {
     let mut tries = 0usize;
     // People looked up once already (named or not).
     let mut looked_up: std::collections::HashSet<presage::libsignal_service::prelude::Uuid> = std::collections::HashSet::new();
@@ -2586,7 +2588,7 @@ async fn way_back_to(addr: &str, every: Duration) {
 /// What to call someone the names don't know yet, from the store: their contact's name (saved
 /// on first sight, or by a storage sync since), else their stored profile's, as Signal falls
 /// back to the name they gave themselves. None when there's nothing better than their id.
-async fn stored_name(manager: &Manager<SqliteStore, Registered>, uuid: presage::libsignal_service::prelude::Uuid) -> Option<String> {
+async fn stored_name(manager: &Manager<AppStore, Registered>, uuid: presage::libsignal_service::prelude::Uuid) -> Option<String> {
     let id = ServiceId::Aci(uuid.into());
     if let Ok(Some(c)) = manager.store().contact_by_id(&id).await
         && !c.name.trim().is_empty()
@@ -2599,7 +2601,7 @@ async fn stored_name(manager: &Manager<SqliteStore, Registered>, uuid: presage::
 
 /// Their profile's name, fetched (and stored) with their profile key, for someone the store
 /// has no name for.
-async fn fetched_name(manager: &mut Manager<SqliteStore, Registered>, uuid: presage::libsignal_service::prelude::Uuid) -> Option<String> {
+async fn fetched_name(manager: &mut Manager<AppStore, Registered>, uuid: presage::libsignal_service::prelude::Uuid) -> Option<String> {
     let pk = manager.store().profile_key(&ServiceId::Aci(uuid.into())).await.ok().flatten()?;
     profile_display_name(manager.retrieve_profile_by_uuid(uuid, pk).await.ok()?)
 }
@@ -2610,7 +2612,7 @@ fn profile_display_name(p: presage::libsignal_service::Profile) -> Option<String
     (!name.is_empty()).then_some(name)
 }
 
-async fn load_names(manager: &Manager<SqliteStore, Registered>) -> Names {
+async fn load_names(manager: &Manager<AppStore, Registered>) -> Names {
     let mut by_uuid = HashMap::new();
     if let Ok(contacts) = manager.store().contacts().await {
         let mut rejoined = 0;
@@ -2675,7 +2677,7 @@ async fn load_names(manager: &Manager<SqliteStore, Registered>) -> Names {
 
 /// One-to-one chats with no name yet: their profile's, fetched (a few dozen at most). True
 /// when any came.
-async fn fetch_names(manager: &mut Manager<SqliteStore, Registered>, keys: &[String], names: &Names) -> bool {
+async fn fetch_names(manager: &mut Manager<AppStore, Registered>, keys: &[String], names: &Names) -> bool {
     let mut found = 0;
     for key in keys.iter().take(400) {
         let Some(u) = key.strip_prefix("c:").and_then(|u| presage::libsignal_service::prelude::Uuid::parse_str(u).ok()) else { continue };
@@ -2695,7 +2697,7 @@ async fn fetch_names(manager: &mut Manager<SqliteStore, Registered>, keys: &[Str
     found > 0
 }
 
-async fn threads(manager: &Manager<SqliteStore, Registered>, names: &Names) -> Vec<ThreadRow> {
+async fn threads(manager: &Manager<AppStore, Registered>, names: &Names) -> Vec<ThreadRow> {
     let store = manager.store();
     let mut all = Vec::new();
     if let Some(me) = names.me {
@@ -2728,7 +2730,7 @@ async fn threads(manager: &Manager<SqliteStore, Registered>, names: &Names) -> V
 /// of people only met in groups listed, empty (their name or safety number changes made the
 /// activity). A person's chat with activity but no message here loses it; groups keep theirs.
 /// (A chat of only calls goes too: the phone's calls aren't imported; its next call lists it.)
-async fn tidy_activity(manager: &Manager<SqliteStore, Registered>, names: &Names) {
+async fn tidy_activity(manager: &Manager<AppStore, Registered>, names: &Names) {
     let mut known = crate::prefs::Known::load();
     if known.activity_by_rule {
         return;
@@ -2748,7 +2750,7 @@ async fn tidy_activity(manager: &Manager<SqliteStore, Registered>, names: &Names
     crate::prefs::diag(&format!("list: {dropped} chat(s) from the history transfer had no messages; off the list"));
 }
 
-async fn thread_row(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names, last: Option<&Msg>) -> ThreadRow {
+async fn thread_row(manager: &Manager<AppStore, Registered>, thread: &Thread, names: &Names, last: Option<&Msg>) -> ThreadRow {
     let store = manager.store();
     let is_self = matches!(thread, Thread::Contact(id) if names.me.as_ref() == Some(&id.raw_uuid()));
     let mut left = false;
@@ -2793,7 +2795,7 @@ async fn thread_row(manager: &Manager<SqliteStore, Registered>, thread: &Thread,
     }
 }
 
-async fn contacts(manager: &Manager<SqliteStore, Registered>, names: &Names) -> Vec<ContactRow> {
+async fn contacts(manager: &Manager<AppStore, Registered>, names: &Names) -> Vec<ContactRow> {
     let store = manager.store();
     let mut rows = Vec::new();
     for (uuid, name) in &names.by_uuid {
@@ -2817,7 +2819,7 @@ async fn contacts(manager: &Manager<SqliteStore, Registered>, names: &Names) -> 
 /// Look someone up: a username through the unidentified websocket, a phone number through
 /// contact discovery (both on presage's shared sockets, so receiving isn't displaced).
 /// Gives their ACI, chat key and the name to show for now.
-async fn find(manager: &mut Manager<SqliteStore, Registered>, by: model::FindBy) -> Result<(presage::libsignal_service::prelude::Uuid, String, String), String> {
+async fn find(manager: &mut Manager<AppStore, Registered>, by: model::FindBy) -> Result<(presage::libsignal_service::prelude::Uuid, String, String), String> {
     use presage::libsignal_service::prelude::phonenumber;
     let (aci, title) = match by {
         model::FindBy::Username(name) => {
@@ -2852,7 +2854,7 @@ async fn find(manager: &mut Manager<SqliteStore, Registered>, by: model::FindBy)
     Ok((uuid, thread_key(&Thread::Contact(ServiceId::Aci(aci))), title))
 }
 
-async fn history(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names) -> Vec<Msg> {
+async fn history(manager: &Manager<AppStore, Registered>, thread: &Thread, names: &Names) -> Vec<Msg> {
     with_key_changes(read_enough(HISTORY, HISTORY_MESSAGES, async |limit| history_read(manager, thread, names, limit).await).await, thread, names)
 }
 
@@ -2873,7 +2875,7 @@ fn with_key_changes(mut msgs: Vec<Msg>, thread: &Thread, names: &Names) -> Vec<M
 /// Sees whether `uuid`'s identity key is the one sr last saw. A different one is a safety
 /// number change: a line for their chat, remembered so it shows again, and sent to the UI
 /// (unless `out` is `None` during catch-up, when the caller reloads the chat once).
-async fn note_key_change(manager: &Manager<SqliteStore, Registered>, names: &Names, uuid: presage::libsignal_service::prelude::Uuid, out: Option<&Out>) -> Option<String> {
+async fn note_key_change(manager: &Manager<AppStore, Registered>, names: &Names, uuid: presage::libsignal_service::prelude::Uuid, out: Option<&Out>) -> Option<String> {
     use presage::libsignal_service::protocol::{DeviceId, IdentityKeyStore as _, ProtocolAddress};
     use presage::store::Store as _;
     if names.me == Some(uuid) {
@@ -2920,13 +2922,13 @@ async fn read_enough(first: u64, want: usize, read: impl AsyncFn(u64) -> (Vec<Ms
 
 /// The newest `limit` stored contents of a thread, as messages oldest first, with the
 /// reactions among them applied to the messages they target.
-async fn history_limit(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names, limit: u64) -> Vec<Msg> {
+async fn history_limit(manager: &Manager<AppStore, Registered>, thread: &Thread, names: &Names, limit: u64) -> Vec<Msg> {
     history_read(manager, thread, names, limit).await.0
 }
 
 /// `history_limit`, and how many stored contents there were to read (fewer than `limit` when
 /// the thread has no more).
-async fn history_read(manager: &Manager<SqliteStore, Registered>, thread: &Thread, names: &Names, limit: u64) -> (Vec<Msg>, usize) {
+async fn history_read(manager: &Manager<AppStore, Registered>, thread: &Thread, names: &Names, limit: u64) -> (Vec<Msg>, usize) {
     let Ok(iter) = manager.store().messages(thread, MessagesQueryParams::from(..).limit(limit)).await else {
         return (Vec::new(), 0);
     };
@@ -2941,14 +2943,13 @@ async fn history_read(manager: &Manager<SqliteStore, Registered>, thread: &Threa
     let mut edits: HashMap<u64, (u64, String, String, Vec<model::TextRange>)> = HashMap::new();
     let mut ranks = crate::prefs::Receipts::load();
     for c in &contents {
-        use presage::libsignal_service::content::ContentBody as B;
         if let Some((_, target, author, body, ranges)) = model::edit(c, names) {
             let at = c.metadata.client_timestamp.timestamp_millis() as u64;
             if edits.get(&target).is_none_or(|(t, ..)| *t < at) {
                 edits.insert(target, (at, author, body, ranges));
             }
-        } else if matches!(c.body, B::NullMessage(_)) && c.metadata.sender.raw_uuid().is_nil() {
-            // presage blanks a message deleted for everyone: keep Signal's placeholder line.
+        } else if crate::store::is_remote_delete_blank(c) {
+            // A message already blanked before sr kept originals: keep Signal's placeholder line.
             use presage::store::ContentExt as _;
             let ts = c.timestamp();
             msgs.push(Msg { id: format!("{ts}-deleted"), ts, sender: String::new(), sender_aci: String::new(), mine: false, body: model::deleted_text().into(), atts: Vec::new(), quote: None, preview: None, reactions: Vec::new(), status: Status::Received, expire_secs: 0, notice: true, ranges: Vec::new(), edited: false, deleted: true, extra: model::Extra::None });
@@ -3007,6 +3008,14 @@ async fn history_read(manager: &Manager<SqliteStore, Registered>, thread: &Threa
             m.body = body.clone();
             m.ranges = ranges.clone();
             m.edited = true;
+        }
+    }
+    let remote_deleted = crate::prefs::RemoteDeleted::for_thread(&thread_key(thread));
+    if !remote_deleted.is_empty() {
+        for m in msgs.iter_mut() {
+            if remote_deleted.contains(&m.ts) {
+                m.deleted = true;
+            }
         }
     }
     for m in msgs.iter_mut().filter(|m| m.mine) {

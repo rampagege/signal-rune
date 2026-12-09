@@ -31,6 +31,7 @@ mod demo_art;
 mod prefs;
 mod secrets;
 mod shell;
+mod store;
 mod transfer;
 mod ui;
 mod voice;
@@ -3355,11 +3356,11 @@ impl State {
         let Some(thread) = self.selected.clone() else { return };
         let Some(m) = self.msgs.iter_mut().find(|m| m.id == id) else { return };
         let target = m.ts;
-        m.body = model::deleted_text().into();
-        m.atts.clear();
-        m.ranges.clear();
-        m.quote = None;
         m.deleted = true;
+        let preview = m.preview();
+        if let Some(t) = self.threads.iter_mut().find(|t| t.key == thread && t.last_ts == target) {
+            t.preview = preview;
+        }
         self.cmd(Cmd::DeleteForEveryone { thread, target });
     }
 
@@ -4560,19 +4561,19 @@ impl State {
                 }
             }
             Event::Deleted { thread, ts } => {
+                let mut updated_preview = None;
                 if self.selected.as_deref() == Some(thread.as_str())
                     && let Some(m) = self.msgs.iter_mut().find(|m| m.ts == ts)
                 {
-                    m.body = model::deleted_text().into();
-                    m.atts.clear();
-                    m.ranges.clear();
-                    m.quote = None;
-                    m.preview = None;
-                    m.reactions.clear();
                     m.deleted = true;
+                    updated_preview = Some(m.preview());
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.key == thread && t.last_ts == ts) {
-                    t.preview = model::deleted_text().into();
+                    if let Some(p) = updated_preview {
+                        t.preview = p;
+                    } else if !t.preview.is_empty() && !t.preview.starts_with("[已删除]") && !t.preview.starts_with("[Deleted]") {
+                        t.preview = format!("{}{}", tr!("[已删除] ", "[Deleted] "), t.preview);
+                    }
                 }
             }
             Event::Details(d) => {

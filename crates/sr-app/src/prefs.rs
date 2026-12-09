@@ -511,6 +511,67 @@ impl Expiry {
     }
 }
 
+/// Messages deleted for everyone whose original content sr kept in the store:
+/// thread key → set of sent timestamps (no message text is written here).
+pub struct RemoteDeleted;
+
+impl RemoteDeleted {
+    fn file() -> std::path::PathBuf {
+        path().with_file_name("remote_deleted.json")
+    }
+
+    pub fn load() -> std::collections::HashMap<String, std::collections::BTreeSet<u64>> {
+        std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    fn save(map: &std::collections::HashMap<String, std::collections::BTreeSet<u64>>) {
+        if let Ok(json) = serde_json::to_vec(map) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+
+    pub fn for_thread(thread: &str) -> std::collections::BTreeSet<u64> {
+        Self::load().remove(thread).unwrap_or_default()
+    }
+
+    pub fn add(thread: &str, ts: u64) {
+        let mut map = Self::load();
+        if map.entry(thread.to_string()).or_default().insert(ts) {
+            Self::save(&map);
+        }
+    }
+
+    pub fn remove(thread: &str, timestamps: &[u64]) {
+        if timestamps.is_empty() {
+            return;
+        }
+        let mut map = Self::load();
+        let mut changed = false;
+        if let Some(set) = map.get_mut(thread) {
+            for ts in timestamps {
+                changed |= set.remove(ts);
+            }
+            if set.is_empty() {
+                map.remove(thread);
+            }
+        }
+        if changed {
+            Self::save(&map);
+        }
+    }
+
+    pub fn clear_thread(thread: &str) {
+        let mut map = Self::load();
+        if map.remove(thread).is_some() {
+            Self::save(&map);
+        }
+    }
+
+    pub fn clear_all() {
+        let _ = std::fs::remove_file(Self::file());
+    }
+}
+
 #[cfg(test)]
 mod identity_tests {
     use super::remember;

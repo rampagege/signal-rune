@@ -422,7 +422,9 @@ fn intro(s: &State) -> El {
 fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_of_run: bool, last_of_run: bool, unread: Option<u32>) -> El {
     let k = crate::ui::kit(dark);
     let mine_fill = s.selected.as_deref().map_or_else(super::theme::mine, |key| super::details::bubble(s, key));
-    let (fill, fg) = if m.mine { (mine_fill, super::theme::ink_on(mine_fill)) } else { (k.c.bg_button_neutral, k.c.text_base) };
+    let (base_fill, fg) = if m.mine { (mine_fill, super::theme::ink_on(mine_fill)) } else { (k.c.bg_button_neutral, k.c.text_base) };
+    let preserved_deleted = m.deleted && !m.is_deleted_placeholder();
+    let fill = if preserved_deleted { base_fill.alpha(0.65) } else { base_fill };
     if m.notice {
         // Chat events (timer changes) sit centred in the timeline, as in Signal.
         let mut r = col().w_full().px(20.0).pt(8.0).items_center();
@@ -441,6 +443,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
             Extra::Notice(N::Poll) => (&icons::POLL, k.c.text_muted),
             Extra::Notice(N::Identity) => (&icons::SHIELD, k.c.text_muted),
             Extra::Pin { .. } => (&icons::PIN, k.c.text_muted),
+            _ if m.deleted => (&icons::TRASH, k.c.text_muted),
             _ => (&icons::HOURGLASS, k.c.text_muted),
         };
         let mut line = row().gap(6.0).center_y().py(4.0).max_w(520.0)
@@ -463,6 +466,9 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
     if m.expire_secs > 0 {
         meta = meta.child(icon(&icons::HOURGLASS, 12.0).color(fg.alpha(0.7)));
     }
+    if preserved_deleted {
+        meta = meta.child(text(tr!("已删除", "Deleted")).font(k.ty.text_xsmall).color(fg.alpha(0.75)));
+    }
     if m.edited {
         meta = meta.child(text(tr!("已编辑", "Edited")).font(k.ty.text_xsmall).color(fg.alpha(0.7)));
     }
@@ -476,7 +482,11 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
     // One to five emoji alone: large and bubble-less, as Signal draws them.
     let jumbo = (m.atts.is_empty() && m.quote.is_none() && m.preview.is_none()).then(|| model::emoji_only_count(&m.body)).flatten();
     let meta_plain = || {
-        let mut r = row().gap(4.0).justify_end().center_y().child(text(m.time_label()).font(k.ty.text_xsmall).color(k.c.text_muted));
+        let mut r = row().gap(4.0).justify_end().center_y();
+        if preserved_deleted {
+            r = r.child(text(tr!("已删除", "Deleted")).font(k.ty.text_xsmall).color(k.c.text_muted));
+        }
+        r = r.child(text(m.time_label()).font(k.ty.text_xsmall).color(k.c.text_muted));
         if m.mine && let Some(g) = status_glyph(&k, &m.status, k.c.text_muted, k.c.page) {
             r = r.child(g);
         }
@@ -1333,10 +1343,11 @@ fn body_text(s: &State, m: &Msg, fg: Color, z: f32) -> El {
     use rune::text::Span;
     use model::RangeKind as K;
     let font = crate::ui::ts(14.0 * z, 400.0).lh(20.0 * z);
-    if m.deleted {
+    if m.is_deleted_placeholder() {
         return text(m.body.clone()).font(font.italic()).color(fg.alpha(0.7)).wrap_anywhere();
     }
-    let mut t = text(m.body.clone()).font(font).color(fg).wrap_anywhere().selectable(true);
+    let body_fg = if m.deleted { fg.alpha(0.8) } else { fg };
+    let mut t = text(m.body.clone()).font(font).color(body_fg).wrap_anywhere().selectable(true);
     let links = model::find_links(&m.body);
     if m.ranges.is_empty() && links.is_empty() {
         return t;
