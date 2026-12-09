@@ -3354,9 +3354,10 @@ impl State {
 
     pub fn delete_for_everyone(&mut self, id: &str) {
         let Some(thread) = self.selected.clone() else { return };
+        let keep = self.prefs.keep_deleted;
         let Some(m) = self.msgs.iter_mut().find(|m| m.id == id) else { return };
         let target = m.ts;
-        m.deleted = true;
+        m.mark_deleted(keep);
         let preview = m.preview();
         if let Some(t) = self.threads.iter_mut().find(|t| t.key == thread && t.last_ts == target) {
             t.preview = preview;
@@ -3830,6 +3831,16 @@ impl State {
         self.prefs.save();
     }
 
+    /// Keep (or stop keeping) what deleted messages said. Kept ones already stored show again
+    /// once it's on, and hide once it's off: the chat list and the open chat are read again.
+    pub fn set_keep_deleted(&mut self, on: bool) {
+        self.set_prefs(|p| p.keep_deleted = on);
+        self.cmd(Cmd::RefreshThreads);
+        if let Some(key) = self.selected.clone() {
+            self.cmd(Cmd::OpenThread(key));
+        }
+    }
+
     pub fn lock_now(&mut self) {
         self.locked = true;
         self.lock_error = None;
@@ -4152,6 +4163,13 @@ impl State {
             Event::Aimed { thread, aimed } => {
                 if self.selected.as_deref() == Some(thread.as_str()) {
                     model::apply_aimed(&mut self.msgs, &aimed);
+                    // A group admin's delete: not kept, only the placeholder shows.
+                    if let model::Aimed::AdminDelete { target_ts, target_aci } = &aimed
+                        && !self.prefs.keep_deleted
+                        && let Some(m) = self.msgs.iter_mut().find(|m| m.ts == *target_ts && m.sender_aci == *target_aci && m.deleted)
+                    {
+                        m.forget_content();
+                    }
                 }
             }
             Event::ViewedOnce(id) => self.mark_viewed_once(&id),
@@ -4561,16 +4579,19 @@ impl State {
                 }
             }
             Event::Deleted { thread, ts } => {
+                let keep = self.prefs.keep_deleted;
                 let mut updated_preview = None;
                 if self.selected.as_deref() == Some(thread.as_str())
                     && let Some(m) = self.msgs.iter_mut().find(|m| m.ts == ts)
                 {
-                    m.deleted = true;
+                    m.mark_deleted(keep);
                     updated_preview = Some(m.preview());
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.key == thread && t.last_ts == ts) {
                     if let Some(p) = updated_preview {
                         t.preview = p;
+                    } else if !keep {
+                        t.preview = model::deleted_text().into();
                     } else if !t.preview.is_empty() && !t.preview.starts_with("[已删除]") && !t.preview.starts_with("[Deleted]") {
                         t.preview = format!("{}{}", tr!("[已删除] ", "[Deleted] "), t.preview);
                     }

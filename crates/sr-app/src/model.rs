@@ -670,6 +670,28 @@ impl Msg {
         self.atts.iter().chain(self.quote.as_ref().and_then(|q| q.thumb.as_ref())).chain(self.preview.as_ref().and_then(|p| p.image.as_ref()))
     }
 
+    /// Deleted for everyone. Unless deleted messages are kept (`keep`, Settings → Privacy),
+    /// what it said goes too, as in Signal: only the placeholder stays.
+    pub fn mark_deleted(&mut self, keep: bool) {
+        self.deleted = true;
+        if !keep {
+            self.forget_content();
+        }
+    }
+
+    /// Leaves only "This message was deleted": no words, pictures, quote, link, reactions or
+    /// poll.
+    pub fn forget_content(&mut self) {
+        self.body = deleted_text().into();
+        self.atts.clear();
+        self.quote = None;
+        self.preview = None;
+        self.reactions.clear();
+        self.ranges.clear();
+        self.edited = false;
+        self.extra = Extra::None;
+    }
+
     /// True when this deleted message has no preserved original content (only a blank
     /// placeholder remains, e.g. deleted before sr kept originals).
     pub fn is_deleted_placeholder(&self) -> bool {

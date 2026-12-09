@@ -1,11 +1,12 @@
-//! Thin wrapper around `SqliteStore` that keeps the original content of messages deleted for
+//! Thin wrapper around `SqliteStore` that can keep the original content of messages deleted for
 //! everyone instead of letting presage blank them to an empty `NullMessage`.
 //!
 //! When presage processes a remote delete (`DataMessage.delete`), it replaces the target row in
-//! SQLite with a `NullMessage` whose sender is the nil UUID. `Store::save_message` intercepts
-//! that blanking write: if the original row is already stored, it leaves the row untouched in
-//! SQLCipher and records `(thread, timestamp)` in `prefs::RemoteDeleted` so the UI shows the
-//! message as deleted while keeping what it originally said.
+//! SQLite with a `NullMessage` whose sender is the nil UUID. With "keep deleted messages" on
+//! (`prefs::keep_deleted`, off by default), `Store::save_message` intercepts that blanking
+//! write: if the original row is already stored, it leaves the row untouched in SQLCipher and
+//! records `(thread, timestamp)` in `prefs::RemoteDeleted` so the UI shows the message as
+//! deleted while keeping what it originally said. Off, the row is blanked as in Signal.
 //!
 //! Local-only deletes (`delete_message`), disappearing-message expiry, and deleting a whole
 //! thread still genuinely delete rows from SQLite and clear their entries from `RemoteDeleted`.
@@ -41,6 +42,9 @@ pub struct AppStore {
     /// Test hook: when set, records intercepted deletes here instead of `prefs::RemoteDeleted`.
     #[cfg(test)]
     recorded: Option<std::sync::Arc<std::sync::Mutex<Vec<(String, u64)>>>>,
+    /// Test hook: keep deleted messages or not, over `prefs::keep_deleted`.
+    #[cfg(test)]
+    keep: Option<bool>,
 }
 
 impl AppStore {
@@ -50,7 +54,17 @@ impl AppStore {
             inner,
             #[cfg(test)]
             recorded: None,
+            #[cfg(test)]
+            keep: None,
         })
+    }
+
+    fn keeps_deleted(&self) -> bool {
+        #[cfg(test)]
+        if let Some(keep) = self.keep {
+            return keep;
+        }
+        crate::prefs::keep_deleted()
     }
 
     fn note_remote_deleted(&self, thread: &Thread, ts: u64) {
@@ -159,7 +173,7 @@ impl ContentsStore for AppStore {
 
     fn save_message(&self, thread: &Thread, message: Content) -> impl Future<Output = Result<(), Self::ContentsStoreError>> {
         async move {
-            if is_remote_delete_blank(&message) {
+            if is_remote_delete_blank(&message) && self.keeps_deleted() {
                 let ts = message.timestamp();
                 if let Ok(Some(existing)) = self.inner.message(thread, ts).await
                     && !is_remote_delete_blank(&existing)
@@ -395,6 +409,7 @@ mod tests {
         let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut store = AppStore::open_with_passphrase(&db.to_string_lossy(), None, OnNewIdentity::Trust).await.unwrap();
         store.recorded = Some(recorded.clone());
+        store.keep = Some(true);
 
         let alice = Uuid::from_bytes([0x22; 16]);
         let thread = Thread::Contact(ServiceId::Aci(alice.into()));
@@ -424,6 +439,33 @@ mod tests {
         // 4. Local-only delete genuinely deletes the row.
         assert!(store.delete_message(&thread, 1000).await.unwrap());
         assert!(store.message(&thread, 1000).await.unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Not keeping deleted messages (the default): presage's blank replaces the row, so what
+    /// it said is gone from the store, and nothing is recorded.
+    #[tokio::test]
+    async fn remote_delete_blanks_the_row_unless_kept() {
+        let dir = std::env::temp_dir().join(format!("sr-store-test-blank-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.db3");
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut store = AppStore::open_with_passphrase(&db.to_string_lossy(), None, OnNewIdentity::Trust).await.unwrap();
+        store.recorded = Some(recorded.clone());
+        store.keep = Some(false);
+
+        let alice = Uuid::from_bytes([0x22; 16]);
+        let thread = Thread::Contact(ServiceId::Aci(alice.into()));
+        let dm = DataMessage { body: Some("secret before delete".into()), timestamp: Some(1000), ..Default::default() };
+        store.save_message(&thread, sample_content(alice, 1000, ContentBody::DataMessage(dm))).await.unwrap();
+        let blank = sample_content(Uuid::nil(), 1000, ContentBody::NullMessage(NullMessage::default()));
+        store.save_message(&thread, blank).await.unwrap();
+
+        let row = store.message(&thread, 1000).await.unwrap().expect("the blank is stored");
+        assert!(is_remote_delete_blank(&row), "the words are gone");
+        assert!(recorded.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -214,3 +214,33 @@ fn the_notice_connects_again() {
     s.status = "在线".into();
     assert!(s.conn_note().is_none());
 }
+
+/// Deleted for everyone and not kept (the default, as in Signal): what it said goes, in the
+/// open chat and in the chat list, and "This message was deleted" stays.
+#[test]
+fn a_deleted_message_leaves_only_the_placeholder() {
+    assert!(!crate::prefs::Prefs::default().keep_deleted, "off unless the person turns it on");
+    let mut s = with_bob();
+    s.prefs.keep_deleted = false;
+    let mut m = msg("20-b", "Meet at 6", Status::Received);
+    (m.ts, m.mine, m.sender_aci) = (20, false, "b".into());
+    s.msgs.push(m);
+    s.threads[0].last_ts = 20;
+    s.threads[0].preview = "Meet at 6".into();
+    s.threads.push(ThreadRow { last_ts: 30, preview: "See you there".into(), ..row("c:a") });
+
+    s.apply(Event::Deleted { thread: "c:b".into(), ts: 20 });
+    assert!(s.msgs[0].deleted && s.msgs[0].is_deleted_placeholder());
+    assert_eq!(s.msgs[0].body, model::deleted_text());
+    assert_eq!(s.threads[0].preview, model::deleted_text());
+
+    s.apply(Event::Deleted { thread: "c:a".into(), ts: 30 });
+    assert_eq!(s.threads[1].preview, model::deleted_text(), "a chat that isn't open too");
+
+    // A group admin's delete the same way.
+    let mut g = msg("40-c", "Off topic", Status::Received);
+    (g.ts, g.mine, g.sender_aci) = (40, false, "c".into());
+    s.msgs.push(g);
+    s.apply(Event::Aimed { thread: "c:b".into(), aimed: model::Aimed::AdminDelete { target_ts: 40, target_aci: "c".into() } });
+    assert!(s.msgs[1].deleted && s.msgs[1].is_deleted_placeholder());
+}

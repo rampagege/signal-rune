@@ -3018,6 +3018,12 @@ async fn history_read(manager: &Manager<AppStore, Registered>, thread: &Thread, 
             }
         }
     }
+    // Deleted by the sender or a group admin: not kept, only the placeholder shows.
+    if !crate::prefs::keep_deleted() {
+        for m in msgs.iter_mut().filter(|m| m.deleted) {
+            m.forget_content();
+        }
+    }
     for m in msgs.iter_mut().filter(|m| m.mine) {
         if let Some(st) = ranks.get(&m.ts).and_then(|r| Status::from_rank(*r)) {
             m.status.advance(st);

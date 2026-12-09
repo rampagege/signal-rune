@@ -206,11 +206,13 @@ fn history_reload_shifting_window_bumps_timeline_epoch() {
     assert_eq!(s.timeline_epoch, e0 + 1, "shifted window resets append-only cache");
 }
 
-/// Remote deletes (by sender or group admin) keep the original message content visible while
-/// marking it deleted, whereas legacy blank placeholders stay recognized as placeholders.
+/// With "keep deleted messages" on, remote deletes (by sender or group admin) keep the original
+/// message content visible while marking it deleted, whereas legacy blank placeholders stay
+/// recognized as placeholders.
 #[test]
 fn remote_delete_keeps_original_content_and_marks_deleted() {
     let mut s = State::default();
+    s.prefs.keep_deleted = true;
     s.selected = Some("c:a".into());
     s.threads = vec![ThreadRow { preview: "secret plan".into(), ..thread_row("c:a", 100, 0, false) }];
     let mut m = sample_msg("m1", 100, false);

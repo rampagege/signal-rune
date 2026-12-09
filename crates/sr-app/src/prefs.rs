@@ -65,6 +65,10 @@ pub struct Prefs {
     /// Ask for the passphrase at launch and after `lock_after_min` minutes in the background.
     pub app_lock: bool,
     pub lock_after_min: u32,
+    /// A message deleted for everyone keeps what it said on this Mac, marked deleted. Off (as
+    /// Signal, and the default): only "This message was deleted" stays, and the stored row is
+    /// blanked when the delete arrives.
+    pub keep_deleted: bool,
     /// Most recent first, for the picker's "最近使用".
     pub recent_emoji: Vec<String>,
     /// Reactions, most recent first, for the message menu's strip.
@@ -147,6 +151,7 @@ impl Default for Prefs {
             auto_download_images: true,
             app_lock: false,
             lock_after_min: 5,
+            keep_deleted: false,
             recent_emoji: Vec::new(),
             recent_reactions: Vec::new(),
             skin_tone: 0,
@@ -172,12 +177,23 @@ fn path() -> std::path::PathBuf {
     crate::backend::store_path().with_file_name("prefs.json")
 }
 
+/// `Prefs::keep_deleted` as last loaded or saved, for the backend's thread: the store decides
+/// as each delete is saved.
+static KEEP_DELETED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn keep_deleted() -> bool {
+    KEEP_DELETED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Prefs {
     pub fn load() -> Prefs {
-        std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let p: Prefs = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        KEEP_DELETED.store(p.keep_deleted, std::sync::atomic::Ordering::Relaxed);
+        p
     }
 
     pub fn save(&self) {
+        KEEP_DELETED.store(self.keep_deleted, std::sync::atomic::Ordering::Relaxed);
         if let Ok(json) = serde_json::to_vec_pretty(self) {
             let _ = std::fs::write(path(), json);
         }

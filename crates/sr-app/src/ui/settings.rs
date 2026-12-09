@@ -398,7 +398,11 @@ fn privacy(s: &State, k: &Kit, body: El) -> El {
             Switch::new(s.read_receipts).on_toggle(|s: &mut State| { let (r, t) = (!s.read_receipts, s.typing_indicators); s.set_privacy(r, t) }).build(k)))
         .child(setting(k, tr!("输入状态指示", "Typing indicators"), tr!("打字时让对方看到「正在输入…」，也显示对方的输入状态。和手机同步。", "Show “typing…” while you type, and see when others type. Shared with your phone."),
             Switch::new(s.typing_indicators).on_toggle(|s: &mut State| { let (r, t) = (s.read_receipts, !s.typing_indicators); s.set_privacy(r, t) }).build(k)));
-    body.child(lock).child(keychain).child(receipts)
+    let deleted = card(k).child(setting(k, tr!("保留被删除消息的原文", "Keep deleted messages"),
+        tr!("有人「为所有人删除」消息后，仍在这台 Mac 上保留原文，标为已删除。关闭时和 Signal 一样只显示「此消息已删除」，之后被删的消息不再留原文。",
+            "When someone deletes a message for everyone, keep what it said on this Mac, marked as deleted. Off: as in Signal, only “This message was deleted” shows, and messages deleted from then on aren't kept."),
+        Switch::new(s.prefs.keep_deleted).on_toggle(|s: &mut State| s.set_keep_deleted(!s.prefs.keep_deleted)).build(k)));
+    body.child(lock).child(keychain).child(receipts).child(deleted)
 }
 
 /// The line that connects an agent to this sr (this program, run with `mcp`): small tabs to
