@@ -94,12 +94,13 @@ fn chat_pane(s: &State, k: &Kit) -> El {
                     + m.atts.iter().filter(|a| s.thumbs.get(&a.key).is_some_and(|t| t.is_done()) || s.gifs.contains_key(&a.key)).count() * 100;
                 let busy = m.atts.iter().filter(|a| s.fetching.contains(&a.key)).count();
                 let reacts: Vec<(&str, &str)> = m.reactions.iter().map(|r| (r.emoji.as_str(), r.reactor_aci.as_str())).collect();
-                let voice: Vec<(bool, bool, u32, u8)> = m.atts.iter().filter(|a| a.kind == AttKind::Voice).map(|a| {
+                let voice: Vec<(bool, bool, u32, u8, u16)> = m.atts.iter().filter(|a| a.kind == AttKind::Voice).map(|a| {
                     let playing = s.playing.as_deref() == Some(a.key.as_str());
                     let t = s.players.get(&a.key).map_or(0, |p| (p.time() * 10.0) as u32);
                     // Its words: none yet, coming, here, or didn't come (and whether they're on).
                     let words = if !s.prefs.stt_on { 0 } else if s.ai.texts.contains_key(&a.key) { 1 } else if s.ai.transcribing.contains(&a.key) { 2 } else if s.ai.failed.contains_key(&a.key) { 3 } else { 4 + s.prefs.stt as u8 };
-                    (s.voice.contains_key(&a.key), playing, t, words)
+                    let ctrl = if playing { ((s.effective_volume() * 100.0).round() as u16) * 8 + (s.voice_rate * 2.0) as u16 } else { 0 };
+                    (s.voice.contains_key(&a.key), playing, t, words, ctrl)
                 }).collect();
                 let fk = format!("c:{}", m.sender_aci);
                 let face = (s.avatars.get(&fk).is_some_and(|i| i.is_ready()), s.badges.get(&fk).is_some_and(|b| b.dark.is_ready()));
@@ -1037,7 +1038,23 @@ fn voice_player(s: &State, k: &Kit, a: &Att, fg: Color, meta: Option<El>) -> El 
     if let Some(meta) = meta {
         labels = labels.child(meta);
     }
-    let player = col().gap(2.0).child(row().gap(10.0).center_y().child(button).child(wave)).child(labels);
+    let mut player = col().gap(2.0).child(row().gap(10.0).center_y().child(button).child(wave)).child(labels);
+    if playing {
+        let muted = s.is_media_muted();
+        let vol = s.effective_volume();
+        let pct = (vol * 100.0).round() as u32;
+        let mute_btn = el().size(22.0, 22.0).radius(11.0).center().hover(fg.alpha(0.15)).role("button")
+            .label(if muted { tr!("打开声音", "Unmute") } else { tr!("静音", "Mute") })
+            .help(if muted { tr!("打开声音", "Unmute") } else { tr!("静音", "Mute") })
+            .focusable(true)
+            .on_press(|s: &mut State| s.toggle_media_mute())
+            .child(icon(if muted { &icons::MUTED } else { &icons::VOLUME }, 14.0).color(fg.alpha(0.85)));
+        let vol_row = row().pl(46.0).pt(2.0).gap(6.0).center_y()
+            .child(mute_btn)
+            .child(super::volume_slider(vol, fg, 20.0, 9.0).grow(1.0).min_w(60.0))
+            .child(text(format!("{pct}%")).font(k.ty.text_xsmall).color(fg.alpha(0.75)));
+        player = player.child(vol_row);
+    }
     match voice_words(s, k, a, fg) {
         Some(words) => player.child(words.pt(4.0)),
         None => player,

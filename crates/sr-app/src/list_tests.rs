@@ -242,3 +242,60 @@ fn remote_delete_keeps_original_content_and_marks_deleted() {
     blank.deleted = true;
     assert!(blank.is_deleted_placeholder());
 }
+
+/// Media volume adjusts smoothly for both video and voice playback, remembers the last
+/// non-zero level across mute/unmute, clamps out-of-range/NaN inputs, and leaves GIFs silent.
+#[test]
+fn media_volume_controls_video_and_voice_and_restores_after_mute() {
+    let mut s = State::default();
+    assert!((s.effective_volume() - 1.0).abs() < 1e-6);
+    assert!(!s.is_media_muted());
+
+    // Attach a mock video player and active voice player to verify propagation.
+    let vp = rune::Player::file("/tmp/nonexistent-video.mp4");
+    let ap = rune::Player::audio("/tmp/nonexistent-voice.m4a");
+    s.video = Some(VideoView { key: "v1".into(), player: vp, gif: false });
+    s.players.insert("a1".into(), ap);
+    s.playing = Some("a1".into());
+
+    s.set_media_volume(0.45, false);
+    assert!((s.effective_volume() - 0.45).abs() < 1e-6);
+    assert!(!s.is_media_muted());
+    assert!((s.video.as_ref().unwrap().player.volume() - 0.45).abs() < 1e-6);
+    assert!(!s.video.as_ref().unwrap().player.muted());
+    assert!((s.players["a1"].volume() - 0.45).abs() < 1e-6);
+    assert!(!s.players["a1"].muted());
+
+    // Mute then unmute restores 0.45 (not 1.0).
+    s.toggle_media_mute();
+    assert!(s.is_media_muted());
+    assert_eq!(s.effective_volume(), 0.0);
+    assert!(s.video.as_ref().unwrap().player.muted());
+    assert!(s.players["a1"].muted());
+
+    s.toggle_media_mute();
+    assert!(!s.is_media_muted());
+    assert!((s.effective_volume() - 0.45).abs() < 1e-6);
+    assert!((s.players["a1"].volume() - 0.45).abs() < 1e-6);
+
+    // Dragging down to 0 mutes; unmuting restores previous non-zero volume.
+    s.set_media_volume(0.0, false);
+    assert!(s.is_media_muted());
+    s.toggle_media_mute();
+    assert!((s.effective_volume() - 0.45).abs() < 1e-6);
+
+    // Stepping clamps cleanly and NaN is ignored.
+    s.set_media_volume(f32::NAN, false);
+    assert!((s.effective_volume() - 0.45).abs() < 1e-6);
+    s.step_media_volume(0.8);
+    assert!((s.effective_volume() - 1.0).abs() < 1e-6);
+    s.step_media_volume(-1.5);
+    assert!(s.is_media_muted());
+
+    // A GIF overlay stays muted even when unmuting general media volume.
+    let gp = rune::Player::file("/tmp/nonexistent-gif.mp4");
+    gp.set_muted(true);
+    s.video = Some(VideoView { key: "g1".into(), player: gp, gif: true });
+    s.set_media_volume(0.7, false);
+    assert!(s.video.as_ref().unwrap().player.muted(), "GIFs stay silent");
+}

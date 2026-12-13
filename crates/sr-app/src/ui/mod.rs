@@ -462,8 +462,27 @@ fn viewer(s: &State, k: &Kit, reduced_motion: bool) -> Vec<El> {
     vec![backdrop, preview.child(tools)]
 }
 
+/// Click-or-drag horizontal volume slider (`0.0..=1.0`), shared by the video overlay and
+/// playing voice notes.
+pub(super) fn volume_slider(vol: f32, fg: Color, hit_h: f32, knob: f32) -> El {
+    let frac = vol.clamp(0.0, 1.0);
+    let pct = (frac * 100.0).round() as u32;
+    let tip = trf!("音量 {}%", "Volume {}%", pct);
+    let track = row().h(knob).w_full().center_y()
+        .child(el().h(4.0).grow(frac.max(0.0001)).radius(2.0).fill(fg))
+        .child(el().size(knob, knob).radius(knob / 2.0).fill(fg))
+        .child(el().h(4.0).grow((1.0 - frac).max(0.0001)).radius(2.0).fill(fg.alpha(0.28)));
+    col().h(hit_h).justify_center().role("slider").label(tip.clone()).help(tip)
+        .on_drag(|s: &mut State, d: &mut rune::Drag, _: &mut Tx| {
+            let v = (d.x / d.w.max(1.0)).clamp(0.0, 1.0);
+            s.set_media_volume(v, matches!(d.phase, rune::Phase::Up));
+        })
+        .child(track)
+}
+
 /// A video playing large: the picture (click pauses), then play/pause, time, a scrubber to
-/// drag, sound on/off and open elsewhere; Space pauses, ← → skip 5 s, Esc closes.
+/// drag, mute + volume slider and open elsewhere; Space pauses, ← → skip 5 s, ↑ ↓ adjust
+/// volume, M mutes, Esc closes.
 fn video_viewer(s: &State, k: &Kit) -> Vec<El> {
     let Some(v) = &s.video else { return Vec::new() };
     let p = &v.player;
@@ -501,24 +520,27 @@ fn video_viewer(s: &State, k: &Kit) -> Vec<El> {
         .child(el().h(4.0).grow(frac.max(0.0001)).radius(2.0).fill(white))
         .child(el().h(4.0).grow((1.0 - frac).max(0.0001)));
     let scrubber = col().grow(1.0).min_w(0.0).h(24.0).justify_center().role("slider").label(tr!("播放进度", "Position")).on_drag(seek).child(track);
-    let muted = p.muted();
+    let muted = s.is_media_muted();
+    let vol = s.effective_volume();
     let key = v.key.clone();
-    let controls = row().w(w.clamp(420.0, 720.0)).px(10.0).py(6.0).gap(8.0).radius(14.0).fill(Color::BLACK.alpha(0.55)).center_y()
+    let mut controls = row().w(w.clamp(480.0, 760.0)).px(10.0).py(6.0).gap(8.0).radius(14.0).fill(Color::BLACK.alpha(0.55)).center_y()
         .child(button(if playing { &icons::PAUSE } else { &icons::PLAY }, if playing { tr!("暂停", "Pause") } else { tr!("播放", "Play") }).autofocus().on_press(|s: &mut State| s.toggle_video()))
         .child(text(format!("{} / {}", crate::voice::clock(time as f32), crate::voice::clock(duration as f32))).font(k.ty.text_xsmall).color(white))
-        .child(scrubber)
-        .child(button(if muted { &icons::MUTED } else { &icons::VOLUME }, if muted { tr!("打开声音", "Unmute") } else { tr!("静音", "Mute") }).on_press(|s: &mut State| {
-            if let Some(v) = &s.video {
-                v.player.set_muted(!v.player.muted());
-            }
-        }))
-        .child(button(&icons::EXTERNAL, tr!("用其他应用打开", "Open in another app")).on_press(move |s: &mut State| {
-            let att = s.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key).cloned();
-            if let Some(a) = att {
-                s.close_video();
-                s.open_att(&a);
-            }
-        }));
+        .child(scrubber);
+    if !v.gif {
+        controls = controls.child(
+            row().gap(4.0).center_y()
+                .child(button(if muted { &icons::MUTED } else { &icons::VOLUME }, if muted { tr!("打开声音", "Unmute") } else { tr!("静音", "Mute") }).on_press(|s: &mut State| s.toggle_media_mute()))
+                .child(volume_slider(vol, white, 24.0, 10.0).w(76.0)),
+        );
+    }
+    let controls = controls.child(button(&icons::EXTERNAL, tr!("用其他应用打开", "Open in another app")).on_press(move |s: &mut State| {
+        let att = s.msgs.iter().flat_map(|m| m.atts.iter()).find(|a| a.key == key).cloned();
+        if let Some(a) = att {
+            s.close_video();
+            s.open_att(&a);
+        }
+    }));
     let close = el().size(36.0, 36.0).radius(10.0).center().fill(k.c.layer_01).hover(k.c.hover).role("button").label(tr!("关闭", "Close")).help(tr!("关闭", "Close")).focusable(true)
         .on_press(|s: &mut State| s.close_video())
         .child(icon(&icons::CLOSE, 20.0).color(k.c.text_base))
@@ -529,10 +551,14 @@ fn video_viewer(s: &State, k: &Kit) -> Vec<El> {
         .modal(false, |s: &mut State| s.close_video())
         .on_key(|s: &mut State, key: &rune::KeyEvent, _| {
             let Some(v) = &s.video else { return false };
+            let gif = v.gif;
             match &key.key {
                 rune::Key::Text(t) if t == " " => s.toggle_video(),
                 rune::Key::Left => v.player.seek((v.player.time() - 5.0).max(0.0)),
                 rune::Key::Right => v.player.seek(v.player.time() + 5.0),
+                rune::Key::Up if !gif => s.step_media_volume(0.1),
+                rune::Key::Down if !gif => s.step_media_volume(-0.1),
+                rune::Key::Text(t) if !gif && t.eq_ignore_ascii_case("m") => s.toggle_media_mute(),
                 _ => return false,
             }
             true

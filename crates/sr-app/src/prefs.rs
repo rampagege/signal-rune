@@ -99,6 +99,8 @@ pub struct Prefs {
     /// Voice messages turned into words, and by whom.
     pub stt_on: bool,
     pub stt: crate::ai::Stt,
+    /// Playback volume for videos and voice notes (0.0 to 1.0).
+    pub media_volume: f32,
 }
 
 /// Interface language: the system's (Chinese for a Chinese system, else English), or fixed.
@@ -169,6 +171,7 @@ impl Default for Prefs {
             ai_base: String::new(),
             stt_on: true,
             stt: crate::ai::Stt::Local,
+            media_volume: 1.0,
         }
     }
 }
@@ -187,7 +190,8 @@ pub fn keep_deleted() -> bool {
 
 impl Prefs {
     pub fn load() -> Prefs {
-        let p: Prefs = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut p: Prefs = std::fs::read(path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        p.media_volume = if p.media_volume.is_finite() { p.media_volume.clamp(0.0, 1.0) } else { 1.0 };
         KEEP_DELETED.store(p.keep_deleted, std::sync::atomic::Ordering::Relaxed);
         p
     }

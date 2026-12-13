@@ -186,6 +186,8 @@ enum UpdateMsg {
 pub struct VideoView {
     pub key: String,
     pub player: rune::Player,
+    /// GIFs loop silently with no audio track.
+    pub gif: bool,
 }
 
 /// Signal's longest voice message.
@@ -518,6 +520,9 @@ pub struct State {
     pub playing: Option<String>,
     /// Voice note speed (Signal's 1× / 1.5× / 2×).
     pub voice_rate: f32,
+    /// Muted state for video and voice playback, and the non-zero volume to return to on unmute.
+    pub media_muted: bool,
+    volume_restore: f32,
     /// Videos: first frames by attachment key (and which are still decoding), the decrypted
     /// files AVFoundation plays (kept out of memory), GIFs looping inline, the overlay player.
     pub thumbs: HashMap<String, rune::Thumbnails>,
@@ -589,6 +594,9 @@ impl Default for State {
     fn default() -> Self {
         let (voice_tx, voice_rx) = std::sync::mpsc::channel();
         let (update_tx, update_rx) = std::sync::mpsc::channel();
+        let prefs = prefs::Prefs::load();
+        let media_muted = prefs.media_volume <= 0.0;
+        let volume_restore = if prefs.media_volume > 0.0 { prefs.media_volume } else { 1.0 };
         State {
             screen: Screen::Starting,
             agent: agent::Agent::default(),
@@ -624,7 +632,7 @@ impl Default for State {
             settings_open: false,
             settings_page: SettingsPage::Account,
             settings_note: String::new(),
-            prefs: prefs::Prefs::load(),
+            prefs,
             account: Account::default(),
             keychain_saved: false,
             keychain_edit: TextEdit::new(""),
@@ -767,6 +775,8 @@ impl Default for State {
             voice: HashMap::new(),
             thumbs: HashMap::new(),
             voice_rate: 1.0,
+            media_muted,
+            volume_restore,
             thumbs_pending: HashSet::new(),
             media_files: HashMap::new(),
             gifs: HashMap::new(),
@@ -1781,10 +1791,12 @@ impl State {
             player.set_waker(w.clone());
         }
         // A GIF goes on looping, silently, large as in its bubble.
-        player.set_looping(a.is_gif());
-        player.set_muted(a.is_gif());
+        let gif = a.is_gif();
+        player.set_looping(gif);
+        player.set_volume(self.effective_volume());
+        player.set_muted(gif || self.is_media_muted());
         player.play();
-        self.video = Some(VideoView { key: a.key.clone(), player });
+        self.video = Some(VideoView { key: a.key.clone(), player, gif });
     }
 
     pub fn close_video(&mut self) {
@@ -2028,8 +2040,77 @@ impl State {
         }
         if let Some(p) = self.players.get(&a.key) {
             p.set_rate(self.voice_rate);
+            p.set_volume(self.effective_volume());
+            p.set_muted(self.is_media_muted());
             p.play();
             self.playing = Some(a.key.clone());
+        }
+    }
+
+    /// Current effective playback volume for videos and voice notes (0.0 when muted).
+    pub fn effective_volume(&self) -> f32 {
+        if self.media_muted { 0.0 } else { self.prefs.media_volume.clamp(0.0, 1.0) }
+    }
+
+    /// Whether media playback is effectively silent.
+    pub fn is_media_muted(&self) -> bool {
+        self.media_muted || self.prefs.media_volume <= 0.0
+    }
+
+    /// Set playback volume for active and future video/voice playback (`save` persists to prefs).
+    pub fn set_media_volume(&mut self, volume: f32, save: bool) {
+        if !volume.is_finite() {
+            return;
+        }
+        let v = volume.clamp(0.0, 1.0);
+        if v <= 0.005 {
+            if self.prefs.media_volume > 0.01 {
+                self.volume_restore = self.prefs.media_volume;
+            }
+            self.media_muted = true;
+            self.prefs.media_volume = 0.0;
+        } else {
+            self.media_muted = false;
+            self.prefs.media_volume = v;
+            self.volume_restore = v;
+        }
+        self.apply_media_volume();
+        if save {
+            self.prefs.save();
+        }
+    }
+
+    /// Mute or unmute video/voice playback, restoring the last non-zero volume on unmute.
+    pub fn toggle_media_mute(&mut self) {
+        if self.is_media_muted() {
+            let v = if self.volume_restore > 0.01 { self.volume_restore } else { 1.0 };
+            self.set_media_volume(v, true);
+        } else {
+            if self.prefs.media_volume > 0.01 {
+                self.volume_restore = self.prefs.media_volume;
+            }
+            self.media_muted = true;
+            self.apply_media_volume();
+        }
+    }
+
+    /// Nudge playback volume by `delta` (e.g. ±0.1 with ↑ / ↓ keys).
+    pub fn step_media_volume(&mut self, delta: f32) {
+        self.set_media_volume((self.effective_volume() + delta).clamp(0.0, 1.0), true);
+    }
+
+    fn apply_media_volume(&self) {
+        let muted = self.is_media_muted();
+        let vol = self.effective_volume();
+        if let Some(v) = &self.video
+            && !v.gif
+        {
+            v.player.set_volume(vol);
+            v.player.set_muted(muted);
+        }
+        if let Some(p) = self.playing.as_ref().and_then(|k| self.players.get(k)) {
+            p.set_volume(vol);
+            p.set_muted(muted);
         }
     }
 
@@ -6251,7 +6332,7 @@ fn main() {
                 if std::env::var("SR_VIDEO_PLAY").is_ok() {
                     let key = format!("local:{}", path.display());
                     let player = rune::Player::file(path);
-                    s.video = Some(VideoView { key, player });
+                    s.video = Some(VideoView { key, player, gif: false });
                 }
             }),
             ("unread", |s| {
