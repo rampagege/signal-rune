@@ -299,3 +299,48 @@ fn media_volume_controls_video_and_voice_and_restores_after_mute() {
     s.set_media_volume(0.7, false);
     assert!(s.video.as_ref().unwrap().player.muted(), "GIFs stay silent");
 }
+
+/// The Dock badge updates on the same turn that incoming/synced messages arrive or UI actions
+/// change unread/mute state, excluding muted chats and honoring the `dock_badge` setting.
+#[test]
+fn dock_badge_syncs_immediately_after_events_and_actions() {
+    let mut s = State::default();
+    let (cmd_tx, _cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+    s.backend = Some(Handle { cmds: cmd_tx, events: ev_rx });
+    s.screen = Screen::Main;
+    s.focused = false;
+    s.prefs.dock_badge = true;
+    s.prefs.marked_unread = vec!["c:marked".into()];
+
+    // Ready applies `marked_unread` right away; `sync_badge` reflects it.
+    s.apply(Event::Ready {
+        threads: vec![thread_row("c:open", 10, 0, false), thread_row("c:marked", 20, 0, false)],
+    });
+    s.sync_badge();
+    assert_eq!(s.last_badge, 1, "marked-unread chat counts at launch");
+
+    // An incoming message in a background poll updates `last_badge` on the SAME poll turn
+    // (previously `set_badge` ran before `s.apply(e)` and missed it).
+    ev_tx.send(Event::Incoming {
+        thread: thread_row("c:bob", 100, 0, false),
+        msg: sample_msg("m1", 100, false),
+    }).unwrap();
+    let mut tx = Tx::default();
+    poll(&mut s, 0.0, &mut tx);
+    assert_eq!(s.last_badge, 2, "incoming message updates Dock badge on the same poll");
+
+    // Muting a chat immediately removes its unread from the Dock badge.
+    s.set_muted_until("c:bob", model::now_millis() + 3_600_000);
+    assert_eq!(s.last_badge, 1, "muted chat excluded immediately");
+
+    // Selecting the remaining unread chat clears the Dock badge immediately.
+    s.select("c:marked");
+    assert_eq!(s.last_badge, 0, "opening unread chat clears Dock badge immediately");
+
+    // Marking unread and toggling the `dock_badge` preference both update immediately.
+    s.set_marked_unread("c:open", true);
+    assert_eq!(s.last_badge, 1);
+    s.set_prefs(|p| p.dock_badge = false);
+    assert_eq!(s.last_badge, 0, "disabling dock_badge clears it immediately");
+}

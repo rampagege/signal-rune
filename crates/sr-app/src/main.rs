@@ -1014,6 +1014,7 @@ impl State {
             self.unread_at_open = 0;
         }
         self.clear_notified(key);
+        self.sync_badge();
         self.composer.focused = true;
         self.suggest = None;
         if key == agent::KEY {
@@ -2421,6 +2422,7 @@ impl State {
     pub fn set_muted_until(&mut self, key: &str, until: u64) {
         self.prefs.chats.entry(key.to_string()).or_default().muted_until = Some(until);
         self.prefs.save();
+        self.sync_badge();
     }
 
     /// The name to show: our nickname, the phone's nickname, or the profile name.
@@ -2922,6 +2924,7 @@ impl State {
         if let Some(t) = self.threads.iter_mut().find(|t| t.key == key) {
             t.unread = if unread { t.unread.max(1) } else { 0 };
         }
+        self.sync_badge();
     }
 
     /// Delete a chat's messages from this device (after "确定").
@@ -3910,6 +3913,28 @@ impl State {
     pub fn set_prefs(&mut self, f: impl FnOnce(&mut prefs::Prefs)) {
         f(&mut self.prefs);
         self.prefs.save();
+        self.sync_badge();
+    }
+
+    /// Total unread count for the Dock icon and menu-bar tray (muted chats stay out, as in Signal).
+    pub fn badge_count(&self) -> u32 {
+        if !self.prefs.dock_badge {
+            return 0;
+        }
+        self.threads.iter().filter(|t| !self.is_muted(&t.key)).map(|t| t.unread).sum::<u32>()
+            + if self.prefs.agent_on { self.agent.waiting() } else { 0 }
+    }
+
+    /// Push the current unread count to the Dock icon and menu-bar tray whenever it changed.
+    pub fn sync_badge(&mut self) {
+        let unread = self.badge_count();
+        if unread != self.last_badge {
+            self.last_badge = unread;
+            shell::set_badge(unread);
+            if let Some(t) = &self.tray {
+                t.set_title(if unread > 0 { unread.to_string() } else { String::new() });
+            }
+        }
     }
 
     /// Keep (or stop keeping) what deleted messages said. Kept ones already stored show again
@@ -4138,6 +4163,11 @@ impl State {
                 self.screen = Screen::Main;
                 self.ensure_size = true;
                 self.threads = threads;
+                for t in &mut self.threads {
+                    if self.prefs.marked_unread.contains(&t.key) {
+                        t.unread = t.unread.max(1);
+                    }
+                }
                 self.qr = None;
                 if self.selected.is_none()
                     && let Some(first) = self.threads.first().map(|t| t.key.clone())
@@ -5122,6 +5152,7 @@ fn on_focus(s: &mut State, focused: bool, tx: &mut Tx) {
             t.unread = 0;
         }
         s.clear_notified(&key);
+        s.sync_badge();
     }
     if !s.prefs.app_lock || s.screen != Screen::Main {
         return;
@@ -5493,15 +5524,6 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             tx.wake_after(std::time::Duration::from_secs(1));
         }
     }
-    // Muted chats stay out of the Dock count, as in Signal.
-    let unread: u32 = if s.prefs.dock_badge { s.threads.iter().filter(|t| !s.is_muted(&t.key)).map(|t| t.unread).sum::<u32>() + if s.prefs.agent_on { s.agent.waiting() } else { 0 } } else { 0 };
-    if unread != s.last_badge {
-        s.last_badge = unread;
-        shell::set_badge(unread);
-        if let Some(t) = &s.tray {
-            t.set_title(if unread > 0 { unread.to_string() } else { String::new() });
-        }
-    }
     if s.prefs.app_lock && !s.locked && s.blurred_at.is_some_and(|t| t.elapsed() >= lock_after(s)) {
         s.lock_now();
         return true;
@@ -5655,12 +5677,16 @@ fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     }
     let events: Vec<Event> = match &s.backend {
         Some(b) => b.events.try_iter().collect(),
-        None => return changed || clicked || typing_changed || voice_changed,
+        None => {
+            s.sync_badge();
+            return changed || clicked || typing_changed || voice_changed;
+        }
     };
     changed |= !events.is_empty() || clicked || typing_changed || voice_changed;
     for e in events {
         s.apply(e);
     }
+    s.sync_badge();
     changed
 }
 

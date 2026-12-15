@@ -14,10 +14,16 @@ static CLICKED: Mutex<Option<String>> = Mutex::new(None);
 
 thread_local! {
     static WINDOW: RefCell<Option<WindowHandle>> = const { RefCell::new(None) };
+    /// Latest badge count asked for: replayed as soon as `remember_window` binds the window.
+    static BADGE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub fn remember_window(h: &WindowHandle) {
     WINDOW.with(|w| *w.borrow_mut() = Some(h.clone()));
+    let count = BADGE.with(|b| b.get());
+    if count > 0 {
+        set_badge(count);
+    }
 }
 
 pub fn install_click_handler() {
@@ -55,8 +61,10 @@ pub fn clear_notifications(ids: &[String]) {
 
 /// Unread count on the Dock icon (0 clears it).
 pub fn set_badge(count: u32) {
+    BADGE.with(|b| b.set(count));
     WINDOW.with(|w| {
         if let Some(h) = w.borrow().as_ref() {
+            crate::prefs::diag(&format!("badge: {count}"));
             h.set_taskbar(Taskbar::new().badge(count, trf!("{count} 条未读", "{count} unread")));
         }
     });
