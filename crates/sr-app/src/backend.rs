@@ -1260,7 +1260,8 @@ async fn chat_states(manager: &Manager<AppStore, Registered>) -> anyhow::Result<
                     let thread = Thread::Contact(ServiceId::Aci(uuid.into()));
                     // presage drops messages from what its store calls blocked: keep it as the phone has it.
                     let _ = store.set_blocked(&thread, c.blocked).await;
-                    out.insert(thread_key(&thread), model::ChatSync { muted_until: c.muted_until_timestamp, archived: c.archived, nickname, blocked: c.blocked, whitelisted: c.whitelisted });
+                    let in_contacts = !c.system_given_name.trim().is_empty() || !c.system_family_name.trim().is_empty();
+                    out.insert(thread_key(&thread), model::ChatSync { muted_until: c.muted_until_timestamp, archived: c.archived, nickname, blocked: c.blocked, whitelisted: c.whitelisted, in_contacts });
                 }
                 Some(storage_record::Record::Account(a)) => {
                     use presage::libsignal_service::proto::account_record::pinned_conversation::Identifier;
@@ -1302,13 +1303,14 @@ async fn chat_states(manager: &Manager<AppStore, Registered>) -> anyhow::Result<
                 Some(storage_record::Record::GroupV2(g)) => {
                     let Ok(master) = <[u8; 32]>::try_from(g.master_key.as_slice()) else { continue };
                     let _ = store.set_blocked(&Thread::Group(master), g.blocked).await;
-                    out.insert(thread_key(&Thread::Group(master)), model::ChatSync { muted_until: g.muted_until_timestamp, archived: g.archived, nickname: None, blocked: g.blocked, whitelisted: g.whitelisted });
+                    out.insert(thread_key(&Thread::Group(master)), model::ChatSync { muted_until: g.muted_until_timestamp, archived: g.archived, nickname: None, blocked: g.blocked, whitelisted: g.whitelisted, in_contacts: false });
                 }
                 _ => {}
             }
         }
     }
     let muted = out.values().filter(|c| c.muted_until > model::now_millis()).count();
+    crate::prefs::diag(&format!("chat states: {} in the phone's contacts", out.values().filter(|c| c.in_contacts).count()));
     crate::prefs::diag(&format!("chat states: {} chats, {muted} muted, {} archived, {} pinned, {} not accepted", out.len(), out.values().filter(|c| c.archived).count(), pinned.len(), out.values().filter(|c| !c.whitelisted).count()));
     folders.sort_by_key(|f| f.position);
     crate::prefs::diag(&format!("chat folders: {}", folders.len()));
@@ -3471,7 +3473,7 @@ mod name_tests {
         let c = crate::prefs::NameChange { thread: "c:x".into(), ts: 5, aci: "not-a-uuid".into(), old: "Ann".into(), new: "Annie".into() };
         let m = name_change_line(&c, &Names::default());
         assert!(m.notice && !m.mine);
-        assert_eq!(m.extra, model::Extra::Notice(model::NoticeKind::Profile));
+        assert_eq!(m.extra, model::Extra::NameChange { old: "Ann".into(), new: "Annie".into() });
         assert!(m.body.contains("Ann") && m.body.contains("Annie"));
         assert_eq!(m.id, "namechange-5-not-a-uuid");
     }

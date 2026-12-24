@@ -2435,6 +2435,35 @@ impl State {
             .unwrap_or_else(|| fallback.to_string())
     }
 
+    /// The nickname for a chat: ours, else the one the phone synced.
+    pub fn nickname_of(&self, key: &str) -> Option<String> {
+        self.prefs.chats.get(key).and_then(|c| c.nickname.clone()).or_else(|| self.chat_sync.get(key).and_then(|c| c.nickname.clone()))
+    }
+
+    /// A profile name change line in Signal Desktop's words: by the name we call them now when
+    /// the phone's contacts have them, by the old name when they don't.
+    pub fn name_change_text(&self, m: &Msg) -> String {
+        let model::Extra::NameChange { old, new } = &m.extra else { return m.body.clone() };
+        let key = format!("c:{}", m.sender_aci);
+        let fallback = self.threads.iter().find(|t| t.key == key).map_or_else(|| m.sender.clone(), |t| t.title.clone());
+        let in_contacts = self.chat_sync.get(&key).is_some_and(|c| c.in_contacts);
+        model::name_change_text(&self.title_of(&key, &fallback), in_contacts, old, new)
+    }
+
+    /// From a name change line (Signal's "更新"): their chat's page, with the nickname being
+    /// edited, to keep it or change it to go with the new name.
+    pub fn edit_nickname_of(&mut self, aci: &str, name: &str) {
+        let key = format!("c:{aci}");
+        if self.selected.as_deref() != Some(key.as_str()) {
+            self.details_open = false;
+            self.open_contact(&key, name);
+        }
+        self.open_details();
+        let mut e = rune::TextEdit::new(self.nickname_of(&key).unwrap_or_default());
+        e.focused = true;
+        self.nickname_edit = Some(e);
+    }
+
     pub fn set_nickname(&mut self, key: &str, name: Option<String>) {
         self.prefs.chats.entry(key.to_string()).or_default().nickname = name.filter(|n| !n.trim().is_empty()).map(|n| n.trim().to_string());
         self.prefs.save();
@@ -6446,6 +6475,9 @@ fn main() {
                 s.msgs.push(base("n-g", false, "Bob", "b", "Bob添加了Carol；Bob将群名改为“Weekend Hikers”", Extra::Notice(N::Group), true));
                 s.msgs.push(base("n-c", false, "Bob", "b", "未接语音来电", Extra::Notice(N::MissedCall), true));
                 s.msgs.push(model::key_change_line("Bob", "b", model::now_millis()));
+                s.msgs.push(model::name_change_line("Bob", "b", "Bobby", "Bob", model::now_millis()));
+                s.chat_sync.insert("c:b".into(), model::ChatSync { in_contacts: true, ..Default::default() });
+                s.prefs.chats.entry("c:b".into()).or_default().nickname = Some("Bob (hiking)".into());
                 if let Some((ts, aci)) = pinned_id {
                     s.msgs.push(base("n-p", false, "Bob", "b", "Bob置顶了一条消息", Extra::Pin { target_ts: ts, target_aci: aci, pinned: true, until: None }, true));
                 }

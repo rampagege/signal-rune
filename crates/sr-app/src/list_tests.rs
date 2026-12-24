@@ -361,3 +361,29 @@ fn a_name_change_line_joins_only_the_open_chat() {
     assert_eq!(s.msgs.last().map(|m| m.id.as_str()), Some(line.id.as_str()));
     assert_eq!(s.threads.iter().map(|t| t.unread).sum::<u32>(), unread);
 }
+
+/// Signal Desktop's two wordings: someone in the phone's contacts by the name we call them
+/// (our nickname first); anyone else by their old name alone.
+#[test]
+fn a_name_change_is_worded_by_whether_the_phone_knows_them() {
+    let mut s = State::default();
+    let line = model::name_change_line("Annie", "a", "Ann", "Annie", 20);
+    assert_eq!(s.name_change_text(&line), model::name_change_text("Ann", false, "Ann", "Annie"), "a stranger: the old name alone");
+    s.chat_sync.insert("c:a".into(), model::ChatSync { in_contacts: true, ..Default::default() });
+    assert_eq!(s.name_change_text(&line), model::name_change_text("Annie", true, "Ann", "Annie"));
+    s.prefs.chats.entry("c:a".into()).or_default().nickname = Some("Sis".into());
+    assert_eq!(s.name_change_text(&line), model::name_change_text("Sis", true, "Ann", "Annie"), "by our nickname for her");
+}
+
+/// "更新" on a name change in a group: the person's own chat, its page, the nickname open to
+/// edit with what it is now.
+#[test]
+fn update_on_a_name_change_edits_their_nickname() {
+    let mut s = State::default();
+    s.selected = Some("g:team".into());
+    s.prefs.chats.entry("c:a".into()).or_default().nickname = Some("Sis".into());
+    s.edit_nickname_of("a", "Annie");
+    assert_eq!(s.selected.as_deref(), Some("c:a"));
+    assert!(s.details_open);
+    assert_eq!(s.nickname_edit.as_ref().map(|e| e.text.as_str()), Some("Sis"));
+}

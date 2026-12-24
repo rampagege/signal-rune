@@ -362,6 +362,9 @@ pub enum Extra {
     ViewOnce { viewed: bool },
     /// An event line, by what it's about (picks its icon).
     Notice(NoticeKind),
+    /// Someone changed their profile name (sr's own line, as Signal Desktop adds it): from
+    /// what, to what. Its words come with the name sr calls them now (`name_change_text`).
+    NameChange { old: String, new: String },
     /// "X 置顶了一条消息" (or took it down): the line, and what it pins.
     Pin { target_ts: u64, target_aci: String, pinned: bool, until: Option<u64> },
 }
@@ -377,8 +380,6 @@ pub enum NoticeKind {
     Poll,
     /// The person's safety number changed (sr's own line, with a way to see the number).
     Identity,
-    /// Someone changed their profile name (sr's own line, as Signal Desktop adds it).
-    Profile,
 }
 
 /// Whether a send failed for the connection (it dropped, timed out, couldn't be made), by
@@ -452,8 +453,18 @@ pub fn key_change_line(name: &str, aci: &str, ts: u64) -> Msg {
     }
 }
 
+/// Signal Desktop's words for a profile name change: by the name we call them (`title`) when
+/// they're in the phone's contacts, else by the old name alone, as for a stranger.
+pub fn name_change_text(title: &str, in_contacts: bool, old: &str, new: &str) -> String {
+    if in_contacts {
+        trf!("{title}已将其昵称从{old}更改为{new}。", "{title} changed their profile name from {old} to {new}.")
+    } else {
+        trf!("{old}已将其昵称更改为{new}。", "{old} changed their profile name to {new}.")
+    }
+}
+
 /// The line a chat gets when `aci` (now called `title`) changed their profile name from `old`
-/// to `new`, at `ts`: Signal Desktop's words for it.
+/// to `new`, at `ts`. (The timeline words it again by what it knows of them.)
 pub fn name_change_line(title: &str, aci: &str, old: &str, new: &str, ts: u64) -> Msg {
     Msg {
         id: format!("namechange-{ts}-{aci}"),
@@ -461,7 +472,7 @@ pub fn name_change_line(title: &str, aci: &str, old: &str, new: &str, ts: u64) -
         sender: title.to_string(),
         sender_aci: aci.to_string(),
         mine: false,
-        body: trf!("{title}已将其昵称从{old}更改为{new}。", "{title} changed their profile name from {old} to {new}."),
+        body: name_change_text(title, true, old, new),
         atts: Vec::new(),
         quote: None,
         preview: None,
@@ -472,7 +483,7 @@ pub fn name_change_line(title: &str, aci: &str, old: &str, new: &str, ts: u64) -
         ranges: Vec::new(),
         edited: false,
         deleted: false,
-        extra: Extra::Notice(NoticeKind::Profile),
+        extra: Extra::NameChange { old: old.to_string(), new: new.to_string() },
     }
 }
 
@@ -1483,6 +1494,8 @@ pub struct ChatSync {
     pub blocked: bool,
     /// Accepted (our profile shared): not a message request.
     pub whitelisted: bool,
+    /// A person the phone's contacts have a name for (Signal's `isInSystemContacts`).
+    pub in_contacts: bool,
 }
 
 /// A person's name from its two halves, as Signal Desktop writes it (`combineNames`): family

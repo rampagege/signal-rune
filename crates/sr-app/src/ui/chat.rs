@@ -443,19 +443,25 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
             Extra::Notice(N::MissedCall) => (&icons::PHONE, k.c.danger.fg),
             Extra::Notice(N::Poll) => (&icons::POLL, k.c.text_muted),
             Extra::Notice(N::Identity) => (&icons::SHIELD, k.c.text_muted),
-            Extra::Notice(N::Profile) => (&icons::PERSON, k.c.text_muted),
+            Extra::NameChange { .. } => (&icons::PERSON, k.c.text_muted),
             Extra::Pin { .. } => (&icons::PIN, k.c.text_muted),
             _ if m.deleted => (&icons::TRASH, k.c.text_muted),
             _ => (&icons::HOURGLASS, k.c.text_muted),
         };
         let mut line = row().gap(6.0).center_y().py(4.0).max_w(520.0)
             .child(icon(glyph, 14.0).color(tint))
-            .child(text(m.body.clone()).font(k.ty.text_xsmall).color(if tint == k.c.text_muted { k.c.text_muted } else { tint }).wrap_anywhere().min_w(0.0));
+            .child(text(s.name_change_text(m)).font(k.ty.text_xsmall).color(if tint == k.c.text_muted { k.c.text_muted } else { tint }).wrap_anywhere().min_w(0.0));
         line = line.child(text(m.time_label()).font(k.ty.text_xsmall).color(k.c.text_muted.alpha(0.7)));
         // A pin line jumps to what it pinned.
         if let Extra::Pin { target_ts, target_aci, .. } = &m.extra {
             let target = format!("{target_ts}-{target_aci}");
             line = line.role("button").label(tr!("跳到被置顶的消息", "Go to the pinned message")).on_press_tx(move |_: &mut State, tx: &mut Tx| tx.scroll_center(target.clone()));
+        }
+        // A name change of someone with a nickname: Signal's way to look at it again.
+        if matches!(m.extra, Extra::NameChange { .. }) && s.nickname_of(&format!("c:{}", m.sender_aci)).is_some() {
+            let (aci, name) = (m.sender_aci.clone(), m.sender.clone());
+            let update = rune_kit::Button::new(tr!("更新", "Update")).variant(rune_kit::ButtonVariant::Neutral).on_press(move |s: &mut State| s.edit_nickname_of(&aci, &name)).build(&k);
+            return r.child(line).child(el().pt(4.0).pb(6.0).child(update));
         }
         // A safety number change comes with the way to look at the number, as in Signal.
         if matches!(m.extra, Extra::Notice(N::Identity)) {
