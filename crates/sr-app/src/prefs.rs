@@ -452,6 +452,72 @@ fn remember(seen: &mut std::collections::HashMap<String, String>, aci: &str, key
     }
 }
 
+/// The profile name sr last saw for each person, by ACI: what tells a change of name (Signal
+/// Desktop's "X 已将其昵称从 A 更改为 B").
+pub struct ProfileNames;
+
+impl ProfileNames {
+    fn file() -> std::path::PathBuf {
+        path().with_file_name("profile_names.json")
+    }
+
+    /// Remember `name` as `aci`'s profile name; the name remembered before when it was a
+    /// different one. Seeing someone first, or a name before which there was none, is no change.
+    pub fn changed(aci: &str, name: &str) -> Option<String> {
+        static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, String>>> = std::sync::Mutex::new(None);
+        let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let seen = guard.get_or_insert_with(|| std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+        let (old, save) = remember_name(seen, aci, name);
+        if save && let Ok(json) = serde_json::to_vec(&seen) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+        old
+    }
+}
+
+/// `ProfileNames::changed` on a map: (the different name before, whether the map changed).
+fn remember_name(seen: &mut std::collections::HashMap<String, String>, aci: &str, name: &str) -> (Option<String>, bool) {
+    if name.is_empty() {
+        return (None, false);
+    }
+    match seen.insert(aci.to_string(), name.to_string()) {
+        Some(old) if old == name => (None, false),
+        Some(old) => (Some(old), true),
+        None => (None, true),
+    }
+}
+
+/// A change of profile name sr noticed, for one chat (the person's own, and each group with
+/// them), to show again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NameChange {
+    pub thread: String,
+    pub ts: u64,
+    pub aci: String,
+    pub old: String,
+    pub new: String,
+}
+
+pub struct NameChanges;
+
+impl NameChanges {
+    fn file() -> std::path::PathBuf {
+        path().with_file_name("name_changes.json")
+    }
+
+    pub fn load() -> Vec<NameChange> {
+        std::fs::read(Self::file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn add(changes: &[NameChange]) {
+        let mut all = Self::load();
+        all.extend_from_slice(changes);
+        if let Ok(json) = serde_json::to_vec(&all) {
+            let _ = std::fs::write(Self::file(), json);
+        }
+    }
+}
+
 /// Safety number changes sr noticed, to show in the chats again: (thread key, when, in ms).
 /// They are sr's own lines, not Signal messages, so the store doesn't have them.
 pub struct KeyChanges;
@@ -605,5 +671,20 @@ mod identity_tests {
         assert_eq!(remember(&mut seen, "a", b"key two"), (true, true), "a's key is another now");
         assert_eq!(remember(&mut seen, "a", b"key two"), (false, false), "said once");
         assert!(seen.values().all(|hash| hash.len() == 16), "a short hash, not the key");
+    }
+}
+
+#[cfg(test)]
+mod profile_name_tests {
+    use super::remember_name;
+
+    #[test]
+    fn another_name_later_is_a_change_from_the_one_before() {
+        let mut seen = std::collections::HashMap::new();
+        assert_eq!(remember_name(&mut seen, "a", "Ann"), (None, true), "first sight: remembered, no change");
+        assert_eq!(remember_name(&mut seen, "a", "Ann"), (None, false), "the same name again: nothing");
+        assert_eq!(remember_name(&mut seen, "a", ""), (None, false), "no name (a profile not read): the old one stays");
+        assert_eq!(remember_name(&mut seen, "a", "Annie"), (Some("Ann".into()), true), "Ann is Annie now");
+        assert_eq!(remember_name(&mut seen, "a", "Annie"), (None, false), "said once");
     }
 }

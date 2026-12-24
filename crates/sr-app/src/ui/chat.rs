@@ -443,6 +443,7 @@ fn message(s: &State, m: &Msg, is_group: bool, dark: bool, new_day: bool, first_
             Extra::Notice(N::MissedCall) => (&icons::PHONE, k.c.danger.fg),
             Extra::Notice(N::Poll) => (&icons::POLL, k.c.text_muted),
             Extra::Notice(N::Identity) => (&icons::SHIELD, k.c.text_muted),
+            Extra::Notice(N::Profile) => (&icons::PERSON, k.c.text_muted),
             Extra::Pin { .. } => (&icons::PIN, k.c.text_muted),
             _ if m.deleted => (&icons::TRASH, k.c.text_muted),
             _ => (&icons::HOURGLASS, k.c.text_muted),

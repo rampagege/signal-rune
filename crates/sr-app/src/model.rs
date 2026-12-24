@@ -377,6 +377,8 @@ pub enum NoticeKind {
     Poll,
     /// The person's safety number changed (sr's own line, with a way to see the number).
     Identity,
+    /// Someone changed their profile name (sr's own line, as Signal Desktop adds it).
+    Profile,
 }
 
 /// Whether a send failed for the connection (it dropped, timed out, couldn't be made), by
@@ -447,6 +449,30 @@ pub fn key_change_line(name: &str, aci: &str, ts: u64) -> Msg {
         edited: false,
         deleted: false,
         extra: Extra::Notice(NoticeKind::Identity),
+    }
+}
+
+/// The line a chat gets when `aci` (now called `title`) changed their profile name from `old`
+/// to `new`, at `ts`: Signal Desktop's words for it.
+pub fn name_change_line(title: &str, aci: &str, old: &str, new: &str, ts: u64) -> Msg {
+    Msg {
+        id: format!("namechange-{ts}-{aci}"),
+        ts,
+        sender: title.to_string(),
+        sender_aci: aci.to_string(),
+        mine: false,
+        body: trf!("{title}已将其昵称从{old}更改为{new}。", "{title} changed their profile name from {old} to {new}."),
+        atts: Vec::new(),
+        quote: None,
+        preview: None,
+        reactions: Vec::new(),
+        status: Status::Received,
+        expire_secs: 0,
+        notice: true,
+        ranges: Vec::new(),
+        edited: false,
+        deleted: false,
+        extra: Extra::Notice(NoticeKind::Profile),
     }
 }
 

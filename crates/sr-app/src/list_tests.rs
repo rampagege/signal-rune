@@ -344,3 +344,20 @@ fn dock_badge_syncs_immediately_after_events_and_actions() {
     s.set_prefs(|p| p.dock_badge = false);
     assert_eq!(s.last_badge, 0, "disabling dock_badge clears it immediately");
 }
+
+/// A profile name change shows at once in the open chat (once, however often it comes), and
+/// leaves another chat and the unread counts alone: it's read, as in Signal.
+#[test]
+fn a_name_change_line_joins_only_the_open_chat() {
+    let mut s = State::default();
+    s.selected = Some("c:a".into());
+    s.apply(Event::History { thread: "c:a".into(), msgs: vec![sample_msg("m1", 10, false)] });
+    let unread = s.threads.iter().map(|t| t.unread).sum::<u32>();
+    let line = model::name_change_line("Annie", "a", "Ann", "Annie", 20);
+    s.apply(Event::NameChanged { thread: "c:a".into(), msg: line.clone() });
+    s.apply(Event::NameChanged { thread: "c:a".into(), msg: line.clone() });
+    s.apply(Event::NameChanged { thread: "g:other".into(), msg: model::name_change_line("Annie", "a", "Ann", "Annie", 21) });
+    assert_eq!(s.msgs.iter().filter(|m| m.notice).count(), 1);
+    assert_eq!(s.msgs.last().map(|m| m.id.as_str()), Some(line.id.as_str()));
+    assert_eq!(s.threads.iter().map(|t| t.unread).sum::<u32>(), unread);
+}

@@ -238,6 +238,8 @@ pub enum Event {
     PackInstalled { id: String, install: bool, ok: bool },
     /// Someone's safety number changed: the line for their chat (shown now if it is open).
     KeyChanged { thread: String, msg: Msg },
+    /// Someone changed their profile name: the line for a chat with them (shown now if open).
+    NameChanged { thread: String, msg: Msg },
     /// Call signaling from `from` (an ACI), `age_ms` old, with the two accounts' identity
     /// keys (hex), which RingRTC binds the call's media keys to.
     CallSignal { from: String, device: u32, call_id: u64, signal: crate::call::Signal, age_ms: u64, their_key: String, our_key: String },
@@ -472,9 +474,12 @@ async fn run(mut cmds: tmpsc::UnboundedReceiver<Cmd>, out: Out, app_lock: bool) 
 
     // Someone new named while receiving: the loop below reloads its names before the next command.
     let names_stale = std::rc::Rc::new(std::cell::Cell::new(false));
+    // Someone renamed by the profile refresh: receiving reloads its names before the next message.
+    let renamed = std::rc::Rc::new(std::cell::Cell::new(false));
     // Connect again at once, when asked (`Cmd::Reconnect`).
     let again = std::rc::Rc::new(tokio::sync::Notify::new());
-    tokio::task::spawn_local(receive_forever(manager.clone(), names.clone(), out.clone(), names_stale.clone(), again.clone()));
+    tokio::task::spawn_local(receive_forever(manager.clone(), names.clone(), out.clone(), names_stale.clone(), renamed.clone(), again.clone()));
+    tokio::task::spawn_local(refresh_profiles(manager.clone(), out.clone(), names_stale.clone(), renamed));
     let cache = std::rc::Rc::new(crate::cache::Cache::open());
     // Attachments downloading now (so one isn't fetched twice), and how many `Prefetch`
     // downloads run at once (what the screen asks for doesn't queue behind a whole chat).
@@ -2371,7 +2376,7 @@ async fn flush_catchup(catchup: CatchUp, manager: &Manager<AppStore, Registered>
 /// Receive for as long as sr runs, connecting again when the connection drops: after a wait
 /// that grows with each failed try, or at once when asked (`again`) or when the network comes
 /// back (`way_back`), as Signal Desktop does.
-async fn receive_forever(mut manager: Manager<AppStore, Registered>, mut names: Names, out: Out, names_stale: std::rc::Rc<std::cell::Cell<bool>>, again: std::rc::Rc<tokio::sync::Notify>) {
+async fn receive_forever(mut manager: Manager<AppStore, Registered>, mut names: Names, out: Out, names_stale: std::rc::Rc<std::cell::Cell<bool>>, renamed: std::rc::Rc<std::cell::Cell<bool>>, again: std::rc::Rc<tokio::sync::Notify>) {
     let mut tries = 0usize;
     // People looked up once already (named or not).
     let mut looked_up: std::collections::HashSet<presage::libsignal_service::prelude::Uuid> = std::collections::HashSet::new();
@@ -2405,6 +2410,9 @@ async fn receive_forever(mut manager: Manager<AppStore, Registered>, mut names: 
                         }
                         Received::DecryptionError(_) => {}
                         Received::Content(content) => {
+                            if renamed.replace(false) {
+                                names = load_names(&manager).await;
+                            }
                             // Someone new (or the other side of a call we made elsewhere): their
                             // name, before their message is shown by it.
                             let mut who = vec![content.metadata.sender.raw_uuid()];
@@ -2858,13 +2866,18 @@ async fn history(manager: &Manager<AppStore, Registered>, thread: &Thread, names
     with_key_changes(read_enough(HISTORY, HISTORY_MESSAGES, async |limit| history_read(manager, thread, names, limit).await).await, thread, names)
 }
 
-/// A chat's messages with sr's own lines among them: the safety number changes noticed since
-/// its oldest message here. (Not for the chat list: such a line isn't activity.)
+/// A chat's messages with sr's own lines among them: the safety number and profile name
+/// changes noticed since its oldest message here. (Not for the chat list: such a line isn't
+/// activity.)
 fn with_key_changes(mut msgs: Vec<Msg>, thread: &Thread, names: &Names) -> Vec<Msg> {
-    let (Thread::Contact(id), Some(oldest)) = (thread, msgs.first().map(|m| m.ts)) else { return msgs };
+    let Some(oldest) = msgs.first().map(|m| m.ts) else { return msgs };
     let key = thread_key(thread);
-    let uuid = id.raw_uuid();
-    let lines: Vec<Msg> = crate::prefs::KeyChanges::load().into_iter().filter(|(t, ts)| *t == key && *ts >= oldest).map(|(_, ts)| model::key_change_line(&names.name(&uuid), &uuid.to_string(), ts)).collect();
+    let mut lines: Vec<Msg> = Vec::new();
+    if let Thread::Contact(id) = thread {
+        let uuid = id.raw_uuid();
+        lines.extend(crate::prefs::KeyChanges::load().into_iter().filter(|(t, ts)| *t == key && *ts >= oldest).map(|(_, ts)| model::key_change_line(&names.name(&uuid), &uuid.to_string(), ts)));
+    }
+    lines.extend(crate::prefs::NameChanges::load().into_iter().filter(|c| c.thread == key && c.ts >= oldest).map(|c| name_change_line(&c, names)));
     if !lines.is_empty() {
         msgs.extend(lines);
         msgs.sort_by_key(|m| m.ts);
@@ -2895,6 +2908,111 @@ async fn note_key_change(manager: &Manager<AppStore, Registered>, names: &Names,
         return Some(thread);
     }
     None
+}
+
+/// A profile name change's line, by the name sr calls them now (as Signal Desktop words it,
+/// with their current title).
+fn name_change_line(c: &crate::prefs::NameChange, names: &Names) -> Msg {
+    let title = presage::libsignal_service::prelude::Uuid::parse_str(&c.aci).map_or_else(|_| c.new.clone(), |u| names.name(&u));
+    model::name_change_line(&title, &c.aci, &c.old, &c.new, c.ts)
+}
+
+/// Signal Desktop's routine profile refresh, for its profile name changes: a minute after
+/// start and then hourly, up to 50 people whose profiles weren't fetched in 3 days (longest
+/// first) are fetched again; everyone's stored profile is compared with the name sr saw before.
+async fn refresh_profiles(mut manager: Manager<AppStore, Registered>, out: Out, names_stale: std::rc::Rc<std::cell::Cell<bool>>, renamed: std::rc::Rc<std::cell::Cell<bool>>) {
+    let mut wait = Duration::from_secs(60);
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = Duration::from_secs(60 * 60);
+        let names = load_names(&manager).await;
+        if check_profiles(&mut manager, &names, &out).await > 0 {
+            names_stale.set(true);
+            renamed.set(true);
+            let names = load_names(&manager).await;
+            out.send(Event::Threads(threads(&manager, &names).await));
+            out.send(Event::Contacts(contacts(&manager, &names).await));
+        }
+    }
+}
+
+/// One pass of the refresh: the profile names changed since sr last saw them get a line in
+/// the person's chat and each group with them, and a name of theirs that came from their old
+/// profile (not a nickname or the phone's) follows. How many people changed theirs.
+async fn check_profiles(manager: &mut Manager<AppStore, Registered>, names: &Names, out: &Out) -> usize {
+    const FETCH_AT_MOST: usize = 50;
+    let stale = chrono::Utc::now() - chrono::TimeDelta::days(3);
+    let mut people = Vec::new();
+    for &uuid in names.by_uuid.keys() {
+        if names.me == Some(uuid) {
+            continue;
+        }
+        let Ok(Some(key)) = manager.store().profile_key(&ServiceId::Aci(uuid.into())).await else { continue };
+        let fetched = manager.store().profile_fetched_at(uuid, key).await.ok().flatten();
+        people.push((uuid, key, fetched));
+    }
+    people.sort_by_key(|(_, _, fetched)| *fetched);
+    let mut fetches = 0;
+    let mut renamed = Vec::new();
+    let as_sr_writes = |p: &presage::libsignal_service::Profile| p.name.as_ref().map(|n| model::combine_names(&n.given_name, n.family_name.as_deref().unwrap_or("")));
+    for (uuid, key, fetched) in people {
+        let aci = uuid.to_string();
+        let stored = manager.store().profile(uuid, key).await.ok().flatten();
+        let profile = if fetches < FETCH_AT_MOST && fetched.is_none_or(|at| at < stale) {
+            fetches += 1;
+            // The name stored before is what the fetched one changes from, even the first time
+            // sr looks (a change since sr last fetched it is still a change).
+            if let Some(before) = stored.as_ref().and_then(as_sr_writes) {
+                crate::prefs::ProfileNames::changed(&aci, &before);
+            }
+            manager.retrieve_profile_by_uuid(uuid, key).await.ok()
+        } else {
+            stored
+        };
+        let Some(name) = profile.and_then(|p| p.name) else { continue };
+        let family = name.family_name.as_deref().unwrap_or("");
+        let new = model::combine_names(&name.given_name, family);
+        if let Some(old) = crate::prefs::ProfileNames::changed(&aci, &new) {
+            let joined = if family.trim().is_empty() { name.given_name.clone() } else { format!("{} {family}", name.given_name) };
+            renamed.push((uuid, old, new, joined));
+        }
+    }
+    if fetches > 0 {
+        crate::prefs::diag(&format!("profiles: {fetches} refreshed, {} renamed", renamed.len()));
+    }
+    if renamed.is_empty() {
+        return 0;
+    }
+    let groups: Vec<([u8; 32], Vec<presage::libsignal_service::prelude::Uuid>)> = match manager.store().groups().await {
+        Ok(groups) => groups.flatten().map(|(key, g)| (key, g.members.iter().map(|m| ServiceId::Aci(m.aci).raw_uuid()).collect())).collect(),
+        Err(_) => Vec::new(),
+    };
+    let mut changes = Vec::new();
+    for (uuid, old, new, joined) in &renamed {
+        let id = ServiceId::Aci((*uuid).into());
+        // The name sr shows was their old profile's: it becomes the new one.
+        if let Ok(Some(mut c)) = manager.store().contact_by_id(&id).await
+            && was_profile_name(&c.name, old)
+        {
+            c.name = joined.clone();
+            let _ = manager.store().clone().save_contact(&c).await;
+        }
+        let ts = model::now_millis();
+        let threads = std::iter::once(Thread::Contact(id)).chain(groups.iter().filter(|(_, members)| members.contains(uuid)).map(|(key, _)| Thread::Group(*key)));
+        changes.extend(threads.map(|t| crate::prefs::NameChange { thread: thread_key(&t), ts, aci: uuid.to_string(), old: old.clone(), new: new.clone() }));
+    }
+    crate::prefs::NameChanges::add(&changes);
+    let names = load_names(manager).await;
+    for c in &changes {
+        out.send(Event::NameChanged { thread: c.thread.clone(), msg: name_change_line(c, &names) });
+    }
+    renamed.len()
+}
+
+/// Whether `contact_name` is what `old` (a profile name, as sr joins one) was stored as: the
+/// same, or presage's "given family" of it.
+fn was_profile_name(contact_name: &str, old: &str) -> bool {
+    contact_name == old || contact_name.match_indices(' ').any(|(i, _)| model::combine_names(&contact_name[..i], &contact_name[i + 1..]) == old)
 }
 
 /// A thread's newest messages: at least `want` of them when it has that many.
@@ -3334,6 +3452,28 @@ mod name_tests {
         assert_eq!(profile_display_name(profile("Bob", None)).as_deref(), Some("Bob"));
         assert_eq!(profile_display_name(profile(" ", None)), None);
         assert_eq!(profile_display_name(Profile { name: None, ..profile("", None) }), None);
+    }
+
+    /// A contact's name follows a new profile name only when it was their old profile's, as
+    /// presage stored it ("given family") or as sr writes it; a nickname or the phone's stays.
+    #[test]
+    fn only_a_name_from_the_old_profile_follows_it() {
+        assert!(was_profile_name("Alice Wang", "Alice Wang"));
+        assert!(was_profile_name("雷 李", "李雷"), "presage's order for a Chinese name");
+        assert!(was_profile_name("Mary Ann Smith", "Mary Ann Smith"));
+        assert!(!was_profile_name("Mom", "Alice Wang"));
+        assert!(!was_profile_name("李雷", "韩梅梅"));
+    }
+
+    /// Signal Desktop's line: who (by today's name), from what, to what; one per chat.
+    #[test]
+    fn a_name_change_line_says_both_names() {
+        let c = crate::prefs::NameChange { thread: "c:x".into(), ts: 5, aci: "not-a-uuid".into(), old: "Ann".into(), new: "Annie".into() };
+        let m = name_change_line(&c, &Names::default());
+        assert!(m.notice && !m.mine);
+        assert_eq!(m.extra, model::Extra::Notice(model::NoticeKind::Profile));
+        assert!(m.body.contains("Ann") && m.body.contains("Annie"));
+        assert_eq!(m.id, "namechange-5-not-a-uuid");
     }
 }
 

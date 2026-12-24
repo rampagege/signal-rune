@@ -4758,7 +4758,7 @@ impl State {
                 }
                 self.touch_thread(thread, false);
             }
-            Event::KeyChanged { thread, msg } => {
+            Event::KeyChanged { thread, msg } | Event::NameChanged { thread, msg } => {
                 if self.selected.as_deref() == Some(thread.as_str()) && !self.msgs.iter().any(|m| m.id == msg.id) {
                     self.msgs.push(msg);
                 }
